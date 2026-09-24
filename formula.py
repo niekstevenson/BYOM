@@ -31,6 +31,7 @@ from .factor_graph import (
     LikelihoodFactor,
     NestedRoute,
     RandomEffectTerm,
+    _find_absorption_map,
     compile_factor_graph,
 )
 
@@ -566,20 +567,25 @@ def _effective_random_column(term: _GeneratedRandom, column: int) -> np.ndarray:
     return values
 
 
-def _matching_random_column(
+def _matching_random_map(
     fixed_name: str,
     fixed_values: np.ndarray,
     term: _GeneratedRandom,
-) -> int | None:
-    """Find a same-named random column with exactly equal effective design."""
+) -> np.ndarray | None:
+    """Keep an existing exact selector, otherwise certify the levelwise span."""
 
-    try:
+    if fixed_name in term.declaration.coefficient_names:
         column = term.declaration.coefficient_names.index(fixed_name)
-    except ValueError:
-        return None
-    if np.array_equal(fixed_values, _effective_random_column(term, column)):
-        return column
-    return None
+        if np.array_equal(fixed_values, _effective_random_column(term, column)):
+            return np.eye(len(term.declaration.coefficient_names))[
+                :, column : column + 1
+            ]
+    return _find_absorption_map(
+        fixed_values[:, :, None],
+        term.declaration.design,
+        _formula_membership(term),
+        len(term.declaration.level_names),
+    )
 
 
 def _strict_parent_map(
@@ -821,20 +827,43 @@ def factor_graph_from_formula(
             (factor_count, response_count, len(fixed.coefficient_names))
         )
         full_design[:, fixed.response_index, :] = fixed.matrix
-        groups: dict[tuple[int, ...], list[int]] = {}
+        groups: dict[tuple[tuple[int, ...], tuple[int, ...]], list[int]] = {}
+        maps: dict[tuple[int, int], np.ndarray] = {}
         for column, coefficient_name in enumerate(fixed.coefficient_names):
-            associated = tuple(
-                term_index
-                for term_index, term in enumerate(generated_random)
-                if term.source[0] == fixed.response_index
-                and _matching_random_column(
+            for term_index, term in enumerate(generated_random):
+                if term.source[0] != fixed.response_index:
+                    continue
+                mapping = _matching_random_map(
                     coefficient_name, full_design[:, :, column], term
                 )
-                is not None
+                if mapping is not None:
+                    maps[column, term_index] = mapping
+            associated = tuple(
+                term_index
+                for term_index in range(len(generated_random))
+                if (column, term_index) in maps
             )
-            groups.setdefault(associated, []).append(column)
+            # Preserve existing exact selector blocks, particularly the blocks
+            # required by strict nested routes. Newly absorbable columns need
+            # not share their coefficient names or common maps.
+            selectors = tuple(
+                term_index
+                for term_index in associated
+                if coefficient_name
+                in generated_random[term_index].declaration.coefficient_names
+                and np.array_equal(
+                    full_design[:, :, column],
+                    _effective_random_column(
+                        generated_random[term_index],
+                        generated_random[
+                            term_index
+                        ].declaration.coefficient_names.index(coefficient_name),
+                    ),
+                )
+            )
+            groups.setdefault((associated, selectors), []).append(column)
 
-        for associated, source_columns_list in groups.items():
+        for (associated, _), source_columns_list in groups.items():
             source_columns = tuple(source_columns_list)
             dimension = len(source_columns)
             declaration = FixedBlock(
@@ -854,18 +883,20 @@ def factor_graph_from_formula(
             fixed_blocks.append(built)
             for term_index in associated:
                 term = generated_random[term_index]
-                selector = np.zeros(
-                    (len(term.declaration.coefficient_names), dimension)
-                )
-                for block_column, source_column in enumerate(source_columns):
-                    random_column = _matching_random_column(
-                        fixed.coefficient_names[source_column],
-                        full_design[:, :, source_column],
-                        term,
-                    )
-                    if random_column is None:  # guarded by the grouping key
-                        raise RuntimeError("lost an exact formula column association")
-                    selector[random_column, block_column] = 1.0
+                selected = [maps[column, term_index] for column in source_columns]
+                if any(mapping.ndim == 3 for mapping in selected):
+                    selected = [
+                        np.broadcast_to(
+                            mapping,
+                            (
+                                len(term.declaration.level_names),
+                                len(term.declaration.coefficient_names),
+                                1,
+                            ),
+                        )
+                        for mapping in selected
+                    ]
+                selector = np.concatenate(selected, axis=-1)
                 centered_associations.append(
                     CenteredAssociation(
                         declaration.name,

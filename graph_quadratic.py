@@ -7,7 +7,7 @@ Gaussian prior and neighboring predictors.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from numbers import Integral
 
 import numpy as np
@@ -29,9 +29,10 @@ class QuadraticGuide:
     gradients: np.ndarray
     precisions: np.ndarray
     mode: str = "pcn"
+    _canonicalize: InitVar[bool] = True
     _blocks: dict = field(default_factory=dict, init=False, repr=False)
 
-    def __post_init__(self):
+    def __post_init__(self, _canonicalize):
         if self.mode not in ("pcn", "random_walk", "student_t"):
             raise ValueError(
                 "quadratic guide mode must be pcn, random_walk, or student_t"
@@ -51,7 +52,7 @@ class QuadraticGuide:
         asymmetry = np.max(abs(self.precisions - transposed), axis=(-1, -2))
         if np.any(asymmetry > 64.0 * np.finfo(float).eps * scale):
             raise ValueError("quadratic guide precision must be symmetric")
-        if np.any(asymmetry > 0.0):
+        if _canonicalize and np.any(asymmetry > 0.0):
             object.__setattr__(self, "precisions", 0.5 * (self.precisions + transposed))
         eigenvalues = np.linalg.eigvalsh(self.precisions)
         if np.any(
@@ -59,15 +60,16 @@ class QuadraticGuide:
             < -1e-10 * np.maximum(1, np.max(abs(eigenvalues), axis=-1))[:, None]
         ):
             raise ValueError("quadratic guide precision must be positive semidefinite")
-        if np.any(eigenvalues < 0.0):
-            eigenvalues, vectors = np.linalg.eigh(self.precisions)
-            precision = np.einsum(
+        affected = np.any(eigenvalues < 0.0, axis=1)
+        if _canonicalize and np.any(affected):
+            eigenvalues, vectors = np.linalg.eigh(self.precisions[affected])
+            repaired = np.einsum(
                 "fpi,fi,fqi->fpq", vectors, np.maximum(eigenvalues, 0.0), vectors
             )
-            precision = 0.5 * (precision + precision.swapaxes(-1, -2))
-            # A tiny positive margin makes canonicalization idempotent on
-            # checkpoint reload even when the fitted Hessian is rank deficient.
-            affected = np.any(eigenvalues < 0.0, axis=1)
+            precision = self.precisions.copy()
+            precision[affected] = 0.5 * (repaired + repaired.swapaxes(-1, -2))
+            # Rebuilding unaffected factors can introduce negative roundoff
+            # eigenvalues and make later construction change the guide again.
             diagonal = np.arange(p)
             for index in np.flatnonzero(affected):
                 precision[index, diagonal, diagonal] += (
@@ -82,6 +84,11 @@ class QuadraticGuide:
             name: getattr(self, name)
             for name in ("anchors", "gradients", "precisions", "mode")
         }
+
+    @classmethod
+    def from_record(cls, record):
+        """Validate and freeze a saved guide without changing its numbers."""
+        return cls(**record, _canonicalize=False)
 
     def block_log_correction(self, current, candidate, prior_mean, prior_cholesky):
         """Exact Gaussian-prior ratio when the reference does not cancel it."""

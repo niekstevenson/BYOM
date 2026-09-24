@@ -179,18 +179,7 @@ def _normal_from_precision(
     natural: Array,
 ) -> Array:
     lower = np.linalg.cholesky(0.5 * (precision + precision.T))
-    mean = cho_solve((lower, True), natural, check_finite=False)
-    draw = mean + solve_triangular(
-        lower.T,
-        rng.normal(size=natural.size),
-        lower=False,
-        check_finite=False,
-    )
-    if not np.all(np.isfinite(draw)):
-        raise FloatingPointError(
-            "Gaussian structural conditional produced non-finite values"
-        )
-    return draw
+    return _normal_from_precision_factor(rng, lower, natural)
 
 
 def _normal_from_precision_factor(
@@ -200,6 +189,18 @@ def _normal_from_precision_factor(
 ) -> Array:
     """Draw from a precision parameterization with a prepared Cholesky."""
 
+    # A tiny conditional pivot relative to its precision diagonal can mean
+    # that rounding erased a proper prior direction. Normalize rows first so
+    # this test is independent of coefficient units and cannot overflow squares.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        normalized = lower / np.max(np.abs(lower), axis=1)[:, None]
+        pivot_ratio = np.diag(normalized) ** 2 / np.sum(normalized**2, axis=1)
+    if np.any(~np.isfinite(pivot_ratio)) or np.any(
+        pivot_ratio <= 256.0 * np.finfo(float).eps * natural.size
+    ):
+        raise FloatingPointError(
+            "Gaussian structural precision is numerically near-singular"
+        )
     mean = cho_solve((lower, True), natural, check_finite=False)
     draw = mean + solve_triangular(
         lower.T,
@@ -249,7 +250,7 @@ def centered_association_update(
 ) -> tuple[GraphState, CenteredAssociationStats]:
     """Redraw an associated fixed block while its centered effects stay fixed.
 
-    For ``alpha_g = H beta + u_g``, the compiler has certified ``X = Z H``.
+    For ``alpha_g = H_g beta + u_g``, the compiler has certified ``X_f = Z_f H_g``.
     Sampling ``beta | alpha, Sigma`` and recovering ``u`` therefore changes
     only Gaussian-prior coordinates and leaves every predictor and cached
     likelihood value unchanged.
@@ -278,12 +279,19 @@ def centered_association_update(
             )
             covariance_precision = _precision(covariance_cholesky)
             alpha = current_effects[chain] + mapping @ current_fixed[chain]
-            precision = prior_precision + term.levels * (
-                mapping.T @ covariance_precision @ mapping
-            )
-            natural = prior_natural + (
-                mapping.T @ covariance_precision @ np.sum(alpha, axis=0)
-            )
+            if mapping.ndim == 2:
+                precision = prior_precision + term.levels * (
+                    mapping.T @ covariance_precision @ mapping
+                )
+                natural = prior_natural + (
+                    mapping.T @ covariance_precision @ np.sum(alpha, axis=0)
+                )
+            else:
+                weighted = np.einsum("gdp,de->gpe", mapping, covariance_precision)
+                precision = prior_precision + np.einsum(
+                    "gpd,gdq->pq", weighted, mapping
+                )
+                natural = prior_natural + np.einsum("gpd,gd->p", weighted, alpha)
             beta = _normal_from_precision(rng, precision, natural)
             new_fixed[chain] = beta
             new_term[chain] = alpha - mapping @ beta

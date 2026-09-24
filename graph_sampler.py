@@ -206,6 +206,7 @@ class GraphMCMCResult:
     transport_diagnostics: Mapping[str, Mapping[str, float | int]] = field(
         default_factory=dict, kw_only=True
     )
+    discovery_diagnostics: Mapping[str, Any] = field(default_factory=dict, kw_only=True)
     _take_ownership: InitVar[bool] = False
 
     def __post_init__(self, _take_ownership: bool) -> None:
@@ -262,6 +263,7 @@ class GraphMCMCResult:
             "evaluator_cost",
             "kernel_cost",
             "stage_cost",
+            "discovery_diagnostics",
         ):
             value = dict(getattr(self, name))
             if name == "term_scales":
@@ -1117,6 +1119,7 @@ def _checkpoint(
     scale_history: Sequence[Array],
     scale_probabilities: Mapping[str, Array],
     transport_tuning: Mapping[str, Mapping[str, float | int]],
+    discovery: Mapping[str, Any] | None = None,
 ) -> None:
     if path is None:
         return
@@ -1154,6 +1157,8 @@ def _checkpoint(
         "stage_cost": _cost_records(stage_cost),
         "wall_seconds": wall_seconds,
     }
+    if discovery is not None:
+        record["discovery"] = dict(discovery)
     record["checkpoint_digest"] = record_digest(record)
     save_record(path, record)
 
@@ -1200,6 +1205,7 @@ def sample_mcmc(
     guide_components: int = 1,
     scale_selection: str = "uniform",
     diagonal_warmup: bool = False,
+    population_sweeps: int = 0,
     joint_nullspace: bool = False,
     interweave: str = "none",
     covariance_transport: str = "none",
@@ -1217,12 +1223,15 @@ def sample_mcmc(
     checkpoint_target_id: str | None = None,
     resume: bool = False,
 ) -> GraphMCMCResult:
-    """Draw exact post-warm-up samples from a compiled additive factor graph.
+    """Run target-invariant MCMC after discarded warm-up on an additive factor graph.
 
     Proposal scales adapt only during discarded warm-up and are then frozen.
     ``iterations`` is the desired total retained length when resuming.
     ``diagonal_warmup`` starts at the calibrated diagonal covariance and holds
     it for the first half of warm-up before releasing the full HW hierarchy.
+    ``population_sweeps`` adds that explicit budget of held-group GESS
+    construction before ordinary warm-up; zero keeps chain initialization.
+    Geometry diagnostics do not stop construction or reject a finite handoff.
     """
 
     if (
@@ -1345,6 +1354,24 @@ def sample_mcmc(
             "and scale interweaving"
         )
     compiled = compile_factor_graph(model)
+    if (
+        not isinstance(population_sweeps, Integral)
+        or isinstance(population_sweeps, (bool, np.bool_))
+        or population_sweeps < 0
+    ):
+        raise ValueError("population_sweeps must be a nonnegative integer")
+    population_sweeps = int(population_sweeps)
+    if population_sweeps and (
+        proposal != "quadratic_t"
+        or diagonal_warmup
+        or not use_structural_routes
+        or compiled.nested_routes
+        or communities
+        or maximum_community_dimension is not None
+    ):
+        raise ValueError(
+            "population discovery requires ordinary structural Student term waves and full covariance"
+        )
     if scale_selection == "warmup" and not compiled.terms:
         raise ValueError("warmup scale selection requires a random-effect term")
     guide_mode = {"quadratic_rw": "random_walk", "quadratic_t": "student_t"}.get(
@@ -1435,6 +1462,8 @@ def sample_mcmc(
     if covariance_transport == "hamiltonian":
         settings["hamiltonian_kernel"] = "likelihood_marginal"
         settings["hamiltonian_schedule"] = "supplement_scalar"
+    if population_sweeps:
+        settings["population_sweeps"] = population_sweeps
     fingerprint = compiled.fingerprint(settings)
     scorer = FactorGraphScorer(compiled)
     legacy = model if isinstance(model, HuangWandModel) else None
@@ -1448,6 +1477,20 @@ def sample_mcmc(
     base_wall_seconds = 0.0
     movement = _empty_movement(compiled, community_blocks)
     guide = None
+    discovery = None
+    if population_sweeps:
+        from .graph_discovery import population_size
+
+        discovery = {
+            "members": population_size(compiled, chains),
+            "sweeps": 0,
+            "completed": False,
+            "budget": population_sweeps,
+            "log_likelihood_trace": (),
+            "reference_fits": 0,
+            "reference_fit_seconds": 0.0,
+            "bracket_steps": 0,
+        }
     scale_history: deque[Array] = deque(maxlen=512)
     scale_probabilities: dict[str, Array] = {}
     transport_tuning = _initial_transport_tuning(compiled, covariance_transport)
@@ -1495,9 +1538,38 @@ def sample_mcmc(
             state = _state_from_record(stored["state"])
             if stored.get("state_digest") != _state_digest(state):
                 raise ValueError("checkpoint state arrays fail their integrity digest")
-            if state.fixed_values.shape[0] != chains:
+            if discovery is not None:
+                saved_discovery = stored["discovery"]
+                if saved_discovery["members"] != discovery["members"]:
+                    raise ValueError("checkpoint discovery population size differs")
+                discovery = dict(saved_discovery)
+                if discovery.get("failure"):
+                    raise ValueError(
+                        "the population checkpoint records a failed construction"
+                    )
+                if (stored["phase"] == "construction") != (not discovery["completed"]):
+                    raise ValueError("checkpoint discovery phase is inconsistent")
+                if (
+                    not isinstance(discovery["sweeps"], Integral)
+                    or not 0 <= discovery["sweeps"] <= population_sweeps
+                    or discovery["budget"] != population_sweeps
+                    or len(discovery["log_likelihood_trace"]) != discovery["sweeps"]
+                    or (
+                        discovery["completed"]
+                        and discovery["sweeps"] != population_sweeps
+                    )
+                ):
+                    raise ValueError("checkpoint discovery budget is inconsistent")
+            expected_chains = (
+                discovery["members"]
+                if discovery is not None and not discovery["completed"]
+                else chains
+            )
+            if state.fixed_values.shape[0] != expected_chains:
                 raise ValueError("checkpoint chain count does not match")
             rngs = _restore_rngs(stored["rng_states"])
+            if len(rngs) != expected_chains:
+                raise ValueError("checkpoint random stream count does not match")
             warmup_completed = int(stored["warmup_completed"])
             saved_transport = stored.get("transport_tuning", {})
             if set(saved_transport) != set(transport_tuning):
@@ -1551,7 +1623,8 @@ def sample_mcmc(
             elif "components" in guide_record:
                 guide = MixtureGuide(
                     tuple(
-                        QuadraticGuide(**child) for child in guide_record["components"]
+                        QuadraticGuide.from_record(child)
+                        for child in guide_record["components"]
                     )
                 )
                 if (
@@ -1563,7 +1636,7 @@ def sample_mcmc(
                         "checkpoint mixture components do not match proposal"
                     )
             else:
-                guide = QuadraticGuide(**guide_record)
+                guide = QuadraticGuide.from_record(guide_record)
                 if guide_components != 1:
                     raise ValueError(
                         "checkpoint mixture components do not match proposal"
@@ -1707,15 +1780,138 @@ def sample_mcmc(
                 del saved_predictors
             del unsigned_record, stored
         else:
-            rngs = _spawn_rngs(seed, chains)
-            state = initialize(
-                compiled,
-                scorer,
-                rngs,
-                maximum_attempts=maximum_initialization_attempts,
-                diagonal_covariance=diagonal_warmup,
-                executor=executor,
+            rngs = _spawn_rngs(
+                seed, chains if discovery is None else discovery["members"]
             )
+            try:
+                state = initialize(
+                    compiled,
+                    scorer,
+                    rngs,
+                    maximum_attempts=maximum_initialization_attempts,
+                    diagonal_covariance=diagonal_warmup,
+                    executor=executor,
+                )
+            except (
+                ValueError,
+                RuntimeError,
+                FloatingPointError,
+                np.linalg.LinAlgError,
+            ) as error:
+                if discovery is not None and path is not None:
+                    save_record(
+                        path.with_name("discovery-failure.npz"),
+                        {
+                            "fingerprint": fingerprint,
+                            "failure": str(error),
+                            "phase": "initialization",
+                            "exact_cost": True,
+                            "cost": scorer.cost.to_record(),
+                            "factor_cost": _cost_records(scorer.cost_by_factor),
+                            "kernel_cost": _cost_records(scorer.cost_by_kernel),
+                            "stage_cost": _cost_records(scorer.cost_by_stage),
+                        },
+                    )
+                raise
+
+        def save_checkpoint(phase):
+            _checkpoint(
+                path,
+                fingerprint=fingerprint,
+                phase=phase,
+                guide=guide,
+                discovery=discovery,
+                scale_history=scale_history,
+                scale_probabilities=scale_probabilities,
+                transport_tuning=transport_tuning,
+                warmup_completed=warmup_completed,
+                state=state,
+                rngs=rngs,
+                fixed_scales=scales_fixed,
+                term_scales=scales_term,
+                community_scales=scales_community,
+                flat_fixed=flat_fixed[:, :retained_count],
+                flat_effects=flat_effects[:, :retained_count],
+                flat_covariance=flat_covariance[:, :retained_count],
+                log_likelihood=log_likelihood[:, :retained_count],
+                predictor_draws=(
+                    None
+                    if stored_predictors is None
+                    else stored_predictors[:, :retained_count]
+                ),
+                predictor_sum=predictor_sum,
+                predictor_sumsq=predictor_sumsq,
+                movement=movement,
+                total_cost=base_cost + scorer.cost,
+                factor_cost=_merge_cost_maps(base_factor, scorer.cost_by_factor),
+                evaluator_cost=_merge_cost_maps(
+                    base_evaluator, scorer.cost_by_evaluator
+                ),
+                kernel_cost=_merge_cost_maps(base_kernel, scorer.cost_by_kernel),
+                stage_cost=_merge_cost_maps(base_stage, scorer.cost_by_stage),
+                wall_seconds=base_wall_seconds + perf_counter() - start,
+            )
+
+        if discovery is not None and not discovery["completed"]:
+            from .graph_discovery import population_sweep, reduce_population
+
+            if discovery["sweeps"] == 0:
+                save_checkpoint("construction")
+            try:
+                while discovery["sweeps"] < population_sweeps:
+                    state, population_stats = population_sweep(
+                        compiled, scorer, state, rngs, executor
+                    )
+                    discovery["sweeps"] += 1
+                    discovery["reference_fits"] += population_stats["reference_fits"]
+                    discovery["reference_fit_seconds"] += population_stats[
+                        "reference_fit_seconds"
+                    ]
+                    discovery["bracket_steps"] += sum(
+                        int(np.sum(value))
+                        for value in population_stats["bracket_steps"].values()
+                    )
+                    total_logs = state.factor_log_likelihood.sum(axis=1)
+                    discovery["log_likelihood_trace"] += (
+                        (
+                            float(np.min(total_logs)),
+                            float(np.median(total_logs)),
+                            float(np.max(total_logs)),
+                        ),
+                    )
+                    if discovery["sweeps"] % 25 == 0:
+                        save_checkpoint("construction")
+                if guide is None:
+                    guide = fit_quadratic(
+                        compiled,
+                        scorer,
+                        state,
+                        executor,
+                        mode=guide_mode,
+                        components=guide_components,
+                    )
+                    # Resume reuses all paid probes, including a non-round budget.
+                    save_checkpoint("construction")
+                selected = reduce_population(compiled, state, rngs, guide, chains)
+            except (
+                ValueError,
+                RuntimeError,
+                FloatingPointError,
+                np.linalg.LinAlgError,
+            ) as error:
+                discovery["failure"] = str(error)
+                save_checkpoint("construction")
+                raise
+            state, rngs, selection = selected
+            discovery.update(selection)
+            discovery["completed"] = True
+            if adapt:
+                scales_fixed = {name: 0.5 for name in scales_fixed}
+                scales_term = {
+                    name: np.full_like(value, 0.5)
+                    for name, value in scales_term.items()
+                }
+            save_checkpoint("warmup")
 
         for warmup_index in range(warmup_completed, warmup):
             if proposal != "prior" and guide is None and warmup_index >= warmup // 2:
@@ -1809,41 +2005,7 @@ def sample_mcmc(
             if path is not None and (
                 warmup_completed % checkpoint_every == 0 or warmup_completed == warmup
             ):
-                _checkpoint(
-                    path,
-                    fingerprint=fingerprint,
-                    phase="warmup",
-                    guide=guide,
-                    scale_history=scale_history,
-                    scale_probabilities=scale_probabilities,
-                    transport_tuning=transport_tuning,
-                    warmup_completed=warmup_completed,
-                    state=state,
-                    rngs=rngs,
-                    fixed_scales=scales_fixed,
-                    term_scales=scales_term,
-                    community_scales=scales_community,
-                    flat_fixed=flat_fixed[:, :retained_count],
-                    flat_effects=flat_effects[:, :retained_count],
-                    flat_covariance=flat_covariance[:, :retained_count],
-                    log_likelihood=log_likelihood[:, :retained_count],
-                    predictor_draws=(
-                        None
-                        if stored_predictors is None
-                        else stored_predictors[:, :retained_count]
-                    ),
-                    predictor_sum=predictor_sum,
-                    predictor_sumsq=predictor_sumsq,
-                    movement=movement,
-                    total_cost=base_cost + scorer.cost,
-                    factor_cost=_merge_cost_maps(base_factor, scorer.cost_by_factor),
-                    evaluator_cost=_merge_cost_maps(
-                        base_evaluator, scorer.cost_by_evaluator
-                    ),
-                    kernel_cost=_merge_cost_maps(base_kernel, scorer.cost_by_kernel),
-                    stage_cost=_merge_cost_maps(base_stage, scorer.cost_by_stage),
-                    wall_seconds=base_wall_seconds + perf_counter() - start,
-                )
+                save_checkpoint("warmup")
 
         while retained_count < iterations:
             state, stats = _graph_transition(
@@ -1884,41 +2046,7 @@ def sample_mcmc(
                 and retained_count < iterations
                 and retained_count % checkpoint_every == 0
             ):
-                _checkpoint(
-                    path,
-                    fingerprint=fingerprint,
-                    phase="production",
-                    guide=guide,
-                    scale_history=scale_history,
-                    scale_probabilities=scale_probabilities,
-                    transport_tuning=transport_tuning,
-                    warmup_completed=warmup_completed,
-                    state=state,
-                    rngs=rngs,
-                    fixed_scales=scales_fixed,
-                    term_scales=scales_term,
-                    community_scales=scales_community,
-                    flat_fixed=flat_fixed[:, :retained_count],
-                    flat_effects=flat_effects[:, :retained_count],
-                    flat_covariance=flat_covariance[:, :retained_count],
-                    log_likelihood=log_likelihood[:, :retained_count],
-                    predictor_draws=(
-                        None
-                        if stored_predictors is None
-                        else stored_predictors[:, :retained_count]
-                    ),
-                    predictor_sum=predictor_sum,
-                    predictor_sumsq=predictor_sumsq,
-                    movement=movement,
-                    total_cost=base_cost + scorer.cost,
-                    factor_cost=_merge_cost_maps(base_factor, scorer.cost_by_factor),
-                    evaluator_cost=_merge_cost_maps(
-                        base_evaluator, scorer.cost_by_evaluator
-                    ),
-                    kernel_cost=_merge_cost_maps(base_kernel, scorer.cost_by_kernel),
-                    stage_cost=_merge_cost_maps(base_stage, scorer.cost_by_stage),
-                    wall_seconds=base_wall_seconds + perf_counter() - start,
-                )
+                save_checkpoint("production")
 
         total_cost = base_cost + scorer.cost
         factor_cost = _merge_cost_maps(base_factor, scorer.cost_by_factor)
@@ -1926,35 +2054,7 @@ def sample_mcmc(
         kernel_cost = _merge_cost_maps(base_kernel, scorer.cost_by_kernel)
         stage_cost = _merge_cost_maps(base_stage, scorer.cost_by_stage)
         cumulative_wall_seconds = base_wall_seconds + perf_counter() - start
-        _checkpoint(
-            path,
-            fingerprint=fingerprint,
-            phase="complete",
-            guide=guide,
-            scale_history=scale_history,
-            scale_probabilities=scale_probabilities,
-            transport_tuning=transport_tuning,
-            warmup_completed=warmup_completed,
-            state=state,
-            rngs=rngs,
-            fixed_scales=scales_fixed,
-            term_scales=scales_term,
-            community_scales=scales_community,
-            flat_fixed=flat_fixed,
-            flat_effects=flat_effects,
-            flat_covariance=flat_covariance,
-            log_likelihood=log_likelihood,
-            predictor_draws=stored_predictors,
-            predictor_sum=predictor_sum,
-            predictor_sumsq=predictor_sumsq,
-            movement=movement,
-            total_cost=total_cost,
-            factor_cost=factor_cost,
-            evaluator_cost=evaluator_cost,
-            kernel_cost=kernel_cost,
-            stage_cost=stage_cost,
-            wall_seconds=cumulative_wall_seconds,
-        )
+        save_checkpoint("complete")
 
     fixed_result, effect_result, hierarchy_result = _named_result(
         compiled, flat_fixed, flat_effects, flat_covariance
@@ -1996,6 +2096,7 @@ def sample_mcmc(
         None if path is None else str(path),
         legacy,
         transport_diagnostics=transport_tuning,
+        discovery_diagnostics={} if discovery is None else discovery,
         _take_ownership=True,
     )
 

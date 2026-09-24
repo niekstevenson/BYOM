@@ -37,7 +37,11 @@ def _same_predictor_map(left: Array, right: Array) -> bool:
 
     first = np.asarray(left, dtype=float)
     second = np.asarray(right, dtype=float)
-    if first.shape != second.shape:
+    if (
+        first.shape != second.shape
+        or not np.all(np.isfinite(first))
+        or not np.all(np.isfinite(second))
+    ):
         return False
     error = float(np.max(np.abs(first - second), initial=0.0))
     scale = float(
@@ -48,6 +52,62 @@ def _same_predictor_map(left: Array, right: Array) -> bool:
         )
     )
     return error <= 256.0 * np.finfo(float).eps * scale
+
+
+def _same_fixed_map(left: Array, right: Array) -> bool:
+    """Certify each fixed column in its own units, including small columns."""
+
+    scales = np.max(np.abs(left), axis=(0, 1))
+    if np.any(right[:, :, scales == 0.0] != 0.0):
+        return False
+    scales = np.where(scales > 0.0, scales, 1.0)
+    return _same_predictor_map(left / scales, right / scales)
+
+
+def _find_absorption_map(
+    fixed: Array, design: Array, membership: IntArray, levels: int
+) -> Array | None:
+    """Find and certify ``X_f = Z_f H_level(f)`` from design values alone.
+
+    Least squares only constructs a candidate identity. Rank truncation never
+    authorizes dropping a predictor residual. Common maps are tried first so
+    their representation and subsequent Gaussian update remain inexpensive.
+    """
+
+    active = membership >= 0
+    if not np.any(fixed) or np.any(fixed[~active] != 0.0):
+        return None
+    dimension, width = design.shape[2], fixed.shape[2]
+
+    def solve(selected: np.ndarray) -> Array:
+        matrix = design[selected].reshape(-1, dimension)
+        target = fixed[selected].reshape(-1, width)
+        if not matrix.size:
+            return np.zeros((dimension, width))
+        column_scale = np.max(np.abs(matrix), axis=0)
+        column_scale = np.where(column_scale > 0.0, column_scale, 1.0)
+        target_scale = np.max(np.abs(target), axis=0)
+        target_scale = np.where(target_scale > 0.0, target_scale, 1.0)
+        normalized = matrix / column_scale
+        weights = np.linalg.lstsq(normalized, target / target_scale, rcond=None)[0]
+        return weights * target_scale / column_scale[:, None]
+
+    try:
+        common = solve(active)
+        represented = np.einsum("fpd,dq->fpq", design, common)
+        represented[~active] = 0.0
+        if np.all(np.isfinite(common)) and _same_fixed_map(fixed, represented):
+            return common
+        maps = np.stack([solve(membership == level) for level in range(levels)])
+        represented = np.zeros_like(fixed)
+        represented[active] = np.einsum(
+            "fpd,fdq->fpq", design[active], maps[membership[active]]
+        )
+        if np.all(np.isfinite(maps)) and _same_fixed_map(fixed, represented):
+            return maps
+    except (FloatingPointError, np.linalg.LinAlgError):
+        pass
+    return None
 
 
 def _names(
@@ -217,7 +277,11 @@ class RandomEffectTerm:
 
 @dataclass(frozen=True, slots=True)
 class CenteredAssociation:
-    """Certified identity ``X_fixed = Z_term @ coefficient_map``."""
+    """Certified ``X_f = Z_f H_level(f)``; a matrix H is shared by all levels.
+
+    ``coefficient_map`` has shape ``(random, fixed)`` for a common map or
+    ``(levels, random, fixed)`` for level-dependent fixed-effect absorption.
+    """
 
     fixed_block: str
     term: str
@@ -228,8 +292,8 @@ class CenteredAssociation:
         if not self.fixed_block or not self.term:
             raise ValueError("a centered association needs fixed and term names")
         matrix = np.asarray(self.coefficient_map, dtype=float)
-        if matrix.ndim != 2 or not np.all(np.isfinite(matrix)):
-            raise ValueError("coefficient_map must be a finite matrix")
+        if matrix.ndim not in (2, 3) or not np.all(np.isfinite(matrix)):
+            raise ValueError("coefficient_map must be a finite matrix or level array")
         object.__setattr__(self, "coefficient_map", _frozen(matrix))
         if not self.name:
             object.__setattr__(self, "name", f"{self.fixed_block}|{self.term}")
@@ -869,6 +933,7 @@ def compile_factor_graph(
 
     centered: list[CompiledCenteredAssociation] = []
     centered_names: set[str] = set()
+    centered_pairs: set[tuple[int, int]] = set()
     for declaration in model.centered_associations:
         if declaration.name in centered_names:
             raise ValueError("centered association names must be unique")
@@ -881,21 +946,52 @@ def compile_factor_graph(
                 f"centered association references unknown block {error.args[0]!r}"
             ) from error
         matrix = declaration.coefficient_map
-        if matrix.shape != (term.dimension, block.dimension):
+        if matrix.shape not in (
+            (term.dimension, block.dimension),
+            (term.levels, term.dimension, block.dimension),
+        ):
             raise ValueError(
                 f"centered association {declaration.name!r} map has wrong shape"
             )
-        represented = np.einsum(
-            "fpd,dq->fpq", term.declaration.design, matrix, optimize=True
-        )
+        if matrix.ndim == 2:
+            represented = np.einsum(
+                "fpd,dq->fpq", term.declaration.design, matrix, optimize=True
+            )
+        else:
+            represented = np.einsum(
+                "fpd,fdq->fpq", term.design, matrix[term.factor_levels]
+            )
         represented[term.factor_levels < 0] = 0.0
-        if not _same_predictor_map(block.declaration.design, represented):
+        if not _same_fixed_map(block.declaration.design, represented):
             raise ValueError(
                 f"centered association {declaration.name!r} fails predictor identity"
             )
         centered.append(
             CompiledCenteredAssociation(declaration, block.index, term.index)
         )
+        centered_pairs.add((block.index, term.index))
+
+    # Whole low-level blocks retain their declared (possibly correlated) prior.
+    # Formula construction can additionally split independently-priorized columns.
+    for block in fixed:
+        for term in terms:
+            if (block.index, term.index) in centered_pairs:
+                continue
+            mapping = _find_absorption_map(
+                block.design, term.design, term.factor_levels, term.levels
+            )
+            if mapping is None:
+                continue
+            base = name = f"{block.name}|{term.name}"
+            suffix = 2
+            while name in centered_names:
+                name = f"{base}#{suffix}"
+                suffix += 1
+            declaration = CenteredAssociation(block.name, term.name, mapping, name)
+            centered.append(
+                CompiledCenteredAssociation(declaration, block.index, term.index)
+            )
+            centered_names.add(name)
 
     shifts: list[CompiledInvariantShift] = []
     shift_names: set[str] = set()

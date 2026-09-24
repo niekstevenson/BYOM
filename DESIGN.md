@@ -2,8 +2,9 @@
 
 `LMM.sample_mcmc` is the active interface in this directory. It accepts either
 a `FactorGraphModel` or the shared unary `HuangWandModel`, which is compiled to
-the same graph engine. The standard `framework/` sampler remains separate and
-keeps its transition unchanged.
+the same graph engine. The standard `framework/` sampler remains separate;
+shared numerical repairs and validation changes are recorded in the experiment
+ledger.
 Common model declarations, covariance algebra, safe array writing and rank-ESS
 calculations are shared utilities; `LMM.Site` adds observation multiplicity.
 See [README.md](README.md) for current commands and the consolidated benchmark
@@ -31,9 +32,41 @@ and records both directions of factor/block incidence. The state caches the
 complete predictor and every factor score. Candidate changes are constructed
 as sparse predictor deltas over incident factors.
 
-## Exact transition
+## Population construction
 
-The baseline transition is:
+`population_sweeps=N` optionally requests an explicit construction budget before
+ordinary warm-up. Zero preserves chain initialization. A positive budget uses
+`2 * max(32, largest_paid_block_dimension + 2, ceil(chains/2))` complete members
+and full Huang--Wand covariance throughout. Each half is updated with generalized
+elliptical slice sampling using robust Student references fitted only to the
+held opposite half. Certified coordinates `alpha_g = b_g + sum H_g beta` recover
+the framework's local coordinates for unary models and extend to crossed terms.
+Conditional targets remain the live Gaussian prior and all incident true factors.
+Every rejected bracket is charged; accepted predictor/log-likelihood panels are
+installed directly without a duplicate endpoint call. Eight free Gaussian
+association/covariance scans per member update the hierarchy each sweep.
+
+After exactly N sweeps, the existing finite-difference procedure fits the chart
+bank once. Within each fixed population stratum, select the complete member
+minimizing the worst conditional squared Mahalanobis distance per dimension.
+This distance only ranks starts: there is no radius cutoff, regret-based early
+stop or implicit maximum of 100 sweeps. All coefficients, covariance, predictors,
+likelihood caches and the selected RNG travel together. This selected population
+is initialization, not retained posterior output. Ordinary warm-up follows, then
+the established exactly corrected production sampler.
+
+N is a declared experimental budget, not an established optimal automatic
+allocation. Construction log-likelihood traces, true rows, batches and eventual
+retained diagnostics measure its value. A finite warm-up and a favorable
+proposal-distance score do not establish convergence. The
+[budget comparison](../output/lmm-refinement-study/surrogate-integration/population-budget-study/PLAN.md)
+tests this explicitly. The preceding fatal 99% Student-radius screen was removed:
+Student proposals have full support, so that heuristic could not justify
+rejecting an otherwise valid handoff before measuring actual retained mixing.
+
+## Prior-based transition
+
+The underlying prior-based transition is:
 
 1. Update each fixed block by Gaussian-prior pCN and one joint likelihood
    decision per chain.
@@ -52,10 +85,13 @@ its proposal is reversible for the live Gaussian prior.
 Discarded warm-up can adapt pCN scales. The scales, term order, structural
 routes, and graph communities are fixed during retained sampling.
 
-## Experimental proposal geometry and interweaving
+## Conditional proposal geometry and interweaving
 
-The default remains `proposal="prior"`. The crossed development experiments
-also expose these alternatives through the same engine:
+The low-level default remains `proposal="prior"`. The selected benchmark
+baseline uses `quadratic_t`, four charts, both interweaves and supplementary
+Hamiltonian transport. Its complete sweep is outlined in the
+[README](README.md#selected-baseline-algorithm). The same graph engine supports
+the following proposal geometry:
 
 - `proposal="quadratic"` fits one frozen quadratic per likelihood factor
   halfway through discarded warm-up. It uses `2*p**2` new predictor rows per
@@ -146,6 +182,22 @@ the parent run is already charged. See the controls and limitations in
 The cached-cloud regression constructor was removed after its bounded LNR
 comparisons failed to improve mixing. Its implementation and results remain in
 the experiment source archives.
+
+The first factorwise Matérn/GESS proposal was retired after its matched
+2,000-warm-up comparisons reduced minimum ESS on both DDM25 and LNR. It omitted
+population construction and removed independent chart jumps, so that result
+does not rule out combining these mechanisms. Later isolated tests preserve
+both and use a finite cheap MH subchain with a true endpoint correction; their
+results are in [the refinement ledger](EXPERIMENTS_REFINEMENT.md). Eight fresh
+corrected-source runs tested the random-effect-only variant with population
+warm-up and with the original 6,000-sweep warm-up. DDM remained well mixed,
+but neither common policy improved the replicated LNR baseline. Those surrogate
+implementations remain in the experiment artifacts, without an active runtime
+option in this directory. This conclusion concerns the tested proposal and fit
+policies, not surrogate methods as a family. The shared
+GESS primitive remains available; the first tested integration and
+its target/cost derivation are preserved in the
+[experiment archive](../output/lmm-refinement-study/surrogate-integration/source-surrogate-integration.zip).
 
 `interweave="location"` adds a noncentered fixed-coefficient move: one fixed
 block per sweep, in a deterministic cyclic schedule, is updated while deviations
@@ -295,13 +347,22 @@ Compiler-certified identities enable three exact efficiency kernels:
 
 - A centered association samples an associated fixed block conditional on
   centered random effects, then counter-shifts the deviations. Predictors and
-  likelihood caches are unchanged.
+  likelihood caches are unchanged. Maps may be common `(d,p)` matrices or
+  level-dependent `(G,d,p)` arrays. The compiler discovers and certifies
+  `X_g=Z_g H_g` from the declared designs; Gaussian prior precision contributes
+  `sum_g H_g.T @ inv(Sigma) @ H_g`. A correlated fixed block is kept whole.
 - An invariant crossed shift samples the exact Gaussian conditional along a
   direction that adds to every level of one term and subtracts from another.
   Predictors and likelihood caches are unchanged.
 - A strict aligned two-level nesting updates leaf coordinates in one factor
   pass, samples the fixed and parent coordinates with Gaussian message algebra,
   and recovers child deviations while holding leaf predictors fixed.
+
+Automatic population cadence, state-dependent local repairs and experimental
+fixed/term coupling are retired. Their source and research records are archived;
+they are not options in the current sampler. A joint nullspace plan rejects
+numerical rank reduction that would leave
+any skipped fixed-effect direction without an update.
 
 For a general crossing, optional graph communities jointly propose their random
 effects and score the union of incident factors once. Communities come from a
@@ -335,6 +396,13 @@ caller-supplied immutable target identity for opaque callbacks. State arrays
 have a content digest. Resume rebuilds the predictor, exactly reevaluates every
 stored factor endpoint, verifies its cache, charges that work, and resumes from
 the stored random streams.
+
+Frozen quadratic guides are restored through validation-only `from_record`
+construction: their stored arrays are preserved exactly. New guide construction
+may repair small negative rounding eigenvalues, but only in affected factor
+matrices. Reapplying that repair to saved guides changes the proposal and breaks
+bitwise continuation, even when the resulting kernel still has an exact MH
+correction. Both single-guide and four-chart continuation paths are tested.
 
 The bundled benchmark runner derives that opaque target identity from the
 likelihood callback source and its captured data and settings. Changing the

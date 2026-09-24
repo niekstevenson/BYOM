@@ -80,9 +80,10 @@ def prepare_nullspace(compiled: CompiledFactorGraph) -> NullspacePlan:
             fixed_dimension + term.effect_slice.start,
             fixed_dimension + term.effect_slice.stop,
         )
-        columns[term_slice] = np.tile(
-            -item.declaration.coefficient_map, (term.levels, 1)
-        )
+        mapping = item.declaration.coefficient_map
+        columns[term_slice] = -np.broadcast_to(
+            mapping, (term.levels, term.dimension, block.dimension)
+        ).reshape(term.levels * term.dimension, block.dimension)
         directions.extend(columns.T)
     for item in compiled.invariant_shifts:
         column = np.zeros(dimension)
@@ -108,6 +109,28 @@ def prepare_nullspace(compiled: CompiledFactorGraph) -> NullspacePlan:
         tolerance = 256.0 * np.finfo(float).eps * max(raw.shape) * diagonal[0]
         rank = int(np.count_nonzero(diagonal > tolerance))
         basis = orthogonal[:, :rank]
+        # These fixed blocks skip their ordinary paid update. Rank reduction
+        # must therefore retain their complete joint fixed-coordinate support,
+        # even when the effect parts make declared columns nearly parallel.
+        covered = np.zeros(fixed_dimension, dtype=bool)
+        for item in compiled.centered_associations:
+            covered[compiled.fixed_blocks[item.fixed_index].coefficient_slice] = True
+        projected = basis[:fixed_dimension][covered]
+        if projected.shape[0]:
+            row_scale = np.linalg.norm(projected, axis=1)
+            normalized = projected / np.where(row_scale > 0, row_scale, 1)[:, None]
+            singular = np.linalg.svd(normalized, compute_uv=False)
+            threshold = (
+                256.0 * np.finfo(float).eps * max(normalized.shape) * singular[0]
+                if singular.size
+                else 0.0
+            )
+            if np.count_nonzero(singular > threshold) < projected.shape[0]:
+                raise ValueError(
+                    "joint nullspace numerical rank loses fixed-effect directions; "
+                    "rescale the model coherently, or disable structural updates "
+                    "with use_structural_routes=False and joint_nullspace=False"
+                )
         _predictor_error(
             compiled,
             basis[:fixed_dimension].T,
