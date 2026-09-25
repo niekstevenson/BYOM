@@ -1,124 +1,233 @@
-# Automatic guide refinement and local kernel selection
+# Learning guides and local mechanisms during MCMC
 
-Enable with `sample_mcmc(model, iterations, adapt_mechanisms=True)` or the
-benchmark flag `--adapt-mechanisms`. All decisions use the compiled factor graph,
-paid likelihood values and observed transitions. No model name, coordinate name
-or benchmark-specific threshold enters the controller.
+Use `sample_mcmc(model, 4000, warmup=1000, adapt_mechanisms=True)` to learn
+through both warm-up and retained sampling. `True` and `"online"` are equivalent;
+`"warmup"` learns the same mechanisms but freezes before retention. `False`
+keeps the original sampler and remains the default. The benchmark equivalents
+are `--adapt-mechanisms` and `--adapt-mechanisms warmup`.
 
-The existing population construction remains unchanged. A controller then learns
-during discarded warm-up, in 64-sweep windows. It shares evidence across chains,
-but decides separately for each likelihood factor and random-effect level.
-The learned guide and local mixtures are fixed during retention. Warm-up may
-contain many updates; a single midpoint is no longer imposed. This first version
-does not adapt during retained sampling or stop automatically on ESS/Rhat.
+The controller uses the compiled factor graph, paid likelihood values and
+observed trajectories. It contains no benchmark labels or native coordinate
+names. Local updates query only their incident factors. Guide fitting stays
+factorwise, with no dense covariance across all sites.
 
-## Guide decisions
+## Guide learning without new likelihood queries
 
-`graph_guidance.py` keeps at most 256 supported paid current/proposed pairs per
-factor, including rejected proposals from local, fixed, scalar and covariance
-moves. It separately counts unsupported endpoints. The residual is
-`(log L(new) - log L(old)) - (q(new) - q(old))`, so arbitrary quadratic constants
-cancel. Monitoring needs no new likelihood queries.
+`graph_guidance.py` retains at most 256 current/proposed endpoint pairs per
+factor, including rejected proposals. Unsupported endpoints are counted
+separately. The regression response is the likelihood difference minus the
+current quadratic's predicted difference; constants cancel. The design has
+linear and symmetric quadratic differences, with columns scaled to remove
+coordinate units.
 
-A factor must have at least 32 fresh pairs and mismatch at two consecutive
-window boundaries. The initial trigger is a 75th-percentile absolute residual
-above 0.5 log units and median scaled movement above 0.01. These are generic
-heuristics, not posterior-accuracy bounds. In a crossed model, many smaller
-factor errors may accumulate without passing an individual-factor threshold.
+Generalized cross-validation chooses a ridge penalty for the correction,
+including zero penalty and the unchanged chart as candidate endpoints. This
+replaces fixed mismatch, movement, persistence and percentage-improvement
+thresholds. Even pairs train the regression; odd pairs evaluate it. These are
+dependent observations, so GCV is a practical regularization estimate, not an
+IID validation theorem. Curvature is projected to positive semidefinite form
+before evaluating the resulting candidate.
 
-Distinct alternating paid pairs are used for anchor selection and validation;
-these are dependent chain observations, not an independent test set. The
-controller first looks for an existing chart whose clipped squared residual
-loss is at least 20% lower than chart zero's. A successful promotion swaps the
-charts for that factor at zero likelihood cost, preserving the entire bank.
-Otherwise, it buys one local finite-difference chart at a cached endpoint,
-costing exactly `2 * response_dimension**2` rows for each selected factor. All
-probes for a factor share a callback. Nonfinite probe sets are rejected.
+Existing charts and the new candidate are compared using
+`1 - exp(-abs(actual_difference - predicted_difference))`. This bounded overlap
+proxy uses the natural scale of a log Metropolis correction. A Bayesian
+bootstrap weighting of the validation pairs selects a chart; there is no
+required 20% improvement and no permanent exclusion after a poor window.
+The bootstrap is a soft selection heuristic, not calibrated posterior odds
+for improved ESS.
 
-A new chart also needs at least 20% validation-loss improvement. When installed,
-old chart zero is preserved in the mixture, and other old charts are retained
-by their incremental coverage of validation differences. Unchanged factors
-retain their numerical arrays. The number of charts does not grow. The
-single-chart case has no spare slot to preserve a previous chart.
+Promoting an existing chart swaps it with chart zero and preserves the bank.
+Installing a regression preserves old chart zero and retains other charts by
+coverage of the paid validation differences. The bank does not grow. A
+single-chart guide has no spare slot to preserve the old chart. Replacing a
+guide clears its geometry caches.
 
-New guides clear conditional-geometry caches. Their probes are charged under
-`quadratic:refresh` in `warmup`; successful and rejected fits are both billed.
-Refits cease one full window before retention so changed geometry is exercised
-during warm-up. Lower prediction loss is not a guarantee of higher joint ESS.
+Routine guide learning costs **zero additional likelihood rows**. Initial
+finite-difference construction is unchanged and fully charged. The old selective
+finite-difference refit path was removed from this controller. Thus adaptation
+frequency no longer makes an automatic commitment to buying more probes.
 
-## Local transition decisions
+## Learning slice dimension and frequency
 
-`graph_selection.py` compares the existing Student Metropolis transition with
-Student-augmented elliptical slice updates of approximately one quarter, one
-half and all local coordinates, removing duplicate dimensions. The subset is
-chosen uniformly in whitened coordinates. Every rejected bracket is a charged
-likelihood evaluation; finished chains leave the pending batch.
+`graph_selection.py` considers Metropolis and every slice dimension `1..d` for
+a random-effect level of dimension `d`. The slice subset is uniform in whitened
+coordinates. Its exact auxiliary/likelihood correction is unchanged, and every
+rejected bracket is billed.
 
-Each level uses one method throughout a learning window, shared across chains.
-The controller observes the whole composed trajectory through local predictor
-projections, so structural shifts preserving likelihood predictors cannot win
-merely by moving coefficient representations. Whitening is fixed from the first
-window. Linear, squared and pairwise-product features share pooled scales across
-all candidate methods. Previously observed arms are rescored under those same
-scales. The score uses normalized squared displacement at lags 1, 4 and 16,
-divided by the lag and measured likelihood cost. It aggregates across lags and
-takes a lower feature quantile. Even lags and quadratic features penalize
-back-and-forth reflection without exploration.
+One method per level is held for a learning window, shared across chains.
+Predictor projections avoid rewarding coefficient shifts that leave likelihoods
+unchanged. Linear, squared and cross-product features are whitened using the
+first window; feature scales are fixed at the same time so every historical
+reward uses the same units.
+Displacements at lags 1, 4 and 16, divided by lag, penalize reflection without
+exploration. A lower feature quantile supplies a mixing proxy, divided by actual
+row cost. Global sweep costs are allocated by factor incidence.
 
-This is a short-window mixing proxy, not an ESS estimate and not optimization
-of the single worst diagnostic coordinate. Whole-sweep likelihood overhead is
-allocated to levels by incident-factor counts, so global paid moves are not
-treated as free. Chart construction is separately charged to the full run.
+Each chain's whole-window log reward contributes one observation. Empirical
+reward means and variation supply uncertainty, with observations from other
+levels of the same term informing untried dimensions. Simulated reward draws
+estimate how often each method looks best. These frequencies replace the
+80:20 preference, cubic reward exponent, 20% Metropolis floor and slow-motion
+trigger. All methods retain inverse-window-count exploration. This learns both
+dimension and slice frequency; it does not equate slice's eventual acceptance
+with efficient movement.
 
-Slow levels receive repeated trials; scheduled exploration also revisits other
-levels. Once each arm has two observations, exploration is bounded and most
-windows use the learned allocation. Level estimates are shrunk toward the
-other levels of their term. Retained weights change smoothly with estimated
-relative efficiency and amount of evidence: a 14% and a 16% estimated gain do
-not receive qualitatively different treatment. Confidence is `n / (n + 2)`
-for `n` observed windows; relative score enters cubically, with an initial
-80:20 preference for the original transition versus all slice alternatives.
-The normalized allocation receives 78% of the mixture, uniform exploration
-receives 2%, and the original transition receives another 20%. Thus every
-candidate keeps some probability and the reference kernel retains at least
-20%. The weights are fixed before retention, so this exploration introduces
-no retained adaptation. With zero warm-up the original kernel is used.
-Proposal-scale adaptation uses only Metropolis updates and its own
-count; slice's eventual acceptance of one is not an acceptance-rate signal.
+The uncertainty model is heuristic: chains share learning, warm-up is transient,
+and changing guides alter the reward distribution. Its winner frequencies are
+not posterior probabilities of optimal ESS. Final retained
+ESS and Rhat remain necessary evidence about the whole composed sampler.
 
-An earlier version used a two-window/15%-gain eligibility cutoff. It is
-preserved in the study's `source/v1` snapshot, not the active allocation rule.
-Benchmark decisions consider the sizes of gains and regressions and their
-costs across examples; passing a diagnostic threshold is not a rule that a
-mechanism must win on every model.
+## Continued adaptation and its mathematical scope
 
-## Target, accounting and continuation
+Windows begin at 64 sweeps (four times the largest reward lag). Subsequent
+window lengths are `64 + j + U{0,...,floor(sqrt(64+j))}` after `j` completed
+windows. The randomized, slowly growing clock keeps learning throughout a
+5,000-sweep run and reduces update frequency eventually. Its RNG and partial
+window are checkpointed. This is an AIR-inspired schedule, not an automatic
+proof of convergence for these models.
 
-For a fixed guide, each Metropolis and Student-augmented slice kernel preserves
-the declared collapsed Huang–Wand conditional. Selection probabilities are fixed
-before retention and do not depend on the state being updated. Sharing a random
-method choice across chains is a state-independent mixture of product invariant
-kernels. The usual local/fixed/hierarchy composition therefore retains its
-target; neither guide prediction nor a controller reward replaces the true
-likelihood. This argument does not assert that finite warm-up establishes
-convergence.
+Online mode keeps learning charts and method choices after retention begins.
+It also continues the existing diminishing-gain Metropolis scale and covariance
+Hamiltonian step-size updates, and refreshes scalar-coordinate allocations
+from the rolling covariance history. Scale adaptation counts actual Metropolis
+updates, not slice acceptances. The declared target and true likelihood stay
+unchanged.
 
-`result.mechanism_diagnostics` records guide evidence and decisions, paid refit
-attempts, free promotions, local trial scores, learned probabilities, and actual
-retained usage/rows by method. Standard stage/factor/kernel accounting includes
-all probes and failed brackets. Checkpoints save partial windows, guide buffers,
-scores, selected mixtures and the controller's separate RNG. Resume with the
-same `adapt_mechanisms` setting. Disabling the controller preserves the original
-transition and checkpoint fingerprint.
+For any fixed choice of guide, method and tuning, the component transitions
+preserve the declared Huang–Wand target. That fact does **not** establish
+stationarity of the entire history-dependent process. Adaptive convergence
+results need additional conditions such as containment or simultaneous drift;
+these have not been proved for this generic black-box family. Exact correction
+remains in each transition, but online sampling has a weaker guarantee than
+freezing before retention. The `"warmup"` mode supplies that comparison without
+changing controller algorithms.
+The modes also differ in switching cadence: online learning holds a method
+through an attribution window, whereas frozen sampling draws from its fixed
+mixture every sweep. Their end-to-end comparison does not isolate adaptation
+from that cadence change.
 
-Primary-source rationale and the limits of movement-based selection are in the
-[literature audit](../output/lmm-controller-20260925/CONTROLLER_LITERATURE.md).
-The [study directory](../output/lmm-controller-20260925/) preserves source
-snapshots, controls, configurations, charged summaries and named draws.
+Not every constant has disappeared. The 256-pair memory bound, feature family,
+reward lags/quantile, first-window whitening, 256 cheap uncertainty draws and
+initial window length remain design/resource choices. Existing Metropolis/HMC
+acceptance targets and numeric stability bounds also remain. Learning all such
+choices recursively would add another controller; the present change focuses
+on the former mechanism vetoes and the warm-up boundary.
 
-## Development evidence
+## Accounting and continuation
 
-The active implementation is the study's `source/soft` algorithm. Comparisons
+`result.mechanism_diagnostics` records mode, phase, guide regressions and chart
+choices, local rewards and uncertainty, window boundaries, probabilities and
+actual production usage/rows. All true likelihood calls retain standard factor,
+kernel and stage accounting. Regression and bootstrap work have no hidden oracle
+calls. Mean same-site batch sizes and grouped fractions remain separate metrics.
+
+Checkpointing saves both controller RNGs, partial learning windows, paid-pair
+buffers, installed guides, scales, covariance-history allocations and chain
+states. Online learning never resets or finalizes merely because a requested
+retained horizon ends, so extending a run follows the same trajectory as a
+single uninterrupted run (apart from the separately charged cache verification).
+Enabled controller checkpoints from `f1940a1` require that version of the code;
+the controller fingerprint now records version 2 and the adaptation mode.
+
+The [primary-source review](../output/lmm-online-20260925/LITERATURE.md) records
+the oracle, query cost, batching and theorem assumptions of the motivating
+papers. Single-seed benchmark comparisons measure practical behavior;
+convergence diagnostics alone do not establish the absence of adaptive bias.
+
+## Current online-controller evidence
+
+The final implementation matches the study's frozen `source/online-v2/LMM`.
+All runs used four chains, seed 20260924, one worker and one BLAS thread, with
+fresh construction and starts. Only immutable data and completed comparison
+results were reused. The table reports the minimum rank bulk ESS and maximum
+rank-normalized split Rhat across all declared diagnostic families. Rows include
+initial construction, warm-up, rejected proposals and retained sampling.
+Population construction used 100 sweeps for LNR and 50 for the other models,
+separately from the displayed warm-up and retained counts.
+
+| Model | Warm-up + retained | Total likelihood rows | Min ESS | Max Rhat | ESS/row vs original baseline | ESS/row vs previous controller |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 | 1,000 + 4,000 | 2,197,967 | 408.32 | 1.01063 | −3.9% | −10.7% |
+| LNR | 1,000 + 4,000 | 2,363,630 | 145.76 | 1.03387 | +154.6% | +15.2% |
+| Crossed DDM, 25 × 12 | 500 + 4,500 | 44,024,207 | 447.11 | 1.01124 | +185.0% | +245.2% |
+| Curved skew ridge | 500 + 4,500 | 1,156,514 | 302.23 | 1.01412 | +214.0% | +300.3% |
+
+The previous controller is `f1940a1`, not the new controller with learning
+stopped at warm-up. All four final runs met ESS > 100 and Rhat < 1.05. These
+thresholds describe the results; they did not decide whether to retain a
+mechanism. The DDM cost regression is retained alongside substantial gains on
+LNR, crossed effects and the curved ridge. No second seed was run.
+
+The cheap 500 + 1,500 comparisons against the **new** warm-up-only mode improved
+ESS per row by 136.7% on DDM25 and 49.0% on LNR. Those runs also differ in method
+switching cadence, as described above. The small 8 × 5 crossed run remained
+weak: 3,209,074 rows, ESS 58.01, Rhat 1.07962, and ESS per row 2.4% below the
+previous controller and 64.6% below the original baseline. A strong larger
+crossed result does not erase that failure to mix well at the cheap horizon.
+
+Family-level results matter. On the full crossed model, participant effects
+and correlations improved ESS per row by 344% and 331% versus the original
+baseline; fixed `log_sv` became limiting and was 1.6% worse per row. Every
+declared LNR and ridge family improved against that baseline. DDM was mixed:
+native/reporting and raw families lost efficiency, while conditional and
+individual families improved. See the
+[family comparisons](../output/lmm-online-20260925/FINAL_FAMILIES.md).
+These combined runs do not isolate guide learning, slice selection and scale
+adaptation as separate causes.
+
+| Model | Mean rows per same-factor callback | Fraction in batches > 1 |
+|---|---:|---:|
+| DDM25 | 3.796 | 95.72% |
+| LNR | 3.736 | 93.05% |
+| Crossed DDM, 25 × 12 | 3.796 | 96.10% |
+| Curved skew ridge | 3.978 | 95.74% |
+
+Batching worsened relative to the previous controller, whose corresponding
+means were 4.278, 4.546, 4.222 and 4.625. Slice brackets finish at different
+steps across chains. That is a real trade-off even where ESS per row improves.
+The full crossed run installed 2,562 regression charts and promoted 6,740
+existing charts; it had 45 retained learning windows. Routine guide learning
+bought no new likelihood rows in any run.
+
+A small analytic Huang–Wand Gaussian target provides an independent moment
+comparison. The final version used 91,203 rows; its independent callback counter
+reconciled with reported costs. Its largest standardized discrepancy was
+E[tau]: 1.419905 versus quadrature 1.400871, or 2.71 descriptive joint-chain
+batch-error units. This is visible uncertainty, not evidence of zero adaptive
+bias. The tau-squared moment has infinite posterior variance, so its reported
+batch error is not a calibrated finite-variance MCSE. See the
+[moment report](../output/lmm-online-20260925/runs/known-target-online-v2/REPORT.md).
+Saved-parameter means on the four larger targets shifted by at most 0.206
+baseline posterior standard deviations; those baselines are not ground truth.
+
+The new study charged **65,053,442 likelihood rows across 16 lineages**, including
+both code versions, four fresh warm-up-only controls and two small analytic
+probes. Historical controls and saved prefixes were not billed twice.
+The first version exposed inconsistent reward normalization and cancellation
+in the quadratic regression; these were corrected before the final longer
+runs. Both versions remain in the research record. Physical callbacks, callback
+seconds, wall time, stage costs, mechanism usage and reproduction details are
+in the [complete ledger](../output/lmm-online-20260925/COLLECTION.md),
+[matched comparisons](../output/lmm-online-20260925/COMPARISONS.md) and
+[run harness](../output/lmm-online-20260925/HARNESS.md).
+
+Focused checks covered reflection-sensitive rewards, paid-row accounting and
+checkpoint continuation through partial warm-up and retained learning windows,
+including exact continuation when extending the retained horizon. Compilation
+and those checks passed; no broad validation suite or multiple-seed campaign
+was used.
+
+For example, reproduce the final LNR configuration from the repository root:
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python -m benchmarks.run_lmm lnr \
+  --adapt-mechanisms --population-sweeps 100 --warmup 1000 --iterations 4000 \
+  --chains 4 --seed 20260924 --workers 1 --output output/online-lnr
+```
+
+## Previous warm-up-only controller evidence
+
+The previous controller, committed as `f1940a1`, used the study's `source/soft` algorithm. Comparisons
 use four chains and seed 20260924, matching data, population construction budget,
 warm-up and retained horizon. Every row count includes construction, warm-up,
 failed proposals and retained sampling. Prior baseline results were reused as
@@ -177,13 +286,13 @@ rule out the algorithm families. In particular, damping improved DDM but reduced
 cheap LNR mixing, and broader slice trials did not fix the tested LNR reward.
 Fitting the damping strength from paid likelihood differences improved the
 cheap LNR pilot, so it also received matched 1,000 + 4,000 comparisons. Those
-reduced ESS per row by 19.2% on LNR and 36.3% on DDM25 relative to the active
-controller. The additional regularization is therefore not in the active
-implementation; this decision uses both longer comparisons, rather than a
+reduced ESS per row by 19.2% on LNR and 36.3% on DDM25 relative to that study's
+soft controller. That old/new interpolation rule was not retained in that
+implementation; the decision used both longer comparisons, rather than a
 single diagnostic cutoff. See the
 [regularization experiment](../output/lmm-controller-20260925/REGULARIZED_GUIDE.md).
 
-The complete new study charged **115,421,995 likelihood rows**, including its
+That previous study charged **115,421,995 likelihood rows**, including its
 fresh ridge baseline and all tested variants. Historical baseline results and
 saved prefixes are not counted twice. Paid selective refit probes account for
 44,572 of those rows; rejected fits are included. Most research cost went to

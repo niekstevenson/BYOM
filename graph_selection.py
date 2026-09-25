@@ -1,9 +1,11 @@
-"""Learn local transition choices from discarded, fully charged windows.
+"""Learn local transition choices from fully charged sampling windows.
 
 The reward is a multi-lag mixing proxy, not an ESS estimate. Decisions are
-pooled across chains and held fixed throughout a window. Retention uses a
-fixed mixture learned in warm-up; none of its probabilities depend on the
-current state. No likelihood is called by this controller.
+pooled across chains. Online learning holds each selected method fixed within
+its window. Frozen
+learning instead draws from its fixed mixture each sweep. No likelihood is
+called by this controller; uncertainty here is a selection heuristic, not
+posterior uncertainty about ESS.
 """
 
 from copy import deepcopy
@@ -56,88 +58,87 @@ def _mixing_rate(trace):
     return _rate(movement, features.var(axis=(0, 1)))
 
 
+def _combine_moments(count, mean, m2, samples):
+    """Merge whole-chain window rewards without treating iterations as IID."""
+    batch_mean = np.mean(samples)
+    batch_count = len(samples)
+    total = count + batch_count
+    delta = batch_mean - mean
+    return (
+        total,
+        mean + delta * batch_count / total,
+        m2 + np.sum(np.square(samples - batch_mean))
+        + delta * delta * count * batch_count / total,
+    )
+
+
+def _pooled_moments(count, mean, m2):
+    total = int(np.sum(count))
+    if total == 0:
+        return 0, 0.0, 0.0
+    average = float(np.sum(count * mean) / total)
+    scatter = float(np.sum(m2 + count * np.square(mean - average)))
+    return total, average, scatter / max(1, total - 1)
+
+
 class LocalController:
-    window = 64
+    # Four times the largest reward lag gives each lag multiple comparisons.
+    initial_window = 64
 
     def __init__(self, compiled, chains, seed):
-        self.compiled = compiled
-        self.chains = chains
+        self.compiled, self.chains = compiled, chains
         self.rng = np.random.default_rng(np.random.SeedSequence([seed, 73183]))
-        self.completed_windows = 0
-        self.sweeps = 0
+        self.completed_windows = self.sweeps = self.total_sweeps = 0
+        self.window = self.deadline = self.initial_window
+        self.previous_rows = 0.0
+        self.stage = "warmup"
         self.frozen = False
-        self.history = []
-        self.terms = []
-        self.projections = []
+        self.history, self.terms, self.projections = [], [], []
         for term in compiled.terms:
-            choices = np.asarray(
-                sorted(
-                    {
-                        0,
-                        max(1, term.dimension // 4),
-                        max(1, term.dimension // 2),
-                        term.dimension,
-                    }
-                )
-            )
+            choices = np.arange(term.dimension + 1)
             shape = (term.levels, len(choices))
-            feature_count = (
-                2 * term.dimension + term.dimension * (term.dimension - 1) // 2
-            )
-            self.terms.append(
-                dict(
-                    choices=choices,
-                    methods=np.zeros(term.levels, dtype=int),
-                    visits=np.zeros(shape, dtype=int),
-                    scores=np.zeros(shape),
-                    rates=np.zeros(shape),
-                    probabilities=np.eye(len(choices))[
-                        np.zeros(term.levels, dtype=int)
-                    ],
-                    rows=np.zeros(term.levels),
-                    mh_updates=np.zeros(term.levels, dtype=int),
-                    trace=[],
-                    centers=None,
-                    choleskies=None,
-                    feature_count=0,
-                    feature_sum=np.zeros((term.levels, feature_count)),
-                    feature_sumsq=np.zeros((term.levels, feature_count)),
-                    movement=np.zeros((*shape, 3, feature_count)),
-                    row_rates=np.zeros(shape),
-                    production_updates=np.zeros(shape, dtype=int),
-                    production_rows=np.zeros(shape, dtype=np.int64),
-                )
-            )
-            self.projections.append(
-                tuple(
-                    np.linalg.pinv(
-                        term.design[np.asarray(indices)].reshape(-1, term.dimension)
-                    )
-                    for indices in term.level_factors
-                )
-            )
+            features = 2 * term.dimension + term.dimension * (term.dimension - 1) // 2
+            probabilities = np.zeros(shape)
+            probabilities[:, 0] = 1.0
+            self.terms.append(dict(
+                choices=choices, methods=np.zeros(term.levels, dtype=int),
+                visits=np.zeros(shape, dtype=int), scores=np.zeros(shape),
+                reward_count=np.zeros(shape, dtype=int), reward_mean=np.zeros(shape),
+                reward_m2=np.zeros(shape), uncertainty=np.zeros(shape),
+                probabilities=probabilities, rows=np.zeros(term.levels),
+                mh_updates=np.zeros(term.levels, dtype=int), trace=[],
+                centers=None, choleskies=None,
+                feature_variance=np.zeros((term.levels, features)),
+                production_updates=np.zeros(shape, dtype=int),
+                production_rows=np.zeros(shape, dtype=np.int64),
+            ))
+            self.projections.append(tuple(
+                np.linalg.pinv(term.design[np.asarray(indices)].reshape(-1, term.dimension))
+                for indices in term.level_factors
+            ))
+
+    def begin_production(self):
+        """Switch reporting phase without resetting a partial learning window."""
+        self.stage = "production"
+
+    def _draw_methods(self, record):
+        record["methods"] = np.asarray([
+            self.rng.choice(record["choices"], p=p) for p in record["probabilities"]
+        ])
 
     def methods(self):
         if self.frozen:
             for record in self.terms:
-                record["methods"] = np.asarray(
-                    [
-                        self.rng.choice(record["choices"], p=p)
-                        for p in record["probabilities"]
-                    ]
-                )
-        return {
-            term.name: record["methods"]
-            for term, record in zip(self.compiled.terms, self.terms)
-        }
+                self._draw_methods(record)
+        return {term.name: record["methods"] for term, record in zip(self.compiled.terms, self.terms)}
 
     def observe_level(self, term, level, dimension, current, updated, factor_rows):
         record = self.terms[term]
-        if self.frozen:
-            arm = int(np.flatnonzero(record["choices"] == dimension)[0])
-            record["production_updates"][level, arm] += self.chains
-            record["production_rows"][level, arm] += factor_rows
-        else:
+        if self.stage == "production":
+            # Choices are the natural integer dimensions, including MH at zero.
+            record["production_updates"][level, dimension] += self.chains
+            record["production_rows"][level, dimension] += factor_rows
+        if not self.frozen:
             record["rows"][level] += factor_rows
             record["mh_updates"][level] += dimension == 0
 
@@ -151,191 +152,142 @@ class LocalController:
         if self.frozen:
             return
         local_rows = sum(float(r["rows"].sum()) for r in self.terms)
-        previous_rows = getattr(self, "previous_rows", 0.0)
-        overhead = max(0.0, total_rows - (local_rows - previous_rows))
-        incidence = sum(
-            len(indices)
-            for term in self.compiled.terms
-            for indices in term.level_factors
-        )
-        for term, record, projections in zip(
-            self.compiled.terms, self.terms, self.projections
-        ):
+        overhead = max(0.0, total_rows - (local_rows - self.previous_rows))
+        incidence = sum(len(indices) for term in self.compiled.terms for indices in term.level_factors)
+        for term, record, projections in zip(self.compiled.terms, self.terms, self.projections):
             features = []
-            for level, (indices, projection) in enumerate(
-                zip(term.level_factors, projections)
-            ):
-                predictor = state.predictors[:, np.asarray(indices)].reshape(
-                    self.chains, -1
-                )
+            for level, (indices, projection) in enumerate(zip(term.level_factors, projections)):
+                predictor = state.predictors[:, np.asarray(indices)].reshape(self.chains, -1)
                 features.append(predictor @ projection.T)
                 record["rows"][level] += overhead * len(indices) / max(1, incidence)
             record["trace"].append(np.stack(features, axis=1))
         self.previous_rows = sum(float(r["rows"].sum()) for r in self.terms)
         self.sweeps += 1
+        self.total_sweeps += 1
 
-    def update(self, sweep, *, final=False):
+    def _score_window(self, term, record):
+        traces = np.stack(record["trace"])
+        first_window = record["centers"] is None
+        if first_window:
+            references = [_reference(traces[:, :, level]) for level in range(term.levels)]
+            record["centers"] = np.stack([x[0] for x in references])
+            record["choleskies"] = np.stack([x[1] for x in references])
+        count = self.sweeps * self.chains
+        for level, arm in enumerate(record["methods"]):
+            features = _features(traces[:, :, level], record["centers"][level], record["choleskies"][level])
+            if first_window:
+                # Scalar reward histories cannot be rescored after changing
+                # feature scales. Fix their units with the reference geometry.
+                record["feature_variance"][level] = features.var(axis=(0, 1))
+            variance = record["feature_variance"][level]
+            movement = np.stack([
+                np.mean(np.square(features[lag:] - features[:-lag]), axis=0) / (2 * lag)
+                for lag in (1, 4, 16)
+            ])
+            rows_per_step = max(record["rows"][level] / count, 1e-12)
+            rewards = np.asarray([
+                np.log(max(_rate(movement[:, chain], variance) / rows_per_step, 1e-12))
+                for chain in range(self.chains)
+            ])
+            n, mean, m2 = _combine_moments(
+                record["reward_count"][level, arm], record["reward_mean"][level, arm],
+                record["reward_m2"][level, arm], rewards,
+            )
+            record["reward_count"][level, arm] = n
+            record["reward_mean"][level, arm] = mean
+            record["reward_m2"][level, arm] = m2
+            record["visits"][level, arm] += 1
+            record["scores"][level, arm] = np.exp(mean)
+
+    def _allocation(self, record):
+        counts, means, m2 = (record[key] for key in ("reward_count", "reward_mean", "reward_m2"))
+        n, mean, variance = _pooled_moments(counts, means, m2)
+        arms = len(record["choices"])
+        if not n:
+            return np.full(counts.shape, 1.0 / arms)
+        locations, errors = means.copy(), np.zeros_like(means)
+        for arm in range(arms):
+            pooled_n, pooled_mean, pooled_variance = _pooled_moments(counts[:, arm], means[:, arm], m2[:, arm])
+            for level in range(len(counts)):
+                local_n = counts[level, arm]
+                if local_n:
+                    local_variance = m2[level, arm] / (local_n - 1) if local_n > 1 else variance
+                    errors[level, arm] = np.sqrt(max(0.0, local_variance) / local_n)
+                else:
+                    # A cold level is a new replicate, not a precise estimate of
+                    # the term average. Preserve the observed cross-level spread.
+                    locations[level, arm] = pooled_mean if pooled_n else mean
+                    errors[level, arm] = np.sqrt(max(0.0, pooled_variance if pooled_n else variance))
+        record["uncertainty"] = errors
+        # Numerical integration resolution only; no temperature or reward power.
+        simulated = locations[None] + errors[None] * self.rng.normal(size=(256, *counts.shape))
+        ties = simulated == simulated.max(axis=-1, keepdims=True)
+        winners = np.argmax(np.where(ties, self.rng.random(simulated.shape), -1.0), axis=-1)
+        probabilities = np.stack([
+            np.bincount(winners[:, level], minlength=arms) / len(winners)
+            for level in range(len(counts))
+        ])
+        exploration = 1.0 / (1.0 + self.completed_windows)
+        return (1.0 - exploration) * probabilities + exploration / arms
+
+    def update(self, sweep, *, final=False, stage="warmup"):
         if self.frozen:
             return
+        self.stage = stage
         if not self.sweeps:
             self.frozen = final
             return
         if not final and self.sweeps < self.window:
             return
-        event = {"sweep": sweep, "window_sweeps": self.sweeps, "terms": {}}
+        self.completed_windows += 1
+        event = dict(sweep=sweep, stage=stage, window_sweeps=self.sweeps,
+                     exploration=1.0 / (1.0 + self.completed_windows), terms={})
         for term, record in zip(self.compiled.terms, self.terms):
-            choices = record["choices"]
             if self.sweeps >= 32:
-                traces = np.stack(record["trace"])
-                if record["centers"] is None:
-                    references = [
-                        _reference(traces[:, :, level]) for level in range(term.levels)
-                    ]
-                    record["centers"] = np.stack([x[0] for x in references])
-                    record["choleskies"] = np.stack([x[1] for x in references])
-                count = self.sweeps * self.chains
-                record["feature_count"] += count
-                for level, method in enumerate(record["methods"]):
-                    arm = int(np.flatnonzero(choices == method)[0])
-                    features = _features(
-                        traces[:, :, level],
-                        record["centers"][level],
-                        record["choleskies"][level],
-                    )
-                    record["feature_sum"][level] += features.sum(axis=(0, 1))
-                    record["feature_sumsq"][level] += np.square(features).sum(
-                        axis=(0, 1)
-                    )
-                    movement = np.stack(
-                        [
-                            np.mean(
-                                np.square(features[lag:] - features[:-lag]), axis=(0, 1)
-                            )
-                            / (2 * lag)
-                            for lag in (1, 4, 16)
-                        ]
-                    )
-                    rows_per_step = record["rows"][level] / count
-                    gain = 1.0 if record["visits"][level, arm] == 0 else 0.5
-                    record["movement"][level, arm] += gain * (
-                        movement - record["movement"][level, arm]
-                    )
-                    record["row_rates"][level, arm] += gain * (
-                        rows_per_step - record["row_rates"][level, arm]
-                    )
-                    record["visits"][level, arm] += 1
-                    variance = np.maximum(
-                        record["feature_sumsq"][level] / record["feature_count"]
-                        - np.square(
-                            record["feature_sum"][level] / record["feature_count"]
-                        ),
-                        1e-12,
-                    )
-                    for previous in np.flatnonzero(record["visits"][level]):
-                        rate = _rate(record["movement"][level, previous], variance)
-                        record["rates"][level, previous] = rate
-                        record["scores"][level, previous] = rate / max(
-                            record["row_rates"][level, previous], 1e-12
-                        )
-            visits, scores = record["visits"], record["scores"]
-            relative = scores / np.maximum(scores[:, :1], 1e-12)
-            # Pool ratios across levels of the same term, with an individual
-            # level retaining most of its evidence after repeated trials.
-            pooled = np.ones(len(choices))
-            for arm in range(1, len(choices)):
-                observed = (visits[:, 0] > 0) & (visits[:, arm] > 0)
-                if np.any(observed):
-                    pooled[arm] = np.median(relative[observed, arm])
-            evidence = np.exp(
-                (
-                    visits * np.log(np.maximum(relative, 1e-12))
-                    + np.log(np.maximum(pooled, 1e-12))
-                )
-                / (visits + 1)
-            )
-            # A noisy 14% gain is not qualitatively different from a 16% gain.
-            # Shrink uncertain arms but retain a small exploration component.
-            confidence = visits / (visits + 2.0)
-            weights = (
-                (0.2 / (len(choices) - 1))
-                * confidence
-                * np.exp(3.0 * np.clip(np.log(np.maximum(evidence, 1e-12)), -4.0, 4.0))
-            )
-            weights[:, 0] = 0.8
-            probabilities = 0.78 * weights / weights.sum(axis=1, keepdims=True)
-            probabilities += 0.02 / len(choices)
-            probabilities[:, 0] += 0.2
-            record["probabilities"] = probabilities
+                self._score_window(term, record)
+            record["probabilities"] = self._allocation(record)
             event["terms"][term.name] = dict(
-                dimensions=choices.tolist(),
-                selected_dimensions=record["methods"].tolist(),
-                visits=visits.tolist(),
-                scores=scores.tolist(),
-                probabilities=probabilities.tolist(),
+                dimensions=record["choices"].tolist(), selected_dimensions=record["methods"].tolist(),
+                visits=record["visits"].tolist(), scores=record["scores"].tolist(),
+                uncertainty=record["uncertainty"].tolist(), probabilities=record["probabilities"].tolist(),
             )
             if not final:
-                methods = np.zeros(term.levels, dtype=int)
-                for level in range(term.levels):
-                    # Persistent slow motion invites trials. Occasional
-                    # scheduled trials also revisit apparently easy levels.
-                    slow = record["rates"][level, 0] < 0.08
-                    needs_trial = slow and np.min(visits[level]) < 2
-                    explore = needs_trial or (self.completed_windows + level) % 4 == 0
-                    if explore:
-                        least = np.flatnonzero(visits[level] == visits[level].min())
-                        arm = int(least[(self.completed_windows + level) % len(least)])
-                    else:
-                        arm = int(self.rng.choice(len(choices), p=probabilities[level]))
-                    methods[level] = choices[arm]
-                record["methods"] = methods
+                self._draw_methods(record)
             record["rows"].fill(0)
             record["trace"].clear()
         self.history.append(event)
-        self.completed_windows += 1
         self.sweeps = 0
         self.previous_rows = 0.0
-        if final:
-            self.frozen = True
+        self.frozen = final
+        if not final:
+            base = self.initial_window + self.completed_windows
+            self.window = base + int(self.rng.integers(0, int(np.sqrt(base)) + 1))
+            self.deadline = self.total_sweeps + self.window
 
     def to_record(self):
-        return dict(
-            terms=deepcopy(self.terms),
-            history=deepcopy(self.history),
-            completed_windows=self.completed_windows,
-            sweeps=self.sweeps,
-            previous_rows=getattr(self, "previous_rows", 0.0),
-            frozen=self.frozen,
-            rng_state=deepcopy(self.rng.bit_generator.state),
-        )
+        return dict(terms=deepcopy(self.terms), history=deepcopy(self.history),
+                    completed_windows=self.completed_windows, sweeps=self.sweeps,
+                    total_sweeps=self.total_sweeps, window=self.window, deadline=self.deadline,
+                    previous_rows=self.previous_rows, stage=self.stage, frozen=self.frozen,
+                    rng_state=deepcopy(self.rng.bit_generator.state))
 
     @classmethod
     def from_record(cls, compiled, chains, seed, record):
         result = cls(compiled, chains, seed)
         result.terms = deepcopy(record["terms"])
         result.history = deepcopy(record["history"])
-        for name in ("completed_windows", "sweeps", "previous_rows", "frozen"):
+        for name in ("completed_windows", "sweeps", "total_sweeps", "window", "deadline",
+                     "previous_rows", "stage", "frozen"):
             setattr(result, name, record[name])
         result.rng.bit_generator.state = deepcopy(record["rng_state"])
         return result
 
     def diagnostics(self):
-        return dict(
-            window=self.window,
-            frozen=self.frozen,
-            windows=self.completed_windows,
-            history=deepcopy(self.history),
-            terms={
-                term.name: {
-                    key: record[key].tolist()
-                    for key in (
-                        "choices",
-                        "visits",
-                        "scores",
-                        "probabilities",
-                        "production_updates",
-                        "production_rows",
-                    )
-                }
-                for term, record in zip(self.compiled.terms, self.terms)
-            },
-        )
+        return dict(window=self.window, deadline=self.deadline, stage=self.stage,
+                    frozen=self.frozen, windows=self.completed_windows,
+                    history=deepcopy(self.history), terms={
+                        term.name: {key: record[key].tolist() for key in (
+                            "choices", "visits", "scores", "uncertainty", "probabilities",
+                            "production_updates", "production_rows")}
+                        for term, record in zip(self.compiled.terms, self.terms)
+                    })

@@ -1,13 +1,13 @@
 # LMM
 
-Standalone, exactly corrected MCMC for continuous additive mixed models with
+Standalone MCMC with true-likelihood corrections for continuous additive mixed models with
 value-only black-box likelihoods. `LMM/` imports only itself, NumPy and SciPy.
 The separate `framework/` sampler is not used.
 
 There is one production algorithm: shared covariance-collapsed population
 construction, followed by Student proposals and covariance transports. An
-optional controller learns selective guide refreshes and local slice mixtures
-during warm-up, then freezes its choices for retention.
+optional controller learns guide charts and local slice choices throughout
+sampling, or freezes after warm-up when requested.
 
 ## Use
 
@@ -44,19 +44,21 @@ reduced ESS per row on unary DDM. Resume with the same option.
 See the [efficiency audit](EFFICIENCY_AUDIT.md) for matched costs, diagnostics,
 alternative-kernel experiments and reproduction commands.
 
-`adapt_mechanisms=True` (benchmark flag `--adapt-mechanisms`) enables automatic
-selective guide refinement and local kernel selection. During warm-up it reuses
-paid proposals, including rejections, to diagnose guide mismatch; promotes useful
-existing charts before buying factor-specific refits; and trials different slice
-dimensions in repeated windows. It learns a separate mixture for each random
-level using movement over several lags per likelihood row. Retention uses the
-learned fixed guide and mixtures. This replaces the manual `refresh_guide` option;
-do not enable both. It requires no benchmark labels or likelihood derivatives.
-The controller is opt-in while its transfer behavior is being evaluated; see
-[controller design and evidence](CONTROLLER.md). Its allocation changes smoothly
-with the evidence and retains exploration; a small measured loss does not
-permanently eliminate a slice dimension. Decisions and actual method costs are
-available in `result.mechanism_diagnostics`.
+`adapt_mechanisms=True` (or `"online"`, benchmark flag `--adapt-mechanisms`)
+continues learning during retained sampling. It fits guide corrections to paid
+proposals, including rejections, with data-selected regularization and no extra
+likelihood queries. It selects among Metropolis and every local slice dimension
+using uncertainty in movement per likelihood row, pooled across chains. Repeated
+windows update the choices; proposal scales and transport tuning also continue
+learning. `adapt_mechanisms="warmup"` (`--adapt-mechanisms warmup`) freezes before
+retention. Do not combine either mode with the manual `refresh_guide` option.
+
+The controller remains opt-in. Each fixed transition retains its true-likelihood
+correction; general convergence of the online history-dependent process is not
+proved. It needs no benchmark labels or likelihood derivatives, and a weak
+window does not permanently exclude a mechanism. See
+[controller design and evidence](CONTROLLER.md). Decisions and actual method
+costs are available in `result.mechanism_diagnostics`.
 
 For crossed effects, nested effects, covariates and multiple likelihood
 channels, use `factor_graph_from_formula` or `FactorGraphModel`. The model has

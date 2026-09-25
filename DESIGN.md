@@ -70,11 +70,15 @@ posterior draws. Only the subsequent MCMC is retained.
    local trajectory.
 
 The baseline retains these fixed cadences. `adapt_mechanisms=True` additionally
-learns factor-specific guide refinements and local Student/slice mixture weights
-in repeated warm-up windows. It reuses paid rejected proposals and charges all
-trials and new probes. Retention uses fixed learned mixtures with a small
-exploration component. Global transport cadence remains unchanged; see
-[the controller design](CONTROLLER.md) for the reward, target argument and costs.
+learns factor-specific guide regressions and local Student/slice choices in
+windows through both warm-up and retained sampling. Regression reuses paid
+rejected proposals without new probes. Every slice dimension is considered;
+reward uncertainty determines allocation with continued exploration. Proposal
+scales, Hamiltonian step sizes and scalar-coordinate allocations also keep
+learning. `adapt_mechanisms="warmup"` freezes all learning before retention.
+Global transport cadence remains unchanged. Each fixed transition preserves
+the target, but this does not establish convergence of the history-dependent
+online process; see [the controller design](CONTROLLER.md) for its scope and costs.
 
 ## Covariance-marginal level update
 

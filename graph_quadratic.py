@@ -359,23 +359,6 @@ def fit_quadratic(compiled, scorer, state, executor=None, *, components=4):
     return fitted[0] if components == 1 else MixtureGuide(fitted)
 
 
-def fit_factor_quadratics(scorer, factors, anchors, base, executor=None):
-    """One chart per selected factor, charging exactly 2*p**2 rows per factor.
-
-    Anchors and their exact cached likelihood values come from paid training
-    endpoints. Return the subset chart and which factors had finite probes.
-    """
-    factors = np.asarray(factors, dtype=np.int64)
-    anchors, base = np.asarray(anchors), np.asarray(base)
-    if anchors.ndim != 2 or base.shape != (len(factors),) or len(anchors) != len(factors):
-        raise ValueError("selective chart anchors and cached values disagree")
-    fitted, finite = _fit_at_anchors(
-        scorer, factors, anchors[None], base[None], executor,
-        kernel="quadratic:refresh", stage="warmup",
-    )
-    return fitted[0], finite[0]
-
-
 def _fit_at_anchors(scorer, factors, anchors, base, executor, *, kernel, stage):
     components, f, p = anchors.shape
     steps = 0.01 * np.maximum(1.0, abs(anchors))
