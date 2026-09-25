@@ -1,4 +1,4 @@
-"""Exact value-only MCMC for additive Gaussian factor hierarchies."""
+"""Standalone exact MCMC for additive Gaussian factor hierarchies."""
 
 from .factor_graph import (
     CenteredAssociation,
@@ -10,82 +10,35 @@ from .factor_graph import (
     GraphLikelihoodCost,
     InvariantShift,
     LikelihoodFactor,
-    NestedRoute,
     RandomEffectTerm,
     compile_factor_graph,
     huang_wand_as_factor_graph,
 )
 from .formula import FormulaSyntaxError, compile_formula, factor_graph_from_formula
-from .graph_blocks import (
-    CommunityPlan,
-    CommunityStats,
-    CommunitySweepStats,
-    GraphCommunity,
-    build_random_effect_communities,
-    community_pcn,
-    community_sweep,
-    prepare_communities,
-    prepared_community_sweep,
-    validate_communities,
-)
-from .graph_density import GraphDensity, graph_density
-from .graph_sampler import (
-    AcceptanceSummary,
-    GraphMCMCResult,
-    StructuralMovementSummary,
-    TermHierarchyDraws,
-    sample_mcmc,
-)
-from .graph_structure import (
-    CenteredAssociationStats,
-    InvariantShiftStats,
-    NestedRouteStats,
-    centered_association_update,
-    invariant_shift_update,
-    nested_route_update,
-)
+from .graph_density import graph_density
+from .graph_result import GraphMCMCResult
+from .graph_sampler import sample_mcmc
 from .model import HuangWandModel, Site
 
 __all__ = [
-    "AcceptanceSummary",
     "CenteredAssociation",
-    "CenteredAssociationStats",
-    "CommunityPlan",
-    "CommunityStats",
-    "CommunitySweepStats",
     "CompiledFactorGraph",
     "FactorEvaluator",
     "FactorGraphModel",
     "FactorGraphScorer",
     "FixedBlock",
     "FormulaSyntaxError",
-    "GraphCommunity",
-    "GraphDensity",
     "GraphLikelihoodCost",
     "GraphMCMCResult",
     "HuangWandModel",
     "InvariantShift",
-    "InvariantShiftStats",
     "LikelihoodFactor",
-    "NestedRoute",
-    "NestedRouteStats",
     "RandomEffectTerm",
     "Site",
-    "StructuralMovementSummary",
-    "TermHierarchyDraws",
-    "build_random_effect_communities",
-    "centered_association_update",
-    "community_pcn",
-    "community_sweep",
     "compile_factor_graph",
     "compile_formula",
     "factor_graph_from_formula",
     "graph_density",
     "huang_wand_as_factor_graph",
-    "invariant_shift_update",
-    "nested_route_update",
-    "prepare_communities",
-    "prepared_community_sweep",
     "sample_mcmc",
-    "validate_communities",
 ]

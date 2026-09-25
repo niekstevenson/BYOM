@@ -7,14 +7,21 @@ warm-up. Every true bracket goes through the supplied graph scorer once.
 from time import perf_counter
 
 import numpy as np
-from scipy.linalg import cho_solve
+from scipy.linalg import cho_solve, solve_triangular
 
-from framework.gess import gess_update
-from framework.local_hybrid import StudentTComponent, fit_robust_student_t_component
-
-from .graph_kernel import GraphState, _unpack_covariance, update_covariances
+from .gess import gess_update
+from .graph_collapsed import _leave_one_out
+from .graph_kernel import (
+    GraphState,
+    _pack_covariance,
+    _sample_auxiliary,
+    _sample_covariance_factor,
+    _unpack_covariance,
+    update_covariances,
+)
 from .graph_quadratic import MixtureGuide, QuadraticGuide
 from .graph_structure import centered_association_update, invariant_shift_update
+from .student import StudentTComponent, fit_robust_student_t_component
 
 _FIELDS = (
     "fixed_values",
@@ -128,11 +135,28 @@ def _block(
     references,
     label,
     executor,
+    collapsed=None,
 ):
     """Return actual accepted predictors/logs from the last pending callback."""
     factors = np.asarray(factors, dtype=np.int64)
     chains, dimension = current.shape
     if not len(factors):
+        if collapsed is not None:
+            factors_chol, degrees = collapsed
+            output = np.stack(
+                [
+                    factors_chol[c]
+                    @ rng.normal(size=dimension)
+                    / np.sqrt(rng.chisquare(degrees))
+                    for c, rng in enumerate(rngs)
+                ]
+            )
+            return (
+                output,
+                state.predictors[:, factors].copy(),
+                state.factor_log_likelihood[:, factors].copy(),
+                np.zeros(chains, dtype=np.int64),
+            )
         covariance = np.linalg.inv(precision)
         output = np.stack(
             [
@@ -151,6 +175,19 @@ def _block(
     candidate_logs = state.factor_log_likelihood[:, factors].copy()
 
     def prior(rows, indices):
+        if collapsed is not None:
+            factors_chol, degrees = collapsed
+            white = np.stack(
+                [
+                    solve_triangular(
+                        factors_chol[i], row, lower=True, check_finite=False
+                    )
+                    for row, i in zip(rows, indices, strict=True)
+                ]
+            )
+            return (
+                -0.5 * (degrees + dimension) * np.log1p(np.sum(white * white, axis=1))
+            )
         delta = rows - prior_mean
         return -0.5 * np.einsum("ci,cij,cj->c", delta, precision[indices], delta)
 
@@ -215,11 +252,14 @@ def _group(compiled, scorer, state, held, rngs, executor):
         )
         brackets[label] = steps
     for term in compiled.terms:
-        precision = _precision(
-            _unpack_covariance(
-                state.covariance_parameters[:, term.covariance_slice], term.dimension
-            )
+        old_chol = _unpack_covariance(
+            state.covariance_parameters[:, term.covariance_slice], term.dimension
         )
+        auxiliary = [
+            _sample_auxiliary(rng, chol, term.huang_wand_df, term.huang_wand_scale)
+            for rng, chol in zip(rngs, old_chol, strict=True)
+        ]
+        precision = None
         offsets = centered_offset(compiled, state, term)
         for level, factor_indices in enumerate(term.level_factors):
             factors = np.asarray(factor_indices, dtype=np.int64)
@@ -237,6 +277,14 @@ def _group(compiled, scorer, state, held, rngs, executor):
                 )
             )
             label = f"population:term:{term.name}:{level}"
+            effects = compiled.effect_view(state.effect_values, term.index)
+            scatter = np.stack(
+                [
+                    _leave_one_out(effects[c], level, auxiliary[c], term.huang_wand_df)
+                    for c in range(len(rngs))
+                ]
+            )
+            marginal = (scatter, term.huang_wand_df + term.levels - 1.0)
             value, eta, logs, steps = _block(
                 compiled,
                 scorer,
@@ -250,6 +298,7 @@ def _group(compiled, scorer, state, held, rngs, executor):
                 active_references,
                 label,
                 executor,
+                collapsed=marginal,
             )
             effects, predictors, cache = (
                 state.effect_values.copy(),
@@ -268,6 +317,21 @@ def _group(compiled, scorer, state, held, rngs, executor):
                 cache,
             )
             brackets[label] = steps
+        covariance = state.covariance_parameters.copy()
+        effects = compiled.effect_view(state.effect_values, term.index)
+        for c, rng in enumerate(rngs):
+            covariance[c, term.covariance_slice] = _pack_covariance(
+                _sample_covariance_factor(
+                    rng, effects[c], auxiliary[c], term.huang_wand_df
+                )
+            )
+        state = GraphState._from_owned(
+            state.fixed_values,
+            state.effect_values,
+            covariance,
+            state.predictors,
+            state.factor_log_likelihood,
+        )
     for shift in compiled.invariant_shifts:
         state, _ = invariant_shift_update(compiled, state, rngs, shift)
     for _ in range(8):
@@ -284,10 +348,6 @@ def population_sweep(compiled, scorer, state, rngs, executor=None):
     if population < 4 or population % 2 or len(rngs) != population:
         raise ValueError(
             "population needs an even number of at least four states and RNGs"
-        )
-    if compiled.nested_routes:
-        raise ValueError(
-            "population discovery requires ordinary, non-nested term waves"
         )
     before = scorer.cost
     groups = np.split(np.arange(population), 2)
@@ -326,7 +386,6 @@ def reduce_population(compiled, state, rngs, guide, chains):
     population = len(state.fixed_values)
     if (
         not isinstance(chart, QuadraticGuide)
-        or chart.mode != "student_t"
         or len(rngs) != population
         or not 1 <= chains <= population
     ):

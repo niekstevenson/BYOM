@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import cho_solve, solve_triangular
 
+from .diagnostics import bulk_ess
+from .factor_graph import GraphLikelihoodCost
 from .graph_kernel import (
     GraphState,
     _score_panel,
@@ -14,12 +16,50 @@ from .graph_kernel import (
     _validate_rngs,
     _validate_state,
 )
-from .graph_scale import NoncenteredScaleStats, _validate_scale_probabilities
+from .model import frozen
 
 
 @dataclass(frozen=True, slots=True)
-class SurrogateScaleStats(NoncenteredScaleStats):
+class SurrogateScaleStats:
+    name: str
+    coordinates: np.ndarray
+    accepted: np.ndarray
+    squared_log_scale_jump: np.ndarray
+    cost: GraphLikelihoodCost
     cheap_evaluations: int = 0
+
+
+def scale_selection_probabilities(log_scales):
+    """Allocate scalar moves using discarded warmup; freeze before retention.
+
+    Inverse rank bulk ESS favors slowly explored scale coordinates, with a
+    twenty-percent uniform component. This is an allocation heuristic, not a
+    convergence certificate or a state-dependent retained-sampling rule.
+    """
+    values = np.asarray(log_scales, dtype=float)
+    if values.ndim != 3 or values.shape[-1] == 0 or not np.all(np.isfinite(values)):
+        raise ValueError(
+            "log scales must be finite with shape (chains, draws, dimension)"
+        )
+    chains, draws, dimension = values.shape
+    if chains < 2 or draws < 6:
+        return frozen(np.full(dimension, 1.0 / dimension))
+    inverse_ess = 1.0 / np.maximum(bulk_ess(values), 1.0)
+    return frozen(0.2 / dimension + 0.8 * inverse_ess / inverse_ess.sum())
+
+
+def _validate_scale_probabilities(probabilities, dimension):
+    if probabilities is None:
+        return None
+    values = np.asarray(probabilities, dtype=float)
+    if (
+        values.shape != (dimension,)
+        or not np.all(np.isfinite(values))
+        or np.any(values <= 0.0)
+        or not np.isclose(values.sum(), 1.0, rtol=1e-12, atol=1e-12)
+    ):
+        raise ValueError("scale probabilities must be positive, finite, and sum to one")
+    return values
 
 
 def _level_geometry(compiled, term, guide):
@@ -282,6 +322,12 @@ def surrogate_scale_update(
         stage=stage,
         executor=executor,
     )
+    observer = getattr(scorer, "proposal_observer", None)
+    if observer is not None:
+        observer(
+            factors, state.predictors[:, factors], predictors,
+            state.factor_log_likelihood[:, factors], logs,
+        )
     ratio = np.sum(logs - state.factor_log_likelihood[:, factors], axis=1)
     accepted = np.asarray(
         [

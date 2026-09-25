@@ -8,14 +8,14 @@ plus NumPy arrays without pickle or executable objects.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from framework.archive import save_npz
 
 
 def _pack(value: Any, arrays: dict[str, np.ndarray]) -> Any:
@@ -143,3 +143,22 @@ def load_record(path: str | Path) -> dict[str, Any]:
     if not isinstance(record, dict) or any(not isinstance(key, str) for key in record):
         raise ValueError("checkpoint root must be a string-keyed mapping")
     return record
+
+
+def save_npz(path: str | Path, arrays: dict[str, np.ndarray]) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            np.savez_compressed(stream, **arrays)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass

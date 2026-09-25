@@ -281,6 +281,12 @@ def surrogate_hamiltonian_update(
             stage=stage,
             executor=executor,
         )
+        observer = getattr(scorer, "proposal_observer", None)
+        if observer is not None:
+            observer(
+                factors, state.predictors[valid][:, factors], predictors[valid],
+                state.factor_log_likelihood[valid][:, factors], logs[valid],
+            )
     residual = (
         np.sum(logs - state.factor_log_likelihood[:, factors], axis=1)
         - quadratic_change

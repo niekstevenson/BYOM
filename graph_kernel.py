@@ -1,14 +1,13 @@
-"""Exact prior-pCN transitions for compiled additive factor graphs.
+"""State, initialization, fixed Student moves and covariance Gibbs primitives.
 
 The likelihood is accessed only through :class:`FactorGraphScorer`.  Every
 candidate predictor is scored before any part of the immutable state is
-committed.  Random-effect levels from one term are updated in a single wave;
-the compiler guarantees that their incident factor sets are disjoint.
+committed.  Collapsed random-term transitions live in graph_collapsed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -16,16 +15,15 @@ from numbers import Integral, Real
 import numpy as np
 from scipy.linalg import solve_triangular
 
-from framework.covariance import (
+from .covariance import (
     inverse_wishart_factor_from_gram_rows,
 )
-from framework.covariance import (
+from .covariance import (
     pack_covariance as _pack_covariance,
 )
-from framework.covariance import (
+from .covariance import (
     unpack_covariance as _unpack_covariance,
 )
-
 from .factor_graph import (
     CompiledFactorGraph,
     CompiledRandomEffectTerm,
@@ -145,14 +143,6 @@ class RandomTermStats:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class TransitionStats:
-    fixed_blocks: tuple[FixedBlockStats, ...]
-    random_terms: tuple[RandomTermStats, ...]
-    covariance_scans: int
-    cost: GraphLikelihoodCost
-
-
 def _validate_rngs(
     rngs: Sequence[np.random.Generator], chains: int | None = None
 ) -> tuple[np.random.Generator, ...]:
@@ -180,10 +170,6 @@ def _validate_state(compiled: CompiledFactorGraph, state: GraphState) -> None:
         raise ValueError("graph state dimensions do not match the compiled model")
     if not np.all(np.isfinite(state.factor_log_likelihood)):
         raise ValueError("the current graph state must have finite joint support")
-
-
-def _covariance_size(dimension: int) -> int:
-    return dimension + dimension * (dimension - 1) // 2
 
 
 def _sample_auxiliary(
@@ -280,15 +266,10 @@ def initialize(
     *,
     maximum_attempts: int = 64,
     executor: Executor | None = None,
-    diagonal_covariance: bool = False,
 ) -> GraphState:
     """Draw coherent complete initial states until every factor is finite.
 
-    By default, draw all coefficients and covariances from their priors.
-    With ``diagonal_covariance=True``, initialize each term at diag(A**2)
-    and draw effects conditionally at that calibrated covariance. Fixed
-    coefficients retain their prior draw. This option is not a full HW-prior
-    draw and does not control subsequent covariance updates.
+    Draw all coefficients and covariances from their priors.
 
     A failed candidate is discarded as a whole: fixed coefficients, every
     random-effect family, covariances, predictors, and factor scores are drawn
@@ -297,8 +278,6 @@ def initialize(
     """
 
     generators = _validate_rngs(rngs)
-    if not isinstance(diagonal_covariance, (bool, np.bool_)):
-        raise TypeError("diagonal_covariance must be boolean")
     if (
         not isinstance(maximum_attempts, Integral)
         or isinstance(maximum_attempts, (bool, np.bool_))
@@ -334,15 +313,8 @@ def initialize(
                     + block.prior_cholesky @ rng.normal(size=block.dimension)
                 )
             for term in compiled.terms:
-                cholesky = (
-                    np.diag(term.huang_wand_scale)
-                    if diagonal_covariance
-                    else _sample_prior_covariance(
-                        rng,
-                        term.dimension,
-                        term.huang_wand_df,
-                        term.huang_wand_scale,
-                    )
+                cholesky = _sample_prior_covariance(
+                    rng, term.dimension, term.huang_wand_df, term.huang_wand_scale
                 )
                 candidate_covariance[position, term.covariance_slice] = (
                     _pack_covariance(cholesky)
@@ -390,72 +362,6 @@ def _pcn_scale(value: object, label: str) -> float:
     return float(value)
 
 
-def _fixed_scale_values(
-    compiled: CompiledFactorGraph,
-    values: float | Sequence[float] | Mapping[str, float],
-) -> tuple[float, ...]:
-    if isinstance(values, Mapping):
-        expected = {block.name for block in compiled.fixed_blocks}
-        if set(values) != expected:
-            raise ValueError("fixed_scales keys must match the fixed block names")
-        return tuple(
-            _pcn_scale(values[block.name], f"fixed scale for {block.name}")
-            for block in compiled.fixed_blocks
-        )
-    if isinstance(values, Real) and not isinstance(values, (bool, np.bool_)):
-        scale = _pcn_scale(values, "fixed scale")
-        return (scale,) * len(compiled.fixed_blocks)
-    sequence = tuple(values)
-    if len(sequence) != len(compiled.fixed_blocks):
-        raise ValueError("fixed_scales must have one entry per fixed block")
-    return tuple(
-        _pcn_scale(value, f"fixed scale for {block.name}")
-        for block, value in zip(compiled.fixed_blocks, sequence, strict=True)
-    )
-
-
-def _term_scale_values(
-    compiled: CompiledFactorGraph,
-    values: (
-        float
-        | Sequence[float | Sequence[float]]
-        | Mapping[str, float | Sequence[float]]
-    ),
-) -> tuple[Array, ...]:
-    if isinstance(values, Mapping):
-        expected = {term.name for term in compiled.terms}
-        if set(values) != expected:
-            raise ValueError("term_scales keys must match the random-term names")
-        entries = tuple(values[term.name] for term in compiled.terms)
-    elif isinstance(values, Real) and not isinstance(values, (bool, np.bool_)):
-        entries = (values,) * len(compiled.terms)
-    else:
-        entries = tuple(values)
-        if len(entries) != len(compiled.terms):
-            raise ValueError("term_scales must have one entry per random term")
-
-    output: list[Array] = []
-    for term, entry in zip(compiled.terms, entries, strict=True):
-        levels = len(term.level_names)
-        if isinstance(entry, Real) and not isinstance(entry, (bool, np.bool_)):
-            scale = _pcn_scale(entry, f"term scale for {term.name}")
-            array = np.full(levels, scale)
-        else:
-            array = np.asarray(entry, dtype=float)
-            if array.shape != (levels,):
-                raise ValueError(
-                    f"term scale for {term.name} must have one entry per level"
-                )
-            if (
-                np.any(~np.isfinite(array))
-                or np.any(array <= 0.0)
-                or np.any(array > 1.0)
-            ):
-                raise ValueError(f"term scales for {term.name} must lie in (0, 1]")
-        output.append(frozen(array))
-    return tuple(output)
-
-
 def _one_term_scale(
     term: CompiledRandomEffectTerm, value: float | Sequence[float]
 ) -> Array:
@@ -480,48 +386,35 @@ def _fixed_block_pcn(
     scale: float,
     stage: str,
     executor: Executor | None,
-    guide=None,
+    guide,
 ) -> tuple[GraphState, FixedBlockStats]:
     block = compiled.fixed_blocks[block_index]
     before = scorer.cost
     current = state.fixed_values[:, block.coefficient_slice]
-    persistence = np.sqrt(1.0 - scale * scale)
-    candidate = np.empty_like(current)
-    if guide is None:
-        for chain, rng in enumerate(rngs):
-            candidate[chain] = (
-                block.prior_mean
-                + persistence * (current[chain] - block.prior_mean)
-                + scale * (block.prior_cholesky @ rng.normal(size=block.dimension))
-            )
-    else:
-        candidate, reference_correction = guide.fixed_candidates(
-            compiled, state, rngs, block, scale
-        )
+    candidate, reference_correction = guide.fixed_candidates(
+        compiled, state, rngs, block, scale
+    )
+    reference_correction += guide.block_log_correction(
+        current, candidate, block.prior_mean, block.prior_cholesky
+    )
 
     factor_indices, delta_eta = compiled.fixed_delta(block.index, candidate - current)
     indices = np.asarray(factor_indices, dtype=np.int64)
     proposed_predictors = state.predictors[:, indices] + delta_eta
-    proposed_logs = _score_panel(
+    proposed_logs, _ = _score_changed_panel(
         scorer,
         indices,
         proposed_predictors,
+        state.predictors[:, indices],
+        state.factor_log_likelihood[:, indices],
         kernel=f"fixed:{block.name}",
         stage=stage,
         executor=executor,
     )
     differences = proposed_logs - state.factor_log_likelihood[:, indices]
-    if guide is not None and guide.mode == "pcn":
-        differences -= guide.values(proposed_predictors, indices) - guide.values(
-            state.predictors[:, indices], indices
-        )
-    log_ratio = np.sum(differences, axis=1)
-    if guide is not None and guide.mode in ("random_walk", "student_t"):
-        log_ratio += guide.block_log_correction(
-            current, candidate, block.prior_mean, block.prior_cholesky
-        )
-        if guide.mode == "student_t":
-            log_ratio += reference_correction
+    log_ratio = np.sum(differences, axis=1) + reference_correction
+    if np.any(np.isnan(log_ratio)):
+        raise FloatingPointError("fixed endpoint correction is NaN")
     accepted = np.empty(current.shape[0], dtype=bool)
     for chain, rng in enumerate(rngs):
         accepted[chain] = np.log(rng.random()) < min(0.0, log_ratio[chain])
@@ -578,9 +471,9 @@ def fixed_block_pcn(
     *,
     stage: str = "production",
     executor: Executor | None = None,
-    guide=None,
+    guide,
 ) -> tuple[GraphState, FixedBlockStats]:
-    """Update one fixed block with an exact prior or guided transition."""
+    """Update one fixed block with an exactly corrected Student proposal."""
 
     _validate_state(compiled, state)
     generators = _validate_rngs(rngs, state.fixed_values.shape[0])
@@ -604,164 +497,6 @@ def fixed_block_pcn(
         generators,
         index,
         _pcn_scale(scale, "fixed scale"),
-        stage,
-        executor,
-        guide,
-    )
-
-
-def _random_term_pcn(
-    compiled: CompiledFactorGraph,
-    scorer: FactorGraphScorer,
-    state: GraphState,
-    rngs: tuple[np.random.Generator, ...],
-    term_index: int,
-    scales: Array,
-    stage: str,
-    executor: Executor | None,
-    guide=None,
-) -> tuple[GraphState, RandomTermStats]:
-    term = compiled.terms[term_index]
-    before = scorer.cost
-    current = np.asarray(compiled.effect_view(state.effect_values, term.index))
-    chains, levels, dimension = current.shape
-    candidate = np.empty_like(current)
-    persistence = np.sqrt(1.0 - np.square(scales))
-    choleskies: list[Array] = []
-    for chain, rng in enumerate(rngs):
-        cholesky = _unpack_covariance(
-            state.covariance_parameters[chain, term.covariance_slice],
-            dimension,
-        )
-        choleskies.append(cholesky)
-        if guide is None:
-            innovations = rng.normal(size=(levels, dimension)) @ cholesky.T
-            candidate[chain] = (
-                persistence[:, None] * current[chain] + scales[:, None] * innovations
-            )
-    if guide is not None:
-        candidate, reference_correction = guide.term_candidates(
-            compiled, state, rngs, term, scales
-        )
-
-    factor_indices, delta_eta = compiled.term_delta(term.index, candidate - current)
-    indices = np.asarray(factor_indices, dtype=np.int64)
-    proposed_predictors = state.predictors[:, indices] + delta_eta
-    proposed_logs = _score_panel(
-        scorer,
-        indices,
-        proposed_predictors,
-        kernel=f"term:{term.name}",
-        stage=stage,
-        executor=executor,
-    )
-    differences = proposed_logs - state.factor_log_likelihood[:, indices]
-    if guide is not None and guide.mode == "pcn":
-        differences -= guide.values(proposed_predictors, indices) - guide.values(
-            state.predictors[:, indices], indices
-        )
-    factor_levels = np.asarray(term.factor_levels, dtype=np.int64)[indices]
-    if np.any(factor_levels < 0) or np.any(factor_levels >= levels):
-        raise RuntimeError("compiled term incidence is inconsistent")
-    log_ratio = np.zeros((chains, levels))
-    for chain in range(chains):
-        np.add.at(log_ratio[chain], factor_levels, differences[chain])
-        if guide is not None and guide.mode in ("random_walk", "student_t"):
-            log_ratio[chain] += guide.block_log_correction(
-                current[chain], candidate[chain], np.zeros(dimension), choleskies[chain]
-            )
-            if guide.mode == "student_t":
-                log_ratio[chain] += reference_correction[chain]
-
-    accepted = np.empty((chains, levels), dtype=bool)
-    for chain, rng in enumerate(rngs):
-        accepted[chain] = np.log(rng.random(levels)) < np.minimum(0.0, log_ratio[chain])
-
-    effects = state.effect_values.copy()
-    effects[:, term.effect_slice] = np.where(
-        accepted[:, :, None], candidate, current
-    ).reshape(chains, -1)
-    predictors = state.predictors.copy()
-    logs = state.factor_log_likelihood.copy()
-    if indices.size:
-        factor_accepted = accepted[:, factor_levels]
-        predictors[:, indices] = np.where(
-            factor_accepted[:, :, None],
-            proposed_predictors,
-            state.predictors[:, indices],
-        )
-        logs[:, indices] = np.where(
-            factor_accepted,
-            proposed_logs,
-            state.factor_log_likelihood[:, indices],
-        )
-
-    squared_jump = np.zeros((chains, levels))
-    for chain, cholesky in enumerate(choleskies):
-        displacement = solve_triangular(
-            cholesky,
-            (candidate[chain] - current[chain]).T,
-            lower=True,
-            check_finite=False,
-        ).T
-        squared_jump[chain] = np.where(
-            accepted[chain],
-            np.einsum("ij,ij->i", displacement, displacement) / dimension,
-            0.0,
-        )
-    result = GraphState._from_owned(
-        state.fixed_values,
-        effects,
-        state.covariance_parameters,
-        predictors,
-        logs,
-    )
-    return result, RandomTermStats(
-        term.name,
-        accepted,
-        squared_jump,
-        scorer.cost - before,
-    )
-
-
-def random_term_pcn(
-    compiled: CompiledFactorGraph,
-    scorer: FactorGraphScorer,
-    state: GraphState,
-    rngs: Sequence[np.random.Generator],
-    term: str | int,
-    scales: float | Sequence[float],
-    *,
-    stage: str = "production",
-    executor: Executor | None = None,
-    guide=None,
-) -> tuple[GraphState, RandomTermStats]:
-    """Update all levels of one random term in one exact parallel wave."""
-
-    _validate_state(compiled, state)
-    generators = _validate_rngs(rngs, state.fixed_values.shape[0])
-    if not isinstance(stage, str) or not stage:
-        raise ValueError("stage must be a nonempty string")
-    if isinstance(term, str):
-        matches = [item.index for item in compiled.terms if item.name == term]
-        if not matches:
-            raise KeyError(f"unknown random term {term!r}")
-        index = matches[0]
-    elif isinstance(term, Integral) and not isinstance(term, (bool, np.bool_)):
-        index = int(term)
-        if index < 0 or index >= len(compiled.terms):
-            raise IndexError("random term index is out of range")
-    else:
-        raise TypeError("term must be a random-term name or index")
-    item = compiled.terms[index]
-    resolved = _one_term_scale(item, scales)
-    return _random_term_pcn(
-        compiled,
-        scorer,
-        state,
-        generators,
-        item.index,
-        resolved,
         stage,
         executor,
         guide,
@@ -835,81 +570,38 @@ def update_covariances(
     return _update_covariances(compiled, state, generators, int(scans))
 
 
-def transition(
-    compiled: CompiledFactorGraph,
-    scorer: FactorGraphScorer,
-    state: GraphState,
-    rngs: Sequence[np.random.Generator],
+def _score_changed_panel(
+    scorer,
+    indices,
+    predictors,
+    cached_predictors,
+    cached_logs,
     *,
-    fixed_scales: float | Sequence[float] | Mapping[str, float],
-    term_scales: (
-        float
-        | Sequence[float | Sequence[float]]
-        | Mapping[str, float | Sequence[float]]
-    ),
-    covariance_scans: int = 1,
-    stage: str = "production",
-    executor: Executor | None = None,
-) -> tuple[GraphState, TransitionStats]:
-    """Apply fixed waves, sequential random-term waves, then covariance scans."""
-
-    _validate_state(compiled, state)
-    generators = _validate_rngs(rngs, state.fixed_values.shape[0])
-    if not isinstance(stage, str) or not stage:
-        raise ValueError("stage must be a nonempty string")
-    if (
-        not isinstance(covariance_scans, Integral)
-        or isinstance(covariance_scans, (bool, np.bool_))
-        or covariance_scans < 1
-    ):
-        raise ValueError("covariance_scans must be a positive integer")
-    fixed = _fixed_scale_values(compiled, fixed_scales)
-    terms = _term_scale_values(compiled, term_scales)
-    before = scorer.cost
-    fixed_stats: list[FixedBlockStats] = []
-    term_stats: list[RandomTermStats] = []
-    output = state
-    for block, scale in zip(compiled.fixed_blocks, fixed, strict=True):
-        output, metrics = _fixed_block_pcn(
-            compiled,
+    kernel,
+    stage,
+    executor,
+):
+    """Reuse identical factor inputs; batch equal changed-chain masks together."""
+    changed = np.any(predictors != cached_predictors, axis=-1)
+    groups = {}
+    for factor in range(len(indices)):
+        mask = changed[:, factor]
+        if np.any(mask):
+            groups.setdefault(mask.tobytes(), []).append(factor)
+    output = cached_logs.copy()
+    for factors in groups.values():
+        columns = np.asarray(factors, dtype=np.int64)
+        chains = np.flatnonzero(changed[:, columns[0]])
+        selection = np.ix_(chains, columns)
+        output[selection] = _score_panel(
             scorer,
-            output,
-            generators,
-            block.index,
-            scale,
-            stage,
-            executor,
+            indices[columns],
+            predictors[selection],
+            kernel=kernel,
+            stage=stage,
+            executor=executor,
         )
-        fixed_stats.append(metrics)
-    for term, scales in zip(compiled.terms, terms, strict=True):
-        output, metrics = _random_term_pcn(
-            compiled,
-            scorer,
-            output,
-            generators,
-            term.index,
-            scales,
-            stage,
-            executor,
-        )
-        term_stats.append(metrics)
-    output = _update_covariances(compiled, output, generators, int(covariance_scans))
-    return output, TransitionStats(
-        tuple(fixed_stats),
-        tuple(term_stats),
-        int(covariance_scans),
-        scorer.cost - before,
-    )
-
-
-__all__ = [
-    "FixedBlockStats",
-    "GraphState",
-    "RandomTermStats",
-    "TransitionStats",
-    "fixed_block_pcn",
-    "initialize",
-    "random_term_pcn",
-    "transition",
-    "update_covariances",
-]
+    observer = getattr(scorer, "proposal_observer", None)
+    if observer is not None:
+        observer(indices, cached_predictors, predictors, cached_logs, output)
+    return output, int(changed.size - np.count_nonzero(changed))

@@ -327,24 +327,6 @@ class InvariantShift:
 
 
 @dataclass(frozen=True, slots=True)
-class NestedRoute:
-    """Strict aligned fixed/parent/leaf parameterization."""
-
-    name: str
-    fixed_block: str
-    parent_term: str
-    child_term: str
-    parent_of_child: Sequence[int | str]
-
-    def __post_init__(self) -> None:
-        if not all((self.name, self.fixed_block, self.parent_term, self.child_term)):
-            raise ValueError("a nested route needs nonempty names")
-        if self.parent_term == self.child_term:
-            raise ValueError("nested parent and child terms must differ")
-        object.__setattr__(self, "parent_of_child", tuple(self.parent_of_child))
-
-
-@dataclass(frozen=True, slots=True)
 class FactorGraphModel:
     """Declarative additive factor graph."""
 
@@ -355,7 +337,6 @@ class FactorGraphModel:
     random_effect_terms: tuple[RandomEffectTerm, ...] = ()
     centered_associations: tuple[CenteredAssociation, ...] = ()
     invariant_shifts: tuple[InvariantShift, ...] = ()
-    nested_routes: tuple[NestedRoute, ...] = ()
     target_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -369,7 +350,6 @@ class FactorGraphModel:
             "random_effect_terms",
             "centered_associations",
             "invariant_shifts",
-            "nested_routes",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if not self.factors or not self.evaluators:
@@ -481,16 +461,6 @@ class CompiledInvariantShift:
     negative_index: int
 
 
-@dataclass(frozen=True, slots=True)
-class CompiledNestedRoute:
-    declaration: NestedRoute
-    fixed_index: int
-    parent_index: int
-    child_index: int
-    parent_of_child: IntArray
-    children_by_parent: tuple[IntArray, ...]
-
-
 class CompiledFactorGraph:
     """Validated flat layout, incidence, and predictor operations."""
 
@@ -502,7 +472,6 @@ class CompiledFactorGraph:
         evaluator_indices: IntArray,
         centered_associations: tuple[CompiledCenteredAssociation, ...],
         invariant_shifts: tuple[CompiledInvariantShift, ...],
-        nested_routes: tuple[CompiledNestedRoute, ...],
     ) -> None:
         self.model = model
         self.fixed_blocks = fixed_blocks
@@ -510,7 +479,6 @@ class CompiledFactorGraph:
         self.evaluator_indices = _frozen(evaluator_indices, dtype=np.int64)
         self.centered_associations = centered_associations
         self.invariant_shifts = invariant_shifts
-        self.nested_routes = nested_routes
         self.factor_count = len(model.factors)
         self.response_count = len(model.response_names)
         self.response_dimension = self.response_count
@@ -735,15 +703,6 @@ class CompiledFactorGraph:
                 )
                 for item in self.invariant_shifts
             ],
-            "nested": [
-                (
-                    item.declaration.name,
-                    item.declaration.fixed_block,
-                    item.declaration.parent_term,
-                    item.declaration.child_term,
-                )
-                for item in self.nested_routes
-            ],
             "settings": dict(settings or {}),
         }
         hasher = sha256(
@@ -775,8 +734,6 @@ class CompiledFactorGraph:
                     item.declaration.negative_direction,
                 )
             )
-        for item in self.nested_routes:
-            arrays.append(item.parent_of_child)
         for value in arrays:
             array = np.ascontiguousarray(value)
             hasher.update(array.dtype.str.encode())
@@ -811,37 +768,10 @@ def _resolve_membership(term: RandomEffectTerm, factor_count: int) -> IntArray:
     return result
 
 
-def _resolve_parent_map(
-    route: NestedRoute,
-    child: CompiledRandomEffectTerm,
-    parent: CompiledRandomEffectTerm,
-) -> IntArray:
-    if len(route.parent_of_child) != child.levels:
-        raise ValueError(f"nested route {route.name!r} needs one parent per child")
-    lookup = {name: index for index, name in enumerate(parent.declaration.level_names)}
-    result = np.empty(child.levels, dtype=np.int64)
-    for child_index, value in enumerate(route.parent_of_child):
-        if isinstance(value, str):
-            if value not in lookup:
-                raise ValueError(
-                    f"nested route {route.name!r} contains an unknown parent"
-                )
-            result[child_index] = lookup[value]
-        else:
-            index = int(value)
-            if index != value or index < 0 or index >= parent.levels:
-                raise ValueError(
-                    f"nested route {route.name!r} contains an invalid parent"
-                )
-            result[child_index] = index
-    result.setflags(write=False)
-    return result
-
-
 def compile_factor_graph(
     model: FactorGraphModel | HuangWandModel | CompiledFactorGraph,
 ) -> CompiledFactorGraph:
-    """Validate and compile a graph declaration or legacy unary model."""
+    """Validate and compile a graph declaration or unary model."""
 
     if isinstance(model, CompiledFactorGraph):
         return model
@@ -1028,70 +958,6 @@ def compile_factor_graph(
             CompiledInvariantShift(declaration, positive.index, negative.index)
         )
 
-    routes: list[CompiledNestedRoute] = []
-    used_fixed: set[int] = set()
-    used_terms: set[int] = set()
-    route_names: set[str] = set()
-    for declaration in model.nested_routes:
-        if declaration.name in route_names:
-            raise ValueError("nested route names must be unique")
-        route_names.add(declaration.name)
-        try:
-            block = fixed_lookup[declaration.fixed_block]
-            parent = term_lookup[declaration.parent_term]
-            child = term_lookup[declaration.child_term]
-        except KeyError as error:
-            raise ValueError(
-                f"nested route references unknown block {error.args[0]!r}"
-            ) from error
-        if (
-            block.index in used_fixed
-            or parent.index in used_terms
-            or child.index in used_terms
-        ):
-            raise ValueError("nested routes must use disjoint fixed and random blocks")
-        if not (block.dimension == parent.dimension == child.dimension):
-            raise ValueError(
-                f"nested route {declaration.name!r} requires aligned dimensions"
-            )
-        parent_of_child = _resolve_parent_map(declaration, child, parent)
-        children_by_parent = tuple(
-            _frozen(
-                np.flatnonzero(parent_of_child == level),
-                dtype=np.int64,
-            )
-            for level in range(parent.levels)
-        )
-        if np.any(child.factor_levels < 0) or np.any(parent.factor_levels < 0):
-            raise ValueError(
-                f"nested route {declaration.name!r} requires leaf membership for every factor"
-            )
-        expected_parent = parent_of_child[child.factor_levels]
-        if not np.array_equal(parent.factor_levels, expected_parent):
-            raise ValueError(
-                f"nested route {declaration.name!r} has inconsistent parent incidence"
-            )
-        if not _same_predictor_map(
-            block.declaration.design, parent.declaration.design
-        ) or not _same_predictor_map(
-            block.declaration.design, child.declaration.design
-        ):
-            raise ValueError(
-                f"nested route {declaration.name!r} requires matching designs"
-            )
-        used_fixed.add(block.index)
-        used_terms.update((parent.index, child.index))
-        routes.append(
-            CompiledNestedRoute(
-                declaration,
-                block.index,
-                parent.index,
-                child.index,
-                parent_of_child,
-                children_by_parent,
-            )
-        )
-
     return CompiledFactorGraph(
         model,
         tuple(fixed),
@@ -1099,7 +965,6 @@ def compile_factor_graph(
         evaluator_indices,
         tuple(centered),
         tuple(shifts),
-        tuple(routes),
     )
 
 

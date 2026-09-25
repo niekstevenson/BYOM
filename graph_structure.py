@@ -10,7 +10,6 @@ conditional on the updated leaf predictors.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from numbers import Integral
 
@@ -21,17 +20,13 @@ from .factor_graph import (
     CompiledCenteredAssociation,
     CompiledFactorGraph,
     CompiledInvariantShift,
-    CompiledNestedRoute,
-    FactorGraphScorer,
     GraphLikelihoodCost,
 )
 from .graph_kernel import (
     GraphState,
-    RandomTermStats,
     _unpack_covariance,
     _validate_rngs,
     _validate_state,
-    random_term_pcn,
 )
 from .model import Array
 
@@ -94,35 +89,6 @@ class InvariantShiftStats:
         object.__setattr__(self, "maximum_predictor_error", error)
 
 
-@dataclass(frozen=True, slots=True)
-class NestedRouteStats:
-    """Leaf-wave and Gaussian-tree movement for one strict nested route."""
-
-    name: str
-    child: RandomTermStats
-    fixed_squared_jump: Array
-    parent_squared_jump: Array
-    child_recovery_squared_jump: Array
-    maximum_predictor_error: float
-    cost: GraphLikelihoodCost
-
-    def __post_init__(self) -> None:
-        fixed = _frozen_scalar_array(self.fixed_squared_jump)
-        parent = _frozen_scalar_array(self.parent_squared_jump)
-        child = _frozen_scalar_array(self.child_recovery_squared_jump)
-        if fixed.shape != parent.shape or fixed.shape != child.shape:
-            raise ValueError("nested-route statistics disagree on chain count")
-        error = float(self.maximum_predictor_error)
-        if not np.isfinite(error) or error < 0.0:
-            raise ValueError("maximum_predictor_error must be finite and nonnegative")
-        if self.cost != self.child.cost:
-            raise ValueError("a nested route must charge exactly its child wave")
-        object.__setattr__(self, "fixed_squared_jump", fixed)
-        object.__setattr__(self, "parent_squared_jump", parent)
-        object.__setattr__(self, "child_recovery_squared_jump", child)
-        object.__setattr__(self, "maximum_predictor_error", error)
-
-
 def _resolve(
     values: tuple[object, ...],
     value: str | int | object,
@@ -159,13 +125,6 @@ def _shift(
     value: str | int | CompiledInvariantShift,
 ) -> CompiledInvariantShift:
     return _resolve(compiled.invariant_shifts, value, "invariant shift")  # type: ignore[return-value]
-
-
-def _route(
-    compiled: CompiledFactorGraph,
-    value: str | int | CompiledNestedRoute,
-) -> CompiledNestedRoute:
-    return _resolve(compiled.nested_routes, value, "nested route")  # type: ignore[return-value]
 
 
 def _precision(cholesky: Array) -> Array:
@@ -419,148 +378,3 @@ def invariant_shift_update(
         _mean_squared_jump(combined_candidate, combined_current),
         predictor_error,
     )
-
-
-def nested_route_update(
-    compiled: CompiledFactorGraph,
-    scorer: FactorGraphScorer,
-    state: GraphState,
-    rngs: Sequence[np.random.Generator],
-    route: str | int | CompiledNestedRoute,
-    child_scales: float | Sequence[float],
-    *,
-    stage: str = "production",
-    executor: Executor | None = None,
-) -> tuple[GraphState, NestedRouteStats]:
-    """Update strict nested leaves, then redraw their Gaussian ancestors.
-
-    The paid child pCN wave changes ``xi_c = beta + a_parent(c) + b_c``.
-    Conditional on those leaf coordinates, beta is sampled after analytically
-    integrating each parent, parents are sampled independently conditional on
-    beta, and child deviations are recovered.  The latter operations preserve
-    all predictors exactly and make no likelihood calls.
-    """
-
-    _validate_state(compiled, state)
-    generators = _validate_rngs(rngs, state.fixed_values.shape[0])
-    item = _route(compiled, route)
-    block = compiled.fixed_blocks[item.fixed_index]
-    parent = compiled.terms[item.parent_index]
-    child = compiled.terms[item.child_index]
-    leaf_state, child_stats = random_term_pcn(
-        compiled,
-        scorer,
-        state,
-        generators,
-        child.index,
-        child_scales,
-        stage=stage,
-        executor=executor,
-    )
-
-    current_fixed = np.asarray(leaf_state.fixed_values[:, block.coefficient_slice])
-    current_parent = np.asarray(compiled.effect_view(leaf_state.effect_values, parent))
-    current_child = np.asarray(compiled.effect_view(leaf_state.effect_values, child))
-    new_fixed = np.empty_like(current_fixed)
-    new_parent = np.empty_like(current_parent)
-    new_child = np.empty_like(current_child)
-    parent_of_child = np.asarray(item.parent_of_child, dtype=np.int64)
-    children_by_parent = item.children_by_parent
-    prior_precision = _precision(block.prior_cholesky)
-    prior_natural = prior_precision @ block.prior_mean
-
-    for chain, rng in enumerate(generators):
-        try:
-            parent_cholesky = _unpack_covariance(
-                leaf_state.covariance_parameters[chain, parent.covariance_slice],
-                parent.dimension,
-            )
-            child_cholesky = _unpack_covariance(
-                leaf_state.covariance_parameters[chain, child.covariance_slice],
-                child.dimension,
-            )
-            parent_covariance = parent_cholesky @ parent_cholesky.T
-            child_covariance = child_cholesky @ child_cholesky.T
-            parent_precision = _precision(parent_cholesky)
-            child_precision = _precision(child_cholesky)
-            xi = (
-                current_fixed[chain]
-                + current_parent[chain, parent_of_child]
-                + current_child[chain]
-            )
-
-            beta_precision = np.array(prior_precision, copy=True)
-            beta_natural = np.array(prior_natural, copy=True)
-            marginal_precision_by_count: dict[int, Array] = {}
-            for indices in children_by_parent:
-                if indices.size == 0:
-                    continue
-                count = int(indices.size)
-                marginal_precision = marginal_precision_by_count.get(count)
-                if marginal_precision is None:
-                    marginal = parent_covariance + child_covariance / count
-                    marginal_cholesky = np.linalg.cholesky(
-                        0.5 * (marginal + marginal.T)
-                    )
-                    marginal_precision = _precision(marginal_cholesky)
-                    marginal_precision_by_count[count] = marginal_precision
-                beta_precision += marginal_precision
-                beta_natural += marginal_precision @ np.mean(xi[indices], axis=0)
-            beta = _normal_from_precision(rng, beta_precision, beta_natural)
-            new_fixed[chain] = beta
-
-            conditional_factor_by_count: dict[int, Array] = {}
-            for level, indices in enumerate(children_by_parent):
-                if indices.size == 0:
-                    new_parent[chain, level] = parent_cholesky @ rng.normal(
-                        size=parent.dimension
-                    )
-                    continue
-                count = int(indices.size)
-                lower = conditional_factor_by_count.get(count)
-                if lower is None:
-                    precision = parent_precision + count * child_precision
-                    lower = np.linalg.cholesky(0.5 * (precision + precision.T))
-                    conditional_factor_by_count[count] = lower
-                natural = child_precision @ np.sum(xi[indices] - beta, axis=0)
-                new_parent[chain, level] = _normal_from_precision_factor(
-                    rng, lower, natural
-                )
-            new_child[chain] = xi - beta - new_parent[chain, parent_of_child]
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
-            raise FloatingPointError(
-                f"nested route {item.declaration.name!r} failed for chain {chain}"
-            ) from error
-
-    fixed = leaf_state.fixed_values.copy()
-    effects = leaf_state.effect_values.copy()
-    fixed[:, block.coefficient_slice] = new_fixed
-    effects[:, parent.effect_slice] = new_parent.reshape(new_parent.shape[0], -1)
-    effects[:, child.effect_slice] = new_child.reshape(new_child.shape[0], -1)
-    predictor_error = _predictor_error(compiled, fixed, effects, leaf_state.predictors)
-    output = GraphState._from_owned(
-        fixed,
-        effects,
-        leaf_state.covariance_parameters,
-        leaf_state.predictors,
-        leaf_state.factor_log_likelihood,
-    )
-    return output, NestedRouteStats(
-        item.declaration.name,
-        child_stats,
-        _mean_squared_jump(new_fixed, current_fixed),
-        _mean_squared_jump(new_parent, current_parent),
-        _mean_squared_jump(new_child, current_child),
-        predictor_error,
-        child_stats.cost,
-    )
-
-
-__all__ = [
-    "CenteredAssociationStats",
-    "InvariantShiftStats",
-    "NestedRouteStats",
-    "centered_association_update",
-    "invariant_shift_update",
-    "nested_route_update",
-]

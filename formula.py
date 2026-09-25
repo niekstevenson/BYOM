@@ -29,7 +29,6 @@ from .factor_graph import (
     FixedBlock,
     InvariantShift,
     LikelihoodFactor,
-    NestedRoute,
     RandomEffectTerm,
     _find_absorption_map,
     compile_factor_graph,
@@ -81,7 +80,6 @@ class _GeneratedRandom:
     declaration: RandomEffectTerm
     source: tuple[int, int]
     grouping_index: int
-    grouping_count: int
     grouping: tuple[str, ...]
 
 
@@ -588,29 +586,6 @@ def _matching_random_map(
     )
 
 
-def _strict_parent_map(
-    parent: _GeneratedRandom,
-    child: _GeneratedRandom,
-) -> tuple[int, ...] | None:
-    """Prove that every generated child level belongs to exactly one parent."""
-
-    parent_membership = _formula_membership(parent)
-    child_membership = _formula_membership(child)
-    if np.any(parent_membership < 0) or np.any(child_membership < 0):
-        return None
-    output = np.full(len(child.declaration.level_names), -1, dtype=np.int64)
-    for parent_level, child_level in zip(
-        parent_membership, child_membership, strict=True
-    ):
-        previous = output[child_level]
-        if previous >= 0 and previous != parent_level:
-            return None
-        output[child_level] = parent_level
-    if np.any(output < 0):
-        return None
-    return tuple(int(value) for value in output)
-
-
 def _grouping_is_nested(
     left: _GeneratedRandom,
     right: _GeneratedRandom,
@@ -784,7 +759,6 @@ def factor_graph_from_formula(
                             declaration,
                             (response_index, random_index),
                             grouping_index,
-                            len(random.groupings),
                             grouping,
                         )
                     )
@@ -810,7 +784,6 @@ def factor_graph_from_formula(
                                 declaration,
                                 (response_index, random_index),
                                 grouping_index,
-                                len(random.groupings),
                                 grouping,
                             )
                         )
@@ -907,74 +880,6 @@ def factor_graph_from_formula(
 
     fixed_blocks = _merge_fixed_only_blocks(fixed_blocks, response_names, used_names)
 
-    # Slash syntax creates prefix groupings.  Wire the strict two-level case to
-    # the likelihood-saving nested kernel only when all algebraic and incidence
-    # identities are established exactly.  Otherwise the ordinary sequential
-    # graph scan remains available without changing the target.
-    by_source: dict[tuple[int, int], dict[int, list[int]]] = {}
-    for term_index, term in enumerate(generated_random):
-        by_source.setdefault(term.source, {}).setdefault(
-            term.grouping_index, []
-        ).append(term_index)
-    nested_routes: list[NestedRoute] = []
-    routed_fixed: set[int] = set()
-    routed_terms: set[int] = set()
-    route_names: set[str] = set()
-    for source in sorted(by_source):
-        grouped = by_source[source]
-        source_terms = [
-            generated_random[index] for indices in grouped.values() for index in indices
-        ]
-        if not source_terms or source_terms[0].grouping_count != 2:
-            continue
-        if set(grouped) != {0, 1}:
-            continue
-        for parent_index in grouped[0]:
-            parent = generated_random[parent_index]
-            children = [
-                index
-                for index in grouped[1]
-                if generated_random[index].declaration.coefficient_names
-                == parent.declaration.coefficient_names
-            ]
-            if len(children) != 1:
-                continue
-            child_index = children[0]
-            child = generated_random[child_index]
-            if parent_index in routed_terms or child_index in routed_terms:
-                continue
-            parent_of_child = _strict_parent_map(parent, child)
-            if parent_of_child is None or not np.array_equal(
-                parent.declaration.design, child.declaration.design
-            ):
-                continue
-            candidates = [
-                index
-                for index, block in enumerate(fixed_blocks)
-                if index not in routed_fixed
-                and block.response_index == source[0]
-                and block.declaration.coefficient_names
-                == parent.declaration.coefficient_names
-                and np.array_equal(block.declaration.design, parent.declaration.design)
-            ]
-            if len(candidates) != 1:
-                continue
-            fixed_index = candidates[0]
-            name = _unique_name(
-                f"{parent.declaration.name}/{child.declaration.name}", route_names
-            )
-            nested_routes.append(
-                NestedRoute(
-                    name,
-                    fixed_blocks[fixed_index].declaration.name,
-                    parent.declaration.name,
-                    child.declaration.name,
-                    parent_of_child,
-                )
-            )
-            routed_fixed.add(fixed_index)
-            routed_terms.update((parent_index, child_index))
-
     # Non-nested terms have an exact one-dimensional null direction whenever
     # same-named effective design columns agree elementwise, including matching
     # partial-incidence patterns.  Declare those shifts once per term pair and
@@ -982,8 +887,6 @@ def factor_graph_from_formula(
     invariant_shifts: list[InvariantShift] = []
     shift_names: set[str] = set()
     for left_index, right_index in combinations(range(len(generated_random)), 2):
-        if left_index in routed_terms or right_index in routed_terms:
-            continue
         left = generated_random[left_index]
         right = generated_random[right_index]
         if (
@@ -1032,7 +935,6 @@ def factor_graph_from_formula(
         random_effect_terms=tuple(item.declaration for item in generated_random),
         centered_associations=tuple(centered_associations),
         invariant_shifts=tuple(invariant_shifts),
-        nested_routes=tuple(nested_routes),
         target_id=target_id,
     )
 
