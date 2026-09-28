@@ -598,7 +598,7 @@ def sample_mcmc(
         settings["refresh_guide"] = True
     if adaptation:
         settings["adapt_mechanisms"] = adaptation
-        settings["mechanism_version"] = 2
+        settings["mechanism_version"] = 6
     fingerprint = compiled.fingerprint(settings)
     scorer = FactorGraphScorer(compiled)
     start = perf_counter()
@@ -983,7 +983,7 @@ def sample_mcmc(
         discovery_diagnostics=discovery_report(discovery),
         mechanism_diagnostics={} if guidance is None else {
             "mode": adaptation,
-            "version": 2,
+            "version": 6,
             "guidance": guidance.diagnostics(),
             "local": local_controller.diagnostics(),
         },

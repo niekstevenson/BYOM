@@ -72,8 +72,10 @@ posterior draws. Only the subsequent MCMC is retained.
 The baseline retains these fixed cadences. `adapt_mechanisms=True` additionally
 learns factor-specific guide regressions and local Student/slice choices in
 windows through both warm-up and retained sampling. Regression reuses paid
-rejected proposals without new probes. Every slice dimension is considered;
-reward uncertainty determines allocation with continued exploration. Proposal
+rejected proposals without new probes. A shadow regression must predict later
+paid proposals before promotion; a separate factor-level archive preserves
+geometric evidence when choosing companion charts. Every slice dimension is
+considered; reward uncertainty determines allocation with continued exploration. Proposal
 scales, Hamiltonian step sizes and scalar-coordinate allocations also keep
 learning. `adapt_mechanisms="warmup"` freezes all learning before retention.
 Global transport cadence remains unchanged. Each fixed transition preserves

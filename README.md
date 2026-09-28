@@ -47,9 +47,14 @@ alternative-kernel experiments and reproduction commands.
 `adapt_mechanisms=True` (or `"online"`, benchmark flag `--adapt-mechanisms`)
 continues learning during retained sampling. It fits guide corrections to paid
 proposals, including rejections, with data-selected regularization and no extra
-likelihood queries. It selects among Metropolis and every local slice dimension
-using uncertainty in movement per likelihood row, pooled across chains. Repeated
-windows update the choices; proposal scales and transport tuning also continue
+likelihood queries. New charts are scored on later proposals before promotion;
+a persistent factor-level archive informs retention of older charts. It selects
+among Metropolis and every local slice dimension using uncertainty in movement
+per likelihood row. Each window contributes one chain-averaged log reward;
+within-method residuals across levels and methods regularize sparse variance
+estimates. A fitted reward-drift model lets old evidence become uncertain as
+guides change. Repeated windows update the choices; proposal scales and
+transport tuning also continue
 learning. `adapt_mechanisms="warmup"` (`--adapt-mechanisms warmup`) freezes before
 retention. Do not combine either mode with the manual `refresh_guide` option.
 

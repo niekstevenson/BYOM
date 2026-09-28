@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -9,11 +10,48 @@ import numpy as np
 
 from LMM import graph_sampler
 from LMM.graph_checkpoint import load_record, record_digest
+from LMM.graph_guidance import GuideController
+from LMM.graph_quadratic import QuadraticGuide
 from LMM.graph_selection import _mixing_rate
 from LMM.tests.helpers import model_and_calls
 
 
 class MechanismTests(unittest.TestCase):
+    def test_guide_must_predict_future_pairs_before_promotion(self):
+        compiled = SimpleNamespace(factor_count=1, response_dimension=1)
+        guide = QuadraticGuide(np.zeros((1, 1)), np.zeros((1, 1)),
+                               np.full((1, 1, 1), 9.0))
+        controller = GuideController(compiled, guide, 2, seed=19)
+
+        def observe(points):
+            # One deterministic likelihood with different curvature on either
+            # side of zero. No likelihood oracle is invoked by this check.
+            for pair in np.asarray(points).reshape(-1, 2):
+                old = pair[:, None, None]
+                new = old + 0.125
+                left = -0.5 * np.where(old[..., 0] < 0, 1.0, 9.0) * old[..., 0] ** 2
+                right = -0.5 * np.where(new[..., 0] < 0, 1.0, 9.0) * new[..., 0] ** 2
+                controller.observe(np.array([0]), old, new, left, right)
+
+        observe(np.linspace(-3.0, -1.0, 256))
+        first = controller.update(compiled, None, None, None, 64)
+        self.assertEqual(sum(controller.accepted), 0)
+        self.assertTrue(controller.pending_ready[0])
+        self.assertEqual(controller.prospective_rows[0], 0)
+        np.testing.assert_array_equal(first.precisions, guide.precisions)
+
+        # The new chart fits the negative training region perfectly, but fails
+        # on later positive proposals. Its training rows cannot rescue it.
+        observe(np.linspace(1.0, 3.0, 512))
+        second = controller.update(compiled, None, None, None, 128)
+        self.assertEqual(sum(controller.accepted), 0)
+        self.assertGreater(controller.prospective_rows[0], 0)
+        np.testing.assert_array_equal(second.precisions, guide.precisions)
+        archive = controller.archive_predictors[0, :controller.archive_count[0]]
+        self.assertTrue(np.any(archive[:, 0, 0] < 0.0))
+        self.assertTrue(np.any(archive[:, 0, 0] > 0.0))
+        self.assertTrue(np.all(controller._pairs(0)[0][:, 0, 0] > 0.0))
+
     def test_reflections_do_not_win_through_large_jumps(self):
         rng = np.random.default_rng(73)
         independent = rng.normal(size=(64, 4, 3))
