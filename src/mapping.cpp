@@ -38,6 +38,8 @@ void MappingPlan::compile() {
     for (const auto& operation : operations) {
         if (operation.name.empty() || !operation_names.insert(operation.name).second || !operation.apply)
             throw std::invalid_argument("mapping operations need unique names and native functions");
+        if (operation.rows && operation.rows != rows)
+            throw std::invalid_argument("mapping design row count does not match trial rows");
         if (operation.phase < phase) throw std::invalid_argument("mapping operation phases are out of order");
         phase = operation.phase;
         BoundOperation bound;
@@ -66,42 +68,61 @@ void MappingPlan::compile() {
     channel_count_ = channels.size();
 }
 
-Mat MappingPlan::evaluate(const Vec& coefficients, MappingScratch& scratch) const {
-    if (coefficients.size() != static_cast<int>(coefficient_indices_.size())
-        || bound_.size() != operations.size() || channel_count_ < 1)
-        throw std::invalid_argument("mapping is uncompiled or coefficients have wrong dimensions");
+void MappingPlan::prepare(MappingScratch& scratch) const {
+    if (bound_.size() != operations.size() || channel_count_ < 1)
+        throw std::invalid_argument("mapping is uncompiled");
+    scratch.channels.resize(rows, channel_count_);
+    scratch.inputs.resize(bound_.size());
+    scratch.outputs.resize(bound_.size());
+    for (std::size_t k = 0; k < bound_.size(); ++k) {
+        scratch.inputs[k].resize(rows, bound_[k].inputs.size());
+        scratch.outputs[k].resize(rows, bound_[k].outputs.size());
+    }
+}
+
+void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const {
     scratch.reset();
-    Mat channels(rows, channel_count_);
+    Mat& channels = scratch.channels;
     for (int j = 0; j < static_cast<int>(coefficient_indices_.size()); ++j)
         channels.col(coefficient_indices_[j]).setConstant(coefficients[j]);
     for (int j = 0; j < static_cast<int>(data_indices_.size()); ++j)
         channels.col(data_indices_[j]) = data.col(j);
     for (std::size_t k = 0; k < operations.size(); ++k) {
         const auto& bound = bound_[k];
-        Mat inputs(rows, bound.inputs.size()), outputs(rows, bound.outputs.size());
+        Mat& inputs = scratch.inputs[k];
+        Mat& outputs = scratch.outputs[k];
         for (int j = 0; j < static_cast<int>(bound.inputs.size()); ++j)
             inputs.col(j) = channels.col(bound.inputs[j]);
         operations[k].apply(inputs, outputs, scratch);
-        if (outputs.rows() != rows || outputs.cols() != static_cast<int>(bound.outputs.size()))
-            throw std::runtime_error("native mapping operation returned an invalid shape: " + operations[k].name);
         for (int j = 0; j < static_cast<int>(bound.outputs.size()); ++j)
             channels.col(bound.outputs[j]) = outputs.col(j);
     }
-    Mat result(rows, output_indices_.size());
+    Eigen::Map<Mat> result(output, rows, output_indices_.size());
     for (int j = 0; j < static_cast<int>(output_indices_.size()); ++j) result.col(j) = channels.col(output_indices_[j]);
-    return result;
 }
 
 Mat MappingPlan::evaluate(const Vec& coefficients) const {
+    if (coefficients.size() != static_cast<int>(coefficient_names.size()))
+        throw std::invalid_argument("mapping coefficients have wrong dimensions");
     MappingScratch scratch;
-    return evaluate(coefficients, scratch);
+    prepare(scratch);
+    Mat result(rows, output_indices_.size());
+    evaluate_into(coefficients, scratch, result.data());
+    return result;
 }
 std::vector<Mat> MappingPlan::evaluate_batch(const Mat& coefficients) const {
+    if (coefficients.cols() != static_cast<int>(coefficient_names.size()))
+        throw std::invalid_argument("mapping coefficients have wrong dimensions");
     MappingScratch scratch;
+    prepare(scratch);
     std::vector<Mat> result;
     result.reserve(coefficients.rows());
-    for (int row = 0; row < coefficients.rows(); ++row)
-        result.push_back(evaluate(coefficients.row(row).transpose(), scratch));
+    Vec candidate(coefficients.cols());
+    for (int row = 0; row < coefficients.rows(); ++row) {
+        candidate = coefficients.row(row).transpose();
+        result.emplace_back(rows, output_indices_.size());
+        evaluate_into(candidate, scratch, result.back().data());
+    }
     return result;
 }
 
@@ -113,11 +134,10 @@ MappingOperation design_operation(std::string name,
     MappingOperation operation;
     operation.name = std::move(name);
     operation.phase = MappingPhase::Map;
+    operation.rows = design.rows();
     operation.inputs = std::move(coefficient_channels);
     operation.outputs = {std::move(output_channel)};
-    operation.apply = [design = std::move(design)](const Mat& inputs, Mat& outputs, MappingScratch&) {
-        if (inputs.rows() != design.rows() || inputs.cols() != design.cols())
-            throw std::invalid_argument("mapping design row count does not match trial rows");
+    operation.apply = [design = std::move(design)](const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) {
         outputs.setZero();
         // Skip exact zeros so an inactive coefficient with an infinite link
         // does not introduce a spurious 0 * infinity into another parameter.
@@ -138,7 +158,7 @@ MappingOperation link_operation(std::string name, MappingPhase phase,
     operation.phase = phase;
     operation.inputs = {std::move(input_channel)};
     operation.outputs = {std::move(output_channel)};
-    operation.apply = [transform](const Mat& inputs, Mat& outputs, MappingScratch&) {
+    operation.apply = [transform](const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) {
         for (int row = 0; row < inputs.rows(); ++row)
             outputs(row, 0) = transform.apply(inputs(row, 0));
     };

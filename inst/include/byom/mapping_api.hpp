@@ -11,7 +11,8 @@ struct MappingAPI {
                            const std::vector<ParameterDesign> &designs,
                            const std::vector<LinkTransform> &links,
                            const std::vector<LinkTransform> &coefficient_links);
-    Mat (*evaluate)(const MappingPlan *, const Vec &, MappingScratch &);
+    void (*prepare)(const MappingPlan *, MappingScratch &);
+    void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     void (*destroy)(MappingPlan *);
 };
 inline const MappingAPI &mapping_api() {

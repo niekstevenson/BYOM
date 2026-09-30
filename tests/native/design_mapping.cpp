@@ -232,7 +232,7 @@ int main() {
     learning.phase = MappingPhase::Premap;
     learning.inputs = {"coef:b", "rate", "reward"};
     learning.outputs = {"coef:b"};
-    learning.apply = [](const Mat &inputs, Mat &outputs, MappingScratch &scratch) {
+    learning.apply = [](const Mat &inputs, Eigen::Ref<Mat> outputs, MappingScratch &scratch) {
         // A stale cache would change the next candidate's trajectory.
         check(scratch.matrices.empty());
         double q = 0;
@@ -251,7 +251,7 @@ int main() {
     pretransform.phase = MappingPhase::Pretransform;
     pretransform.inputs = {"eta:v", "coef:w"};
     pretransform.outputs = {"eta:v"};
-    pretransform.apply = [](const Mat &in, Mat &out, MappingScratch &) {
+    pretransform.apply = [](const Mat &in, Eigen::Ref<Mat> out, MappingScratch &) {
         out.col(0) = in.col(0) + in.col(1);
     };
     plan.operations.push_back(pretransform);
@@ -263,8 +263,12 @@ int main() {
     Vec coefficients(4);
     coefficients << 1, 2, 0, 1;
     MappingScratch scratch;
-    Mat first = plan.evaluate(coefficients, scratch);
-    Mat second = plan.evaluate(coefficients, scratch);
+    plan.prepare(scratch);
+    Mat first(plan.rows, plan.output_names.size()), second(first.rows(), first.cols());
+    const double* workspace = scratch.channels.data();
+    plan.evaluate_into(coefficients, scratch, first.data());
+    plan.evaluate_into(coefficients, scratch, second.data());
+    check(scratch.channels.data() == workspace);
     check((first - second).norm() == 0);
     check(std::abs(first(0, 0) - (std::exp(4) + 2)) < 1e-12);
     check(std::abs(first(2, 0) - (std::exp(9.5) + 2)) < 1e-10);

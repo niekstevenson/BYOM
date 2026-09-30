@@ -37,13 +37,16 @@ byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
     return new byom::MappingPlan(
         byom::coefficient_mapping(coefficients, designs, links, coefficient_links));
 }
-byom::Mat evaluate_mapping(const byom::MappingPlan *plan, const byom::Vec &coefficients,
-                           byom::MappingScratch &scratch) {
-    return plan->evaluate(coefficients, scratch);
+void prepare_mapping(const byom::MappingPlan *plan, byom::MappingScratch &scratch) {
+    plan->prepare(scratch);
+}
+void evaluate_mapping(const byom::MappingPlan *plan, const byom::Vec &coefficients,
+                      byom::MappingScratch &scratch, double *output) {
+    plan->evaluate_into(coefficients, scratch, output);
 }
 void destroy_mapping(byom::MappingPlan *plan) { delete plan; }
 const byom::MappingAPI *native_mapping_api() {
-    static const byom::MappingAPI api{create_mapping, evaluate_mapping, destroy_mapping};
+    static const byom::MappingAPI api{create_mapping, prepare_mapping, evaluate_mapping, destroy_mapping};
     return &api;
 }
 } // namespace

@@ -19,16 +19,19 @@ struct LinkTransform {
 };
 
 struct MappingScratch {
+    Mat channels;
+    std::vector<Mat> inputs, outputs;
     std::unordered_map<std::string, Mat> matrices;
     void reset() { matrices.clear(); }
 };
 
-using MappingFunction = std::function<void(const Mat&, Mat&, MappingScratch&)>;
+using MappingFunction = std::function<void(const Mat&, Eigen::Ref<Mat>, MappingScratch&)>;
 
 struct MappingOperation {
     std::string name;
     MappingPhase phase = MappingPhase::Map;
     std::vector<std::string> inputs, outputs;
+    int rows = 0; // Zero permits any trial count; built-in designs fix this at setup.
     // The function receives only its named inputs (trial rows × channels).
     // Captures must be immutable prepared data. All mutable kernel state and
     // shared-output caches belong in scratch, which is reset per candidate.
@@ -47,7 +50,9 @@ public:
 
     // Recompile after editing declarations; providers capture prepared plans as const.
     void compile();
-    Mat evaluate(const Vec& coefficients, MappingScratch& scratch) const;
+    void prepare(MappingScratch& scratch) const;
+    // Prepared native providers guarantee dimensions; output is column-major.
+    void evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const;
     Mat evaluate(const Vec& coefficients) const;
     std::vector<Mat> evaluate_batch(const Mat& coefficients) const;
 
