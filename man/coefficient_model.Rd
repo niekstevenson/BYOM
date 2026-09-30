@@ -36,4 +36,5 @@ number of observation rows belonging to each group.}
 second design graph for the same draws on observation parameters. Population
 reporting uses the existing analytic Gaussian moment engine.}
 \value{A \code{byom_model} accepted by \code{sample_mcmc} and \code{sample_prior}.}
-\seealso{\code{\link{parameter_designs}}, \code{\link{draws}}}
+\seealso{\code{\link{parameter_designs}}, \code{\link{draws}},
+\code{\link{coefficient_draws}}}

@@ -32,8 +32,14 @@ coefficient_model <- function(designs, data, group, likelihood = NULL,
   structure(c(compiled, list(likelihoods = providers)), class = "byom_model")
 }
 
-# The sampling graph's participant coefficients, before observation mapping.
-.coefficient_draws <- function(x) cpp_draws(x$model, x$draws, "individual", "linear", NULL)
+#' Complete group coefficients before observation mapping
+#' @export
+coefficient_draws <- function(x) {
+  if (!inherits(x, c("byom_fit", "byom_prior", "byom_predictive")) ||
+      is.null(x$reporting_graph))
+    stop("x must contain draws from coefficient_model()")
+  cpp_draws(x$model, x$draws, "individual", "linear", NULL)
+}
 
 #' Compose linear parameter designs before native transforms
 #'
