@@ -1,0 +1,13 @@
+^build$
+^\.git.*$
+^.*\.py$
+^__pycache__$
+^pyproject\.toml$
+^Untitled\.canvas$
+^CMakeLists\.txt$
+^\.Rbuildignore$
+^tests/native$
+^tests/.*\.py$
+^tests/__pycache__$
+^native-build$
+^.*\.byom$

@@ -1,0 +1,192 @@
+#include <byom/guides.hpp>
+#include <byom/kernels.hpp>
+#include <iostream>
+
+using namespace byom;
+namespace {
+void require(bool value, const char *message) {
+    if (!value)
+        throw std::runtime_error(message);
+}
+
+// If Sigma ~ IW(df, S), Sigma^-1 ~ W(df, S^-1). A nondiagonal,
+// unequal-scale S distinguishes covariance-factor orientation mistakes.
+void inverse_wishart_orientation() {
+    Mat rows(5, 3);
+    rows << 1., .3, -.2, 0., 2., .5, .4, -.1, .7, .1, .2, -.4, -.3, .2, .5;
+    Mat inverse_scale = (rows.transpose() * rows).inverse(), sum = Mat::Zero(3, 3);
+    RNG rng(83081);
+    const int n = 12000;
+    const double df = 11.;
+    for (int i = 0; i < n; ++i) {
+        Mat factor = inverse_wishart_factor(rng, df, rows);
+        Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(3, 3));
+        sum += inverse.transpose() * inverse;
+    }
+    double maximum = 0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j <= i; ++j) {
+            double se = std::sqrt(
+                df *
+                (std::pow(inverse_scale(i, j), 2) + inverse_scale(i, i) * inverse_scale(j, j)) / n);
+            maximum = std::max(maximum, std::abs(sum(i, j) / n - df * inverse_scale(i, j)) / se);
+        }
+    require(maximum < 5., "inverse-Wishart precision moments disagree with Wishart law");
+}
+
+// Independent dense algebra checks precision/covariance orientation, reference
+// reversibility, and that changing the updated block leaves its guide fixed.
+void student_geometry() {
+    RNG rng(4791);
+    for (int d : {1, 3, 13}) {
+        Mat L = Mat::Identity(d, d), D(2, d), H(2, 2);
+        Vec x(d), mean(d), anchor(2), gradient(2), complement(2);
+        H << 3., .4, .4, 1.;
+        anchor << -.2, .4;
+        gradient << .5, -.3;
+        complement << .1, -.6;
+        for (int j = 0; j < d; ++j) {
+            L(j, j) = .4 + .07 * j;
+            if (j > 0)
+                L(j, j - 1) = .3;
+            x[j] = .1 * std::sin(j);
+            mean[j] = .2 * std::cos(j);
+            for (int i = 0; i < 2; ++i)
+                D(i, j) = std::sin(.2 * i + .3 * j + .5) / (1 + j);
+        }
+        Mat P = (L * L.transpose()).inverse(), Q = P + D.transpose() * H * D;
+        Vec expected =
+            Q.inverse() * (P * mean + D.transpose() * (gradient - H * (complement - anchor)));
+        Guide guide{{QuadraticGuide{{anchor}, {gradient}, {H}}}};
+        Mat eta(1, 2);
+        eta.row(0) = (D * x + complement).transpose();
+        Conditional q = guide.conditional(x, P, mean, {D}, {0}, eta);
+        require((q.mean - expected).norm() < 1e-12, "Student conditional mean differs");
+        require((q.precision_chol * q.precision_chol.transpose() - Q).norm() < 1e-11,
+                "Student precision factor orientation differs");
+        Candidate candidate = guide.candidate(rng, x, .8, P, mean, {D}, {0}, eta);
+        auto radius = [&](const Vec &value) {
+            Vec residual = value - expected;
+            return residual.dot(Q * residual);
+        };
+        double ratio =
+            .5 * (5 + d) * (std::log1p(radius(candidate.value) / 5.) - std::log1p(radius(x) / 5.));
+        require(std::abs(ratio - candidate.log_correction) < 1e-12,
+                "Student reversible-reference correction differs");
+        eta.row(0) = (D * candidate.value + complement).transpose();
+        Conditional reverse = guide.conditional(candidate.value, P, mean, {D}, {0}, eta);
+        require((q.mean - reverse.mean).norm() < 1e-12,
+                "guide changes under its own block proposal");
+    }
+}
+
+Vec likelihood(int, const Mat &rows) { return (-2. * rows.col(0).array().square()).matrix(); }
+Model model() {
+    Model m;
+    m.target_id = "exact-HW-Gaussian-stationarity";
+    m.response_names = {"x"};
+    m.factors = {{"a", 0, 0, 1}, {"b", 0, 1, 1}};
+    RandomTerm t;
+    t.name = "participant";
+    t.coefficient_names = {"x"};
+    t.level_names = {"a", "b"};
+    t.membership = IVec::LinSpaced(2, 0, 1);
+    t.design.assign(2, Mat::Ones(1, 1));
+    t.df = 2.3;
+    t.scale = Vec::Constant(1, .7);
+    m.terms.push_back(t);
+    m.compile();
+    return m;
+}
+
+// Exact independent posterior starts, with no BYOM covariance sampler involved:
+// tau has its half-t prior tilted by (1 + 4 tau^2)^-1, after integrating
+// two N(0,tau^2) effects against exp(-2 u^2). This tilt is <= 1.
+State stationary_starts(const Model &m, int chains) {
+    RNG rng(7751);
+    State state;
+    state.fixed.resize(chains, 0);
+    state.effects.resize(chains, 2);
+    state.covariance.resize(chains, 1);
+    for (int c = 0; c < chains; ++c) {
+        double tau;
+        do {
+            tau = .7 * std::sqrt(2.3 * gamma(rng, .5) / gamma(rng, 1.15));
+        } while (uniform(rng) > 1. / (1. + 4. * tau * tau));
+        state.covariance(c, 0) = std::log(tau);
+        for (int g = 0; g < 2; ++g)
+            state.effects(c, g) = normal(rng) / std::sqrt(1. / (tau * tau) + 4.);
+    }
+    state.predictors = m.predictors(state.fixed, state.effects);
+    state.loglik.resize(chains, 2);
+    for (int f = 0; f < 2; ++f)
+        state.loglik.col(f) = likelihood(f, state.predictors[f]);
+    return state;
+}
+Mat features(const State &state) {
+    Mat result(state.chains(), 8);
+    for (int c = 0; c < state.chains(); ++c) {
+        double tau = std::exp(state.covariance(c, 0));
+        Vec z = state.effects.row(c).transpose() * std::sqrt(1. / (tau * tau) + 4.);
+        result.row(c) << double(tau < .1), double(tau < .25), double(tau < .5), z[0], z[1],
+            z[0] * z[0], z[1] * z[1], z[0] * z[1];
+    }
+    return result;
+}
+void stationary_transition(const char *name, const Model &m, const State &old, const State &next) {
+    Mat change = features(next) - features(old);
+    double maximum = 0;
+    for (int j = 0; j < change.cols(); ++j) {
+        double mean = change.col(j).mean();
+        double se = std::sqrt((change.col(j).array() - mean).square().sum() /
+                              (change.rows() * double(change.rows() - 1)));
+        if (se > 0)
+            maximum = std::max(maximum, std::abs(mean) / se);
+        else
+            require(mean == 0., "deterministic stationarity error");
+    }
+    if (!(maximum < 5.))
+        throw std::runtime_error(std::string(name) + " changed the stationary posterior");
+    auto predictors = m.predictors(next.fixed, next.effects);
+    for (int f = 0; f < 2; ++f) {
+        require((predictors[f] - next.predictors[f]).cwiseAbs().maxCoeff() < 1e-12,
+                "transition predictor cache differs");
+        require((likelihood(f, next.predictors[f]) - next.loglik.col(f)).cwiseAbs().maxCoeff() <
+                    1e-12,
+                "transition likelihood cache differs");
+    }
+}
+} // namespace
+
+int main() {
+    inverse_wishart_orientation();
+    student_geometry();
+    Model m = model();
+    State start = stationary_starts(m, 4096);
+    std::vector<RNG> rngs;
+    for (int c = 0; c < start.chains(); ++c)
+        rngs.emplace_back(325000 + c);
+    QuadraticGuide chart;
+    chart.anchors.assign(2, Vec::Constant(1, .3));
+    chart.gradients.assign(2, Vec::Constant(1, -.2));
+    chart.precisions.assign(2, Mat::Constant(1, 1, 4.));
+    Guide guide;
+    guide.components = {chart};
+    Scorer scorer(m, {likelihood});
+    State next = start;
+    update_covariances(m, next, rngs);
+    stationary_transition("covariance Gibbs", m, start, next);
+    for (int slice : {0, 1}) {
+        next = start;
+        collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {slice, slice}, guide,
+                         "audit");
+        stationary_transition(slice ? "collapsed slice" : "collapsed MH", m, start, next);
+    }
+    next = start;
+    scalar_transport(m, scorer, next, rngs, 0, guide, Vec(), "audit");
+    stationary_transition("scalar transport", m, start, next);
+    next = start;
+    hamiltonian_transport(m, scorer, next, rngs, 0, guide, .3, "audit");
+    stationary_transition("Hamiltonian transport", m, start, next);
+    std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
+}

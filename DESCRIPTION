@@ -1,0 +1,17 @@
+Package: BYOM
+Type: Package
+Title: Bring Your Own Model to Factorized Hierarchical Sampling
+Version: 0.1.0
+Authors@R: person("Niek", "Stevenson", role = c("aut", "cre"), email = "niek.stevenson@gmail.com")
+Description: Native likelihood-corrected Monte Carlo sampling for additive Gaussian
+    mixed models with full Huang-Wand covariance priors and value-only likelihoods.
+    Provides native design construction, factorized model compilation, adaptive
+    proposal guides and staged parameter mapping for custom compiled models.
+    Maps joint prior and posterior draws and computes analytic population
+    parameter moments under Gaussian identity, exponential and probit links.
+License: GPL-3
+Encoding: UTF-8
+Imports: Rcpp
+LinkingTo: Rcpp, RcppEigen, BH
+SystemRequirements: C++17
+NeedsCompilation: yes

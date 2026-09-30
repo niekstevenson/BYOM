@@ -1,0 +1,8 @@
+# Native build products
+build/
+native-build/
+src/*.o
+src/*.so
+src/*.dll
+src/*.dylib
+*.byom

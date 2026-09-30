@@ -1,0 +1,76 @@
+#pragma once
+#include <Eigen/Dense>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace byom {
+using Mat = Eigen::MatrixXd;
+using Vec = Eigen::VectorXd;
+using IVec = Eigen::VectorXi;
+using RNG = std::mt19937_64;
+constexpr double pi = 3.1415926535897932384626433832795;
+constexpr double neg_inf = -std::numeric_limits<double>::infinity();
+inline double uniform(RNG& rng) {
+    // Midpoints of 2^52 equal bins are exactly representable and strictly inside (0, 1).
+    return (static_cast<double>(rng() >> 12) + 0.5) / 4503599627370496.0;
+}
+inline double normal(RNG& rng) { return std::normal_distribution<double>{}(rng); }
+inline double gamma(RNG& rng, double shape, double scale = 1.0) {
+    return std::gamma_distribution<double>(shape, scale)(rng);
+}
+inline Vec normal_vector(RNG& rng, int n) {
+    Vec v(n); for (int j=0;j<n;++j) v[j]=normal(rng); return v;
+}
+inline Mat symmetric(const Mat& a) { return (a+a.transpose())*0.5; }
+inline Mat cholesky(const Mat& a) {
+    Eigen::LLT<Mat> llt(symmetric(a));
+    if (llt.info()!=Eigen::Success) throw std::runtime_error("matrix is not positive definite");
+    return Mat(llt.matrixL());
+}
+inline double logdet_cholesky(const Mat& l) { return 2*l.diagonal().array().log().sum(); }
+inline double logsumexp(const Vec& x) {
+    const double m=x.maxCoeff(); if (!std::isfinite(m)) return m;
+    return m+std::log((x.array()-m).exp().sum());
+}
+inline double logistic(double x) {
+    return x>=0 ? 1/(1+std::exp(-x)) : std::exp(x)/(1+std::exp(x));
+}
+inline double logit(double x) { return std::log(x)-std::log1p(-x); }
+
+struct State {
+    Mat fixed, effects, covariance;
+    std::vector<Mat> predictors;
+    Mat loglik;
+    int chains() const { return static_cast<int>(fixed.rows()); }
+    template<class A> void serialize(A& a) {a(fixed,effects,covariance,predictors,loglik);}
+};
+
+struct Cost {
+    uint64_t factor_rows=0, observation_rows=0, physical_callbacks=0,
+             logical_factor_calls=0, same_factor_grouped_rows=0;
+    double callback_seconds=0;
+    Cost& operator+=(const Cost& b) {
+        factor_rows+=b.factor_rows; observation_rows+=b.observation_rows;
+        physical_callbacks+=b.physical_callbacks; logical_factor_calls+=b.logical_factor_calls;
+        same_factor_grouped_rows+=b.same_factor_grouped_rows; callback_seconds+=b.callback_seconds;
+        return *this;
+    }
+    double mean_batch() const { return logical_factor_calls ? double(factor_rows)/logical_factor_calls : 0; }
+    double grouped_fraction() const { return factor_rows ? double(same_factor_grouped_rows)/factor_rows : 0; }
+    template<class A> void serialize(A& a) { a(factor_rows,observation_rows,physical_callbacks,logical_factor_calls,same_factor_grouped_rows,callback_seconds); }
+};
+inline Cost operator+(Cost a,const Cost& b) { return a+=b; }
+using CostMap = std::map<std::string,Cost>;
+using Likelihood = std::function<Vec(int,const Mat&)>;
+using ProposalObserver = std::function<void(int,const Mat&,const Mat&,const Vec&,const Vec&)>;
+}

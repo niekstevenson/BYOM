@@ -1,0 +1,556 @@
+#include <Rcpp.h>
+#include <byom/api.hpp>
+#include <byom/diagnostics.hpp>
+#include <byom/sampler.hpp>
+#include "r_api.hpp"
+#include <set>
+#include <unordered_map>
+
+using namespace Rcpp;
+namespace byom_r {
+using namespace byom;
+Mat matrix(SEXP value) {
+    NumericMatrix x(value);
+    Mat out(x.nrow(), x.ncol());
+    std::copy(x.begin(), x.end(), out.data());
+    return out;
+}
+Vec vector(SEXP value) {
+    NumericVector x(value);
+    Vec out(x.size());
+    std::copy(x.begin(), x.end(), out.data());
+    return out;
+}
+NumericMatrix wrap_matrix(const Mat &x) {
+    NumericMatrix out(x.rows(), x.cols());
+    std::copy(x.data(), x.data() + x.size(), out.begin());
+    return out;
+}
+NumericVector wrap_vector(const Vec &x) { return NumericVector(x.data(), x.data() + x.size()); }
+template <class T> T option(const List &x, const char *name, const T &fallback) {
+    return x.containsElementNamed(name) ? as<T>(x[name]) : fallback;
+}
+List matrices(const std::vector<Mat> &values) {
+    List out(values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+        out[i] = wrap_matrix(values[i]);
+    return out;
+}
+std::vector<Mat> read_matrices(SEXP value) {
+    List x(value);
+    std::vector<Mat> out;
+    for (SEXP m : x)
+        out.push_back(matrix(m));
+    return out;
+}
+byom::DataFrame data_frame(SEXP value) {
+    Rcpp::DataFrame x(value);
+    byom::DataFrame out;
+    out.rows = x.nrows();
+    CharacterVector names = x.names();
+    for (int j = 0; j < x.size(); ++j) {
+        SEXP item = x[j];
+        DataColumn column;
+        column.missing.resize(out.rows, false);
+        if (Rf_inherits(item, "factor")) {
+            column.categorical = true;
+            IntegerVector codes(item);
+            column.levels = as<std::vector<std::string>>(Rf_getAttrib(item, R_LevelsSymbol));
+            column.values.resize(out.rows);
+            for (int i = 0; i < out.rows; ++i) {
+                column.missing[i] = codes[i] == NA_INTEGER;
+                if (!column.missing[i])
+                    column.values[i] = column.levels.at(codes[i] - 1);
+            }
+        } else if (TYPEOF(item) == LGLSXP) {
+            column.categorical = true;
+            LogicalVector values(item);
+            column.values.resize(out.rows);
+            for (int i = 0; i < out.rows; ++i) {
+                column.missing[i] = values[i] == NA_LOGICAL;
+                if (!column.missing[i])
+                    column.values[i] = values[i] ? "TRUE" : "FALSE";
+            }
+        } else if (TYPEOF(item) == STRSXP) {
+            column.categorical = true;
+            CharacterVector values(item);
+            column.values.resize(out.rows);
+            for (int i = 0; i < out.rows; ++i) {
+                column.missing[i] = CharacterVector::is_na(values[i]);
+                if (!column.missing[i])
+                    column.values[i] = as<std::string>(values[i]);
+            }
+        } else {
+            if (TYPEOF(item) == CPLXSXP)
+                stop("complex design columns are unsupported");
+            NumericVector values = as<NumericVector>(item);
+            column.numeric = vector(values);
+            for (int i = 0; i < out.rows; ++i)
+                column.missing[i] = NumericVector::is_na(values[i]) || std::isnan(values[i]);
+        }
+        SEXP contrasts = Rf_getAttrib(item, Rf_install("contrasts"));
+        if (!Rf_isNull(contrasts)) {
+            if (!Rf_isMatrix(contrasts))
+                stop("Provide a numerical contrast matrix; contrast function names are "
+                     "not evaluated by BYOM");
+            column.contrasts = matrix(contrasts);
+            List dn = Rf_getAttrib(contrasts, R_DimNamesSymbol);
+            if (dn.size() > 1 && !Rf_isNull(dn[1]))
+                column.contrast_names = as<std::vector<std::string>>(dn[1]);
+        }
+        out.columns.emplace(as<std::string>(names[j]), std::move(column));
+    }
+    return out;
+}
+Rcpp::DataFrame wrap_data_frame(const byom::DataFrame& data) {
+    List out(data.columns.size());
+    CharacterVector names(data.columns.size());
+    int j = 0;
+    for (const auto& entry : data.columns) {
+        const auto& col = entry.second;
+        names[j] = entry.first;
+        if (col.categorical) {
+            if (col.levels.empty()) {
+                CharacterVector values(data.rows, NA_STRING);
+                for (int r = 0; r < data.rows; ++r)
+                    if (col.missing.empty() || !col.missing[r]) values[r] = col.values[r];
+                out[j] = values;
+            } else {
+                IntegerVector values(data.rows, NA_INTEGER);
+                std::unordered_map<std::string, int> codes;
+                for (int level = 0; level < int(col.levels.size()); ++level)
+                    codes.emplace(col.levels[level], level + 1);
+                for (int r = 0; r < data.rows; ++r)
+                    if (col.missing.empty() || !col.missing[r])
+                        values[r] = codes.at(col.values[r]);
+                values.attr("class") = "factor";
+                values.attr("levels") = wrap(col.levels);
+                out[j] = values;
+            }
+        } else {
+            NumericVector values = wrap_vector(col.numeric);
+            for (int r = 0; r < data.rows; ++r)
+                if (!col.missing.empty() && col.missing[r]) values[r] = NA_REAL;
+            out[j] = values;
+        }
+        ++j;
+    }
+    out.attr("names") = names;
+    out.attr("class") = "data.frame";
+    out.attr("row.names") = data.rows ? IntegerVector::create(NA_INTEGER, -data.rows) : IntegerVector(0);
+    return Rcpp::DataFrame(out);
+}
+template<class V, class F>
+void channel_options(const V& values, const std::vector<std::string>& channels, const F& set) {
+    if (!values.size()) return;
+    SEXP raw_names = Rf_getAttrib(values, R_NamesSymbol);
+    if (!Rf_isNull(raw_names)) {
+        CharacterVector names(raw_names);
+        std::set<int> seen;
+        for (int i = 0; i < values.size(); ++i) {
+            auto found = std::find(channels.begin(), channels.end(), as<std::string>(names[i]));
+            int j = found - channels.begin();
+            if (found == channels.end() || !seen.insert(j).second)
+                stop("transform declarations must name distinct model parameters");
+            set(j, values[i]);
+        }
+    } else {
+        if (values.size() != 1 && values.size() != int(channels.size()))
+            stop("transforms need one value, one per parameter, or named values");
+        for (int j = 0; j < int(channels.size()); ++j) set(j, values[values.size() == 1 ? 0 : j]);
+    }
+}
+void parameter_options(Model& model, const List& options) {
+    model.parameter_links.resize(model.response_count());
+    if (options.containsElementNamed("links"))
+        channel_options(CharacterVector(options["links"]), model.response_names, [&](int p, SEXP name) {
+            const std::string value = as<std::string>(name);
+            if (value == "identity") model.parameter_links[p].link = Link::Identity;
+            else if (value == "exp") model.parameter_links[p].link = Link::Exp;
+            else if (value == "probit") model.parameter_links[p].link = Link::Probit;
+            else if (value == "logit") model.parameter_links[p].link = Link::Logit;
+            else stop("unknown link: " + value);
+        });
+    if (options.containsElementNamed("offset"))
+        channel_options(NumericVector(options["offset"]), model.response_names,
+                        [&](int p, double x) { model.parameter_links[p].offset = x; });
+    if (options.containsElementNamed("multiplier"))
+        channel_options(NumericVector(options["multiplier"]), model.response_names,
+                        [&](int p, double x) { model.parameter_links[p].scale = x; });
+    for (const auto& link : model.parameter_links) link.validate();
+}
+List design_list(const DesignMatrix &d) {
+    NumericMatrix values = wrap_matrix(d.values);
+    colnames(values) = wrap(d.names);
+    return List::create(_["matrix"] = values, _["names"] = d.names);
+}
+List model_list(const Model &m) {
+    List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
+    for (size_t i = 0; i < m.factors.size(); ++i) {
+        const auto &f = m.factors[i];
+        factors[i] = List::create(_["name"] = f.name, _["evaluator"] = f.evaluator + 1,
+                                  _["data_index"] = f.data_index + 1,
+                                  _["observation_count"] = f.observations);
+    }
+    for (size_t i = 0; i < m.fixed.size(); ++i) {
+        const auto &b = m.fixed[i];
+        fixed[i] = List::create(_["name"] = b.name, _["coefficient_names"] = b.coefficient_names,
+                                _["design"] = matrices(b.design),
+                                _["prior_mean"] = wrap_vector(b.prior_mean),
+                                _["prior_covariance"] = wrap_matrix(b.prior_covariance));
+    }
+    for (size_t i = 0; i < m.terms.size(); ++i) {
+        const auto &t = m.terms[i];
+        IntegerVector levels(t.membership.size());
+        for (int j = 0; j < levels.size(); ++j)
+            levels[j] = t.membership[j] < 0 ? NA_INTEGER : t.membership[j] + 1;
+        random[i] = List::create(_["name"] = t.name, _["coefficient_names"] = t.coefficient_names,
+                                 _["grouping_variables"] = t.grouping_variables,
+                                 _["level_names"] = t.level_names, _["membership"] = levels,
+                                 _["design"] = matrices(t.design), _["df"] = t.df,
+                                 _["scale"] = wrap_vector(t.scale));
+    }
+    List associations(m.associations.size()), shifts(m.shifts.size());
+    for (size_t i = 0; i < m.associations.size(); ++i) {
+        const auto &a = m.associations[i];
+        associations[i] = List::create(_["name"] = a.name, _["fixed"] = a.fixed + 1,
+                                       _["term"] = a.term + 1, _["maps"] = matrices(a.maps));
+    }
+    for (size_t i = 0; i < m.shifts.size(); ++i) {
+        const auto &s = m.shifts[i];
+        shifts[i] = List::create(_["name"] = s.name, _["positive"] = s.positive + 1,
+                                 _["negative"] = s.negative + 1,
+                                 _["positive_direction"] = wrap_vector(s.positive_direction),
+                                 _["negative_direction"] = wrap_vector(s.negative_direction));
+    }
+    List links(m.parameter_links.size());
+    for (size_t p = 0; p < m.parameter_links.size(); ++p) {
+        const auto& link = m.parameter_links[p];
+        links[p] = List::create(_["link"] = int(link.link), _["offset"] = link.offset,
+                                _["multiplier"] = link.scale);
+    }
+    return List::create(_["design_data"] = wrap_data_frame(m.design_data),
+                        _["linear_offset"] = wrap_matrix(m.linear_offset),
+                        _["grouping_variables"] = m.grouping_variables, _["parameter_links"] = links,
+                        _["response_names"] = m.response_names, _["factors"] = factors,
+                        _["fixed"] = fixed, _["random"] = random, _["associations"] = associations,
+                        _["shifts"] = shifts, _["target_id"] = m.target_id);
+}
+Model model_value(const List &x) {
+    Model m;
+    m.response_names = as<std::vector<std::string>>(x["response_names"]);
+    m.target_id = option<std::string>(x, "target_id", "");
+    for (SEXP item : List(x["factors"])) {
+        List f(item);
+        m.factors.push_back({as<std::string>(f["name"]), option<int>(f, "evaluator", 1) - 1,
+                             as<int>(f["data_index"]) - 1, option<int>(f, "observation_count", 1)});
+    }
+    for (SEXP item : List(x["fixed"])) {
+        List x(item);
+        FixedBlock b;
+        b.name = as<std::string>(x["name"]);
+        b.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
+        b.design = read_matrices(x["design"]);
+        b.prior_mean = vector(x["prior_mean"]);
+        b.prior_covariance = matrix(x["prior_covariance"]);
+        m.fixed.push_back(std::move(b));
+    }
+    for (SEXP item : List(x["random"])) {
+        List x(item);
+        RandomTerm t;
+        t.name = as<std::string>(x["name"]);
+        t.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
+        t.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
+        t.level_names = as<std::vector<std::string>>(x["level_names"]);
+        t.design = read_matrices(x["design"]);
+        t.df = option<double>(x, "df", 2);
+        t.scale = vector(x["scale"]);
+        if (t.scale.size() == 1)
+            t.scale = Vec::Constant(t.dimension(), t.scale[0]);
+        IntegerVector levels(x["membership"]);
+        t.membership.resize(levels.size());
+        for (int i = 0; i < levels.size(); ++i)
+            t.membership[i] = levels[i] == NA_INTEGER ? -1 : levels[i] - 1;
+        m.terms.push_back(std::move(t));
+    }
+    if (x.containsElementNamed("associations"))
+        for (SEXP item : List(x["associations"])) {
+            List a(item);
+            m.associations.push_back({as<std::string>(a["name"]), as<int>(a["fixed"]) - 1,
+                                      as<int>(a["term"]) - 1, read_matrices(a["maps"])});
+        }
+    if (x.containsElementNamed("shifts"))
+        for (SEXP item : List(x["shifts"])) {
+            List s(item);
+            m.shifts.push_back({as<std::string>(s["name"]), as<int>(s["positive"]) - 1,
+                                as<int>(s["negative"]) - 1, vector(s["positive_direction"]),
+                                vector(s["negative_direction"])});
+        }
+    if (x.containsElementNamed("design_data") && !Rf_isNull(x["design_data"]))
+        m.design_data = data_frame(x["design_data"]);
+    if (x.containsElementNamed("linear_offset")) m.linear_offset = matrix(x["linear_offset"]);
+    m.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
+    if (x.containsElementNamed("parameter_links"))
+        for (SEXP item : List(x["parameter_links"])) {
+            List link(item);
+            m.parameter_links.push_back({Link(as<int>(link["link"])),
+                as<double>(link["offset"]), as<double>(link["multiplier"])});
+        }
+    m.compile();
+    return m;
+}
+List cost_list(const Cost &c) {
+    return List::create(_["factor_rows"] = double(c.factor_rows),
+                        _["observation_rows"] = double(c.observation_rows),
+                        _["physical_callbacks"] = double(c.physical_callbacks),
+                        _["logical_factor_calls"] = double(c.logical_factor_calls),
+                        _["same_factor_grouped_rows"] = double(c.same_factor_grouped_rows),
+                        _["callback_seconds"] = c.callback_seconds,
+                        _["mean_rows_per_same_factor_call"] = c.mean_batch(),
+                        _["grouped_row_fraction"] = c.grouped_fraction());
+}
+List cost_list(const CostMap &values) {
+    List out;
+    for (const auto &x : values)
+        out[x.first] = cost_list(x.second);
+    return out;
+}
+NumericVector draw_array(const std::vector<Mat> &trace,
+                         const std::vector<std::string> &names = {}) {
+    if (trace.empty())
+        return NumericVector();
+    int c = trace[0].rows(), n = trace.size(), p = trace[0].cols();
+    NumericVector out(R_xlen_t(c) * n * p);
+    for (int j = 0; j < p; ++j)
+        for (int t = 0; t < n; ++t)
+            std::copy_n(trace[t].col(j).data(), c,
+                        out.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j));
+    out.attr("dim") = IntegerVector::create(c, n, p);
+    if (!names.empty())
+        out.attr("dimnames") = List::create(R_NilValue, R_NilValue, names);
+    return out;
+}
+std::vector<std::string> fixed_names(const Model &m) {
+    std::vector<std::string> out;
+    for (const auto &b : m.fixed)
+        for (const auto &n : b.coefficient_names)
+            out.push_back(b.name + ":" + n);
+    return out;
+}
+std::vector<std::string> effect_names(const Model &m) {
+    std::vector<std::string> out;
+    for (const auto &t : m.terms)
+        for (const auto &g : t.level_names)
+            for (const auto &n : t.coefficient_names)
+                out.push_back(t.name + ":" + g + ":" + n);
+    return out;
+}
+std::vector<std::string> covariance_names(const Model &m) {
+    std::vector<std::string> out;
+    for (const auto &t : m.terms) {
+        for (const auto &n : t.coefficient_names)
+            out.push_back(t.name + ":log_scale:" + n);
+        for (int i = 1; i < t.dimension(); ++i)
+            for (int j = 0; j < i; ++j)
+                out.push_back(t.name + ":partial:" + t.coefficient_names[i] + ":" +
+                              t.coefficient_names[j]);
+    }
+    return out;
+}
+List movement_list(const std::map<std::string, Movement> &records) {
+    List out;
+    for (const auto &x : records)
+        out[x.first] = List::create(_["accepted"] = wrap_vector(x.second.accepted),
+                                    _["attempted"] = wrap_vector(x.second.attempted),
+                                    _["squared_jump_sum"] = wrap_vector(x.second.squared_jump));
+    return out;
+}
+List controller_list(const Model &m, const SamplerRun &run) {
+    List terms;
+    for (size_t i = 0; i < m.terms.size(); ++i) {
+        const auto &t = run.local.terms[i];
+        terms[m.terms[i].name] = List::create(
+            _["methods"] = t.methods, _["visits"] = wrap_matrix(t.visits),
+            _["scores"] = wrap_matrix(t.scores),
+            _["current_scores"] = wrap_matrix(t.current_scores),
+            _["uncertainty"] = wrap_matrix(t.uncertainty),
+            _["probabilities"] = wrap_matrix(t.probabilities),
+            _["production_updates"] = wrap_matrix(t.production_updates),
+            _["production_rows"] = wrap_matrix(t.production_rows), _["drift"] = t.drift);
+    }
+    List factors;
+    for (size_t i = 0; i < run.guidance.history.size(); ++i) {
+        const auto &h = run.guidance.history[i];
+        factors[m.factors[i].name] = List::create(
+            _["seen"] = double(h.seen), _["checked"] = double(h.checked),
+            _["unsupported"] = double(h.unsupported), _["attempts"] = double(h.attempts),
+            _["accepted"] = double(h.accepted), _["promoted"] = double(h.promoted),
+            _["archive_pairs"] = double(h.archive.size()),
+            _["prospective_rows"] = double(h.prospective_rows));
+    }
+    return List::create(_["windows"] = run.local.completed_windows, _["window"] = run.local.window,
+                        _["frozen"] = run.local.frozen, _["terms"] = terms,
+                        _["guide_updates"] = run.guidance.updates, _["factors"] = factors);
+}
+} // namespace byom_r
+using namespace byom_r;
+
+// [[Rcpp::export]]
+Rcpp::List cpp_design(std::string formula, SEXP data) {
+    auto tilde = formula.find('~');
+    if (tilde != std::string::npos)
+        formula = formula.substr(tilde + 1);
+    return design_list(byom::build_design(formula, data_frame(data)));
+}
+// [[Rcpp::export]]
+Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
+                               Rcpp::IntegerVector observations, Rcpp::List options,
+                               std::string target_id) {
+    auto frame = data_frame(data);
+    std::vector<std::pair<std::string, std::string>> f;
+    SEXP raw_names = Rf_getAttrib(formulas, R_NamesSymbol);
+    CharacterVector names = Rf_isNull(raw_names) ? CharacterVector(0) : CharacterVector(raw_names);
+    for (int i = 0; i < formulas.size(); ++i)
+        f.push_back({names.size() ? as<std::string>(names[i]) : "", as<std::string>(formulas[i])});
+    if (observations.size() != frame.rows)
+        stop("observation_count must match data rows");
+    std::vector<byom::Factor> factors;
+    for (int i = 0; i < frame.rows; ++i)
+        factors.push_back({std::to_string(i + 1), 0, i, observations[i]});
+    byom::FormulaOptions o;
+    o.fixed_prior_mean = option<double>(options, "fixed_prior_mean", 0);
+    o.fixed_prior_scale = option<double>(options, "fixed_prior_scale", 10);
+    o.huang_wand_df = option<double>(options, "huang_wand_df", 2);
+    o.huang_wand_scale = option<double>(options, "huang_wand_scale", 1);
+    auto model = byom::compile_formula(f, frame, std::move(factors), o);
+    model.target_id = target_id;
+    parameter_options(model, options);
+    return List::create(_["graph"] = model_list(model));
+}
+// [[Rcpp::export]]
+Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) {
+    auto model = model_value(graph);
+    parameter_options(model, options);
+    return model_list(model);
+}
+// [[Rcpp::export]]
+SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector scales) {
+    byom::Vec y = vector(observations), sd = vector(scales);
+    if (y.size() == 0 || sd.size() != y.size() || !y.allFinite() || !sd.allFinite() ||
+        (sd.array() <= 0).any())
+        stop("normal likelihood requires finite observations and positive scales");
+    auto callback = new byom::Likelihood([y, sd](int index, const byom::Mat &rows) {
+        if (index < 0 || index >= y.size() || rows.cols() != 1)
+            throw std::invalid_argument("normal likelihood requires one location "
+                                        "parameter and a valid data index");
+        return (-0.5 * ((rows.col(0).array() - y[index]) / sd[index]).square() -
+                std::log(sd[index]) - 0.5 * std::log(2 * byom::pi))
+            .matrix()
+            .eval();
+    });
+    return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
+}
+// [[Rcpp::export]]
+Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
+    IntegerVector dimensions = values.attr("dim");
+    if (dimensions.size() != 3)
+        stop("expected a three-dimensional draw array");
+    int c = dimensions[0], n = dimensions[1], p = dimensions[2];
+    std::vector<byom::Mat> trace(n, byom::Mat(c, p));
+    for (int j = 0; j < p; ++j)
+        for (int t = 0; t < n; ++t)
+            std::copy_n(values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j), c,
+                        trace[t].col(j).data());
+    return List::create(_["rhat"] = wrap_vector(byom::rank_rhat(trace)),
+                        _["bulk_ess"] = wrap_vector(byom::bulk_ess(trace)));
+}
+// [[Rcpp::export]]
+Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
+    auto model = model_value(graph);
+    std::vector<byom::Likelihood> providers;
+    for (SEXP x : likelihoods) {
+        if (TYPEOF(x) != EXTPTRSXP ||
+            R_ExternalPtrTag(x) != Rf_install(byom::likelihood_pointer_tag))
+            stop("native likelihood pointer must carry the BYOM::Likelihood type tag");
+        Rcpp::XPtr<byom::Likelihood> p(x);
+        if (!p)
+            stop("native likelihood pointer is null; reconstruct the provider");
+        providers.push_back(*p);
+    }
+    for (const auto &f : model.factors)
+        if (f.evaluator < 0 || f.evaluator >= int(providers.size()))
+            stop("factor evaluator index is out of range");
+    byom::Scorer scorer(model, std::move(providers));
+    byom::SamplerOptions o;
+    auto integer_option = [&](const char *name, int fallback) {
+        double x = option<double>(options, name, fallback);
+        if (!std::isfinite(x) || x != std::floor(x) || x > std::numeric_limits<int>::max() ||
+            x < std::numeric_limits<int>::min())
+            stop(std::string(name) + " must be an integer");
+        return int(x);
+    };
+    o.iterations = integer_option("iterations", 1000);
+    o.chains = integer_option("chains", 4);
+    o.warmup = integer_option("warmup", 1000);
+    o.population_sweeps = integer_option("population_sweeps", -1);
+    o.checkpoint_every = integer_option("checkpoint_every", 1000);
+    double seed = option<double>(options, "seed", 20260812);
+    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.0)
+        stop("seed must be a nonnegative exactly represented integer");
+    o.seed = uint64_t(seed);
+    o.online = option<bool>(options, "online", true);
+    o.store_predictors = option<bool>(options, "store_predictors", false);
+    o.resume = option<bool>(options, "resume", false);
+    o.checkpoint = option<std::string>(options, "checkpoint", "");
+    bool progress = option<bool>(options, "progress", false);
+    auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string &stage, int iteration) {
+        Rcpp::checkUserInterrupt();
+        if (progress && iteration % 100 == 0)
+            Rcpp::Rcout << stage << ": " << iteration << "\n";
+    });
+    std::vector<std::string> factor_names;
+    for (const auto &f : model.factors)
+        factor_names.push_back(f.name);
+    List draw_values =
+        List::create(_["fixed"] = draw_array(run.draws.fixed, fixed_names(model)),
+                     _["effects"] = draw_array(run.draws.effects, effect_names(model)),
+                     _["covariance"] = draw_array(run.draws.covariance, covariance_names(model)),
+                     _["log_likelihood"] = draw_array(run.draws.loglik, factor_names),
+                     _["predictors"] = R_NilValue);
+    if (o.store_predictors) {
+        int c = o.chains, n = o.iterations, F = model.factor_count(), p = model.response_count();
+        NumericVector values(R_xlen_t(c) * n * F * p);
+        for (int t = 0; t < n; ++t)
+            for (int f = 0; f < F; ++f)
+                for (int j = 0; j < p; ++j)
+                    std::copy_n(run.draws.predictors[t][f].col(j).data(), c,
+                                values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * (f + R_xlen_t(F) * j)));
+        values.attr("dim") = IntegerVector::create(c, n, F, p);
+        draw_values["predictors"] = values;
+    }
+    List tuning;
+    for (size_t i = 0; i < model.terms.size(); ++i)
+        tuning[model.terms[i].name] =
+            List::create(_["step_size"] = run.transport[i].step_size,
+                         _["counts"] = wrap(run.transport[i].diagnostics));
+    List stability(run.stability.history.size());
+    for (size_t i = 0; i < run.stability.history.size(); ++i) {
+        const auto &s = run.stability.history[i];
+        stability[i] = List::create(_["sweep"] = s.sweep, _["regret"] = s.regret,
+                                    _["tail"] = s.tail, _["stopped"] = s.stop);
+    }
+    return List::create(
+        _["draws"] = draw_values, _["cost"] = cost_list(run.cost),
+        _["stage_cost"] = cost_list(run.stage_cost), _["kernel_cost"] = cost_list(run.kernel_cost),
+        _["factor_cost"] = cost_list(run.factor_cost),
+        _["evaluator_cost"] = cost_list(run.evaluator_cost),
+        _["fixed_acceptance"] = movement_list(run.fixed_movement),
+        _["term_acceptance"] = movement_list(run.term_movement),
+        _["mechanism_diagnostics"] = controller_list(model, run),
+        _["transport_diagnostics"] = tuning,
+        _["construction"] = List::create(
+            _["sweeps"] = run.population_sweeps,
+            _["reference_fits"] = double(run.population_reference_fits),
+            _["bracket_steps"] = double(run.population_brackets), _["stability"] = stability),
+        _["wall_seconds"] = run.wall_seconds);
+}

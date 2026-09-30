@@ -1,0 +1,520 @@
+#include <byom/guides.hpp>
+#include <byom/kernels.hpp>
+#include <set>
+
+namespace byom {
+namespace {
+Mat precision_from_cholesky(const Mat &l) {
+  return l.transpose().triangularView<Eigen::Upper>().solve(
+      l.triangularView<Eigen::Lower>().solve(Mat::Identity(l.rows(), l.cols())));
+}
+Mat effect_rows(const State &state, const RandomTerm &term, int chain) {
+  Mat out(term.levels(), term.dimension());
+  for (int l = 0; l < term.levels(); ++l)
+    out.row(l) = state.effects.row(chain).segment(term.effect_offset + l * term.dimension(),
+                                                  term.dimension());
+  return out;
+}
+std::vector<Mat> centered_offsets(const Model &model, const State &state, int term_index) {
+  const auto &term = model.terms[term_index];
+  std::vector<Mat> out(term.levels(), Mat::Zero(state.chains(), term.dimension()));
+  for (const auto &association : model.associations)
+    if (association.term == term_index) {
+      const auto &block = model.fixed[association.fixed];
+      Mat beta = state.fixed.middleCols(block.offset, block.dimension());
+      for (int l = 0; l < term.levels(); ++l)
+        out[l].noalias() += beta * association.map(l).transpose();
+    }
+  return out;
+}
+std::string fixed_key(int block) { return "fixed:" + std::to_string(block); }
+std::string term_key(int term, int level) {
+  return "term:" + std::to_string(term) + ":" + std::to_string(level);
+}
+struct FittingBlock {
+  std::string key;
+  Mat rows, covariance;
+};
+std::vector<FittingBlock> fitting_blocks(const Model &model, const State &state) {
+  std::set<int> associated;
+  for (const auto &a : model.associations)
+    associated.insert(a.fixed);
+  std::vector<FittingBlock> out;
+  for (size_t b = 0; b < model.fixed.size(); ++b) {
+    const auto &block = model.fixed[b];
+    if (!associated.count(b) && !block.affected.empty())
+      out.push_back({fixed_key(b), state.fixed.middleCols(block.offset, block.dimension()),
+                     block.prior_cholesky * block.prior_cholesky.transpose()});
+  }
+  for (size_t ti = 0; ti < model.terms.size(); ++ti) {
+    const auto &term = model.terms[ti];
+    const auto offsets = centered_offsets(model, state, ti);
+    Mat covariance = Mat::Zero(term.dimension(), term.dimension());
+    for (int c = 0; c < state.chains(); ++c) {
+      Mat l = unpack_covariance(state.covariance.row(c)
+                                    .segment(term.covariance_offset, term.covariance_dimension())
+                                    .transpose(),
+                                term.dimension());
+      covariance.noalias() += l * l.transpose();
+    }
+    covariance /= state.chains();
+    for (int level = 0; level < term.levels(); ++level)
+      if (!term.level_factors[level].empty())
+        out.push_back({term_key(ti, level),
+                       state.effects.middleCols(term.effect_offset + level * term.dimension(),
+                                                term.dimension()) +
+                           offsets[level],
+                       covariance});
+  }
+  return out;
+}
+using References = std::map<std::string, StudentReference>;
+References fit_references(const Model &model, const State &state) {
+  References out;
+  for (const auto &block : fitting_blocks(model, state))
+    out.emplace(block.key, fit_robust_student(block.rows, block.covariance));
+  return out;
+}
+std::vector<Mat> select_designs(const std::vector<Mat> &designs, const std::vector<int> &factors) {
+  std::vector<Mat> out;
+  for (int f : factors)
+    out.push_back(designs[f]);
+  return out;
+}
+void replace_members(State &state, const std::vector<int> &selected, const State &sub) {
+  for (size_t j = 0; j < selected.size(); ++j) {
+    const int c = selected[j];
+    state.fixed.row(c) = sub.fixed.row(j);
+    state.effects.row(c) = sub.effects.row(j);
+    state.covariance.row(c) = sub.covariance.row(j);
+    state.loglik.row(c) = sub.loglik.row(j);
+    for (size_t f = 0; f < state.predictors.size(); ++f)
+      state.predictors[f].row(c) = sub.predictors[f].row(j);
+  }
+}
+struct BlockUpdate {
+  Mat value;
+  std::vector<Mat> predictors;
+  Mat loglik;
+  std::vector<int> steps;
+};
+BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &rngs,
+                         const Mat &current, const std::vector<Mat> &precision,
+                         const Vec &prior_mean, const std::vector<Mat> &design,
+                         const std::vector<int> &factors, const std::vector<StudentReference> &refs,
+                         const std::string &label, const std::vector<Mat> &collapsed = {},
+                         double degrees = 0) {
+  const int chains = current.rows(), d = current.cols();
+  BlockUpdate out;
+  out.value = current;
+  out.steps.assign(chains, 0);
+  out.loglik.resize(chains, factors.size());
+  for (size_t j = 0; j < factors.size(); ++j) {
+    out.predictors.push_back(state.predictors[factors[j]]);
+    out.loglik.col(j) = state.loglik.col(factors[j]);
+  }
+  if (factors.empty()) {
+    for (int c = 0; c < chains; ++c) {
+      if (!collapsed.empty())
+        out.value.row(c) =
+            (collapsed[c] * normal_vector(rngs[c], d) / std::sqrt(gamma(rngs[c], degrees / 2, 2)))
+                .transpose();
+      else
+        out.value.row(c) =
+            (prior_mean + cholesky(precision[c].inverse()) * normal_vector(rngs[c], d)).transpose();
+    }
+    return out;
+  }
+  auto prior = [&](const Vec &row, int chain) {
+    if (!collapsed.empty()) {
+      Vec white = collapsed[chain].triangularView<Eigen::Lower>().solve(row);
+      return -.5 * (degrees + d) * std::log1p(white.squaredNorm());
+    }
+    Vec delta = row - prior_mean;
+    return -.5 * delta.dot(precision[chain] * delta);
+  };
+  Vec cached(chains);
+  for (int c = 0; c < chains; ++c)
+    cached[c] = prior(current.row(c).transpose(), c) + out.loglik.row(c).sum();
+  GessTarget target = [&](const Mat &rows, const std::vector<int> &pending) {
+    Vec values(rows.rows());
+    for (int c = 0; c < rows.rows(); ++c)
+      values[c] = prior(rows.row(c).transpose(), pending[c]);
+    for (size_t j = 0; j < factors.size(); ++j) {
+      Mat eta(rows.rows(), state.predictors[factors[j]].cols());
+      for (int k = 0; k < rows.rows(); ++k)
+        eta.row(k) = state.predictors[factors[j]].row(pending[k]) +
+                     (design[j] * (rows.row(k) - current.row(pending[k])).transpose()).transpose();
+      const Vec logs = scorer.score(factors[j], eta, label, "population");
+      values += logs;
+      for (int k = 0; k < rows.rows(); ++k) {
+        out.predictors[j].row(pending[k]) = eta.row(k);
+        out.loglik(pending[k], j) = logs[k];
+      }
+    }
+    return values;
+  };
+  auto result = gess_update(current, cached, rngs, refs, target);
+  out.value = std::move(result.values);
+  out.steps = std::move(result.steps);
+  return out;
+}
+void install_block(State &state, const std::vector<int> &factors, const BlockUpdate &update) {
+  for (size_t j = 0; j < factors.size(); ++j) {
+    state.predictors[factors[j]] = update.predictors[j];
+    state.loglik.col(factors[j]) = update.loglik.col(j);
+  }
+}
+PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, const State &held,
+                            std::vector<RNG> &rngs) {
+  References references = fit_references(model, held);
+  PopulationSweep result;
+  result.reference_fits = references.size();
+  std::set<int> associated;
+  for (const auto &a : model.associations)
+    associated.insert(a.fixed);
+  for (size_t bi = 0; bi < model.fixed.size(); ++bi) {
+    if (associated.count(bi))
+      continue;
+    const auto &block = model.fixed[bi];
+    auto reference = references.find(fixed_key(bi));
+    std::vector<StudentReference> refs;
+    if (reference != references.end())
+      refs.assign(state.chains(), reference->second);
+    std::vector<Mat> precisions(state.chains(), precision_from_cholesky(block.prior_cholesky));
+    const std::string label = "population:fixed:" + block.name;
+    auto updated =
+        block_update(scorer, state, rngs, state.fixed.middleCols(block.offset, block.dimension()),
+                     precisions, block.prior_mean, select_designs(block.design, block.affected),
+                     block.affected, refs, label);
+    state.fixed.middleCols(block.offset, block.dimension()) = updated.value;
+    install_block(state, block.affected, updated);
+    result.brackets.emplace(label, updated.steps);
+  }
+  for (size_t ti = 0; ti < model.terms.size(); ++ti) {
+    const auto &term = model.terms[ti];
+    std::vector<Vec> auxiliary;
+    for (int c = 0; c < state.chains(); ++c) {
+      Mat l = unpack_covariance(state.covariance.row(c)
+                                    .segment(term.covariance_offset, term.covariance_dimension())
+                                    .transpose(),
+                                term.dimension());
+      auxiliary.push_back(hw_auxiliary(rngs[c], l, term.df, term.scale));
+    }
+    const auto offsets = centered_offsets(model, state, ti);
+    for (int level = 0; level < term.levels(); ++level) {
+      const auto &factors = term.level_factors[level];
+      auto reference = references.find(term_key(ti, level));
+      std::vector<StudentReference> refs;
+      std::vector<Mat> scatter;
+      for (int c = 0; c < state.chains(); ++c) {
+        if (reference != references.end()) {
+          StudentReference ref = reference->second;
+          ref.mean -= offsets[level].row(c).transpose();
+          refs.push_back(std::move(ref));
+        }
+        scatter.push_back(
+            leave_one_out_factor(effect_rows(state, term, c), level, auxiliary[c], term.df));
+      }
+      const std::string label = "population:term:" + term.name + ":" + std::to_string(level);
+      const int offset = term.effect_offset + level * term.dimension();
+      auto updated =
+          block_update(scorer, state, rngs, state.effects.middleCols(offset, term.dimension()), {},
+                       Vec::Zero(term.dimension()), select_designs(term.design, factors), factors,
+                       refs, label, scatter, term.df + term.levels() - 1.);
+      state.effects.middleCols(offset, term.dimension()) = updated.value;
+      install_block(state, factors, updated);
+      result.brackets.emplace(label, updated.steps);
+    }
+    for (int c = 0; c < state.chains(); ++c)
+      state.covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()) =
+          pack_covariance(
+              hw_conditional_factor(rngs[c], effect_rows(state, term, c), auxiliary[c], term.df))
+              .transpose();
+  }
+  invariant_updates(model, state, rngs);
+  for (int scan = 0; scan < 8; ++scan) {
+    centered_updates(model, state, rngs);
+    if (!model.terms.empty())
+      update_covariances(model, state, rngs, 1);
+  }
+  return result;
+}
+struct GeometryFit {
+  References references;
+  std::map<std::string, Mat> rows;
+};
+GeometryFit geometry_fit(const Model &model, const State &state) {
+  GeometryFit out;
+  for (const auto &block : fitting_blocks(model, state)) {
+    out.references.emplace(block.key, fit_robust_student(block.rows, block.covariance));
+    out.rows.emplace(block.key, block.rows);
+  }
+  return out;
+}
+double regret(const GeometryFit &left, const GeometryFit &right) {
+  double result = 0;
+  for (const auto &item : left.references) {
+    const std::string &key = item.first;
+    const StudentReference &a = item.second;
+    const StudentReference &b = right.references.at(key);
+    double x = 0, y = 0;
+    const Mat &xr = left.rows.at(key);
+    const Mat &yr = right.rows.at(key);
+    for (int i = 0; i < xr.rows(); ++i)
+      x += a.logpdf(xr.row(i).transpose()) - b.logpdf(xr.row(i).transpose());
+    for (int i = 0; i < yr.rows(); ++i)
+      y += b.logpdf(yr.row(i).transpose()) - a.logpdf(yr.row(i).transpose());
+    result = std::max({result, x / xr.rows(), y / yr.rows()});
+  }
+  return result;
+}
+} // namespace
+
+double StudentReference::logpdf(const Vec &value) const {
+  Vec white = scale_chol.triangularView<Eigen::Lower>().solve(value - mean);
+  const double d = mean.size();
+  return std::lgamma(.5 * (degrees + d)) - std::lgamma(.5 * degrees) -
+         .5 * (d * std::log(degrees * pi) + logdet_cholesky(scale_chol)) -
+         .5 * (degrees + d) * std::log1p(white.squaredNorm() / degrees);
+}
+StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance) {
+  if (rows.rows() < 2 || !rows.allFinite())
+    throw std::invalid_argument("Student fitting needs at least two finite rows");
+  const double degrees = 5, shrink = .02;
+  const int d = rows.cols();
+  Mat reference = symmetric(reference_covariance) * (degrees - 2) / degrees;
+  cholesky(reference);
+  Vec center = rows.colwise().mean();
+  Mat residual = rows.rowwise() - center.transpose();
+  Mat scale = (1 - shrink) * (residual.transpose() * residual / (rows.rows() - 1)) * (degrees - 2) /
+                  degrees +
+              (shrink + 1e-10) * reference;
+  for (int iteration = 0; iteration < 50; ++iteration) {
+    Mat l = cholesky(scale);
+    Mat white =
+        l.triangularView<Eigen::Lower>().solve((rows.rowwise() - center.transpose()).transpose());
+    Vec weights =
+        ((degrees + d) / (degrees + white.array().square().colwise().sum())).transpose().matrix();
+    center = rows.transpose() * weights / weights.sum();
+    residual = rows.rowwise() - center.transpose();
+    scale = (1 - shrink) * (residual.transpose() * weights.asDiagonal() * residual / rows.rows()) +
+            (shrink + 1e-10) * reference;
+  }
+  return {center, cholesky(scale), degrees};
+}
+GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &rngs,
+                       const std::vector<StudentReference> &references, const GessTarget &target) {
+  const int chains = current.rows(), d = current.cols();
+  if (chains < 1 || int(rngs.size()) != chains || int(references.size()) != chains ||
+      cached.size() != chains || !current.allFinite())
+    throw std::invalid_argument("GESS reference and state dimensions disagree");
+  GessResult out{current, std::vector<int>(chains, 0)};
+  Mat centered(chains, d), directions(chains, d);
+  Vec threshold(chains), angle(chains), lower(chains), upper(chains);
+  std::vector<int> pending(chains);
+  std::iota(pending.begin(), pending.end(), 0);
+  for (int c = 0; c < chains; ++c) {
+    const auto &ref = references[c];
+    Vec center = current.row(c).transpose() - ref.mean;
+    centered.row(c) = center.transpose();
+    Vec white = ref.scale_chol.triangularView<Eigen::Lower>().solve(center);
+    const double mixing =
+        gamma(rngs[c], .5 * (ref.degrees + d), 2 / (ref.degrees + white.squaredNorm()));
+    if (!(mixing > 0) || !std::isfinite(mixing))
+      throw std::runtime_error("GESS conditional precision is invalid");
+    directions.row(c) =
+        (ref.scale_chol * normal_vector(rngs[c], d) / std::sqrt(mixing)).transpose();
+    threshold[c] = cached[c] - ref.logpdf(current.row(c).transpose()) + std::log(uniform(rngs[c]));
+    angle[c] = 2 * pi * uniform(rngs[c]);
+    lower[c] = angle[c] - 2 * pi;
+    upper[c] = angle[c];
+  }
+  while (!pending.empty()) {
+    Mat candidate(pending.size(), d);
+    for (size_t i = 0; i < pending.size(); ++i) {
+      int c = pending[i];
+      if (++out.steps[c] > 1000)
+        throw std::runtime_error("GESS bracket failed to close");
+      candidate.row(i) = current.row(c) -
+                         2 * std::pow(std::sin(.5 * angle[c]), 2) * centered.row(c) +
+                         std::sin(angle[c]) * directions.row(c);
+    }
+    Vec values = target(candidate, pending);
+    if (values.size() != candidate.rows())
+      throw std::runtime_error("GESS target row count disagrees");
+    std::vector<int> rejected;
+    for (size_t i = 0; i < pending.size(); ++i) {
+      int c = pending[i];
+      if (std::isnan(values[i]) || values[i] == std::numeric_limits<double>::infinity())
+        throw std::runtime_error("GESS target must be finite or negative infinity");
+      if (values[i] - references[c].logpdf(candidate.row(i).transpose()) > threshold[c]) {
+        out.values.row(c) = candidate.row(i);
+      } else {
+        if (angle[c] < 0)
+          lower[c] = angle[c];
+        else
+          upper[c] = angle[c];
+        angle[c] = lower[c] + (upper[c] - lower[c]) * uniform(rngs[c]);
+        rejected.push_back(c);
+      }
+    }
+    pending = std::move(rejected);
+  }
+  return out;
+}
+int population_size(const Model &model, int chains) {
+  int dimension = 1;
+  std::set<int> associated;
+  for (const auto &a : model.associations)
+    associated.insert(a.fixed);
+  for (const auto &term : model.terms)
+    dimension = std::max(dimension, term.dimension());
+  for (size_t b = 0; b < model.fixed.size(); ++b)
+    if (!associated.count(b))
+      dimension = std::max(dimension, model.fixed[b].dimension());
+  return 2 * std::max({32, dimension + 2, (chains + 1) / 2});
+}
+State subset_state(const State &state, const std::vector<int> &indices) {
+  State out;
+  out.fixed.resize(indices.size(), state.fixed.cols());
+  out.effects.resize(indices.size(), state.effects.cols());
+  out.covariance.resize(indices.size(), state.covariance.cols());
+  out.loglik.resize(indices.size(), state.loglik.cols());
+  for (const auto &eta : state.predictors)
+    out.predictors.push_back(Mat(indices.size(), eta.cols()));
+  for (size_t j = 0; j < indices.size(); ++j) {
+    int i = indices[j];
+    out.fixed.row(j) = state.fixed.row(i);
+    out.effects.row(j) = state.effects.row(i);
+    out.covariance.row(j) = state.covariance.row(i);
+    out.loglik.row(j) = state.loglik.row(i);
+    for (size_t f = 0; f < state.predictors.size(); ++f)
+      out.predictors[f].row(j) = state.predictors[f].row(i);
+  }
+  return out;
+}
+PopulationSweep population_sweep(const Model &model, Scorer &scorer, State &state,
+                                 std::vector<RNG> &rngs) {
+  const int population = state.chains();
+  if (population < 4 || population % 2 || int(rngs.size()) != population)
+    throw std::invalid_argument("construction needs an even population of at least four");
+  PopulationSweep total;
+  for (int half = 0; half < 2; ++half) {
+    std::vector<int> active(population / 2), held(population / 2);
+    std::iota(active.begin(), active.end(), half * population / 2);
+    std::iota(held.begin(), held.end(), (1 - half) * population / 2);
+    State updated = subset_state(state, active);
+    std::vector<RNG> active_rngs;
+    for (int c : active)
+      active_rngs.push_back(rngs[c]);
+    PopulationSweep result =
+        group_sweep(model, scorer, updated, subset_state(state, held), active_rngs);
+    replace_members(state, active, updated);
+    for (size_t j = 0; j < active.size(); ++j)
+      rngs[active[j]] = active_rngs[j];
+    total.reference_fits += result.reference_fits;
+    for (auto &item : result.brackets)
+      total.brackets.emplace("half" + std::to_string(half) + ":" + item.first,
+                             std::move(item.second));
+  }
+  return total;
+}
+PopulationReduction reduce_population(const Model &model, const State &state,
+                                      const std::vector<RNG> &rngs, const Guide &guide,
+                                      int chains) {
+  const int population = state.chains();
+  if (chains < 1 || chains > population || int(rngs.size()) != population)
+    throw std::invalid_argument("invalid construction reduction size");
+  Vec maximum = Vec::Zero(population);
+  auto measure = [&](const Mat &current, const std::vector<Mat> &precision, const Vec &prior,
+                     const std::vector<Mat> &design, const std::vector<int> &factors) {
+    if (factors.empty())
+      return;
+    const auto selected_design = select_designs(design, factors);
+    for (int c = 0; c < population; ++c) {
+      Mat eta(factors.size(), model.response_count());
+      for (size_t j = 0; j < factors.size(); ++j)
+        eta.row(j) = state.predictors[factors[j]].row(c);
+      const Vec value = current.row(c).transpose();
+      Conditional ref =
+          guide.conditional(value, precision[c], prior, selected_design, factors, eta);
+      const double radius =
+          (ref.precision_chol.transpose() * (value - ref.mean)).squaredNorm() / current.cols();
+      maximum[c] = std::isfinite(radius) ? std::max(maximum[c], radius)
+                                         : std::numeric_limits<double>::infinity();
+    }
+  };
+  for (const auto &block : model.fixed)
+    measure(state.fixed.middleCols(block.offset, block.dimension()),
+            std::vector<Mat>(population, precision_from_cholesky(block.prior_cholesky)),
+            block.prior_mean, block.design, block.affected);
+  for (const auto &term : model.terms) {
+    std::vector<Mat> precision;
+    for (int c = 0; c < population; ++c)
+      precision.push_back(precision_from_cholesky(
+          unpack_covariance(state.covariance.row(c)
+                                .segment(term.covariance_offset, term.covariance_dimension())
+                                .transpose(),
+                            term.dimension())));
+    for (int l = 0; l < term.levels(); ++l)
+      measure(state.effects.middleCols(term.effect_offset + l * term.dimension(), term.dimension()),
+              precision, Vec::Zero(term.dimension()), term.design, term.level_factors[l]);
+  }
+  PopulationReduction out;
+  std::vector<int> indices;
+  int start = 0;
+  for (int stratum = 0; stratum < chains; ++stratum) {
+    const int width = population / chains + (stratum < population % chains);
+    int best = start;
+    for (int i = start + 1; i < start + width; ++i)
+      if (maximum[i] < maximum[best])
+        best = i;
+    indices.push_back(best);
+    out.rngs.push_back(rngs[best]);
+    start += width;
+  }
+  out.state = subset_state(state, indices);
+  return out;
+}
+PopulationStability::PopulationStability(unsigned long long seed) : rng(seed + 70231) {}
+void PopulationStability::observe(const Model &model, const State &state, int completed) {
+  constexpr int interval = 50, lookback = 25, bootstrap_pairs = 199;
+  if (completed % interval == interval - lookback) {
+    comparison = state;
+    comparison_sweep = completed;
+  }
+  if (completed % interval)
+    return;
+  if (comparison_sweep != completed - lookback)
+    throw std::runtime_error("population stability lacks earlier context");
+  GeometryFit left = geometry_fit(model, comparison), right = geometry_fit(model, state);
+  StabilityEvent event;
+  event.sweep = completed;
+  event.regret = regret(left, right);
+  event.bootstrap.resize(bootstrap_pairs);
+  const int members = state.chains();
+  int exceed = 0;
+  for (int replicate = 0; replicate < bootstrap_pairs; ++replicate) {
+    std::vector<int> a(members), b(members);
+    for (int &i : a)
+      i = std::uniform_int_distribution<int>(0, members - 1)(rng);
+    for (int &i : b)
+      i = std::uniform_int_distribution<int>(0, members - 1)(rng);
+    event.bootstrap[replicate] = regret(geometry_fit(model, subset_state(state, a)),
+                                        geometry_fit(model, subset_state(state, b)));
+    if (event.bootstrap[replicate] >= event.regret)
+      ++exceed;
+  }
+  if (!std::isfinite(event.regret) || !event.bootstrap.allFinite())
+    throw std::runtime_error("population reference regret is nonfinite");
+  event.tail = (1. + exceed) / (bootstrap_pairs + 1);
+  stopped = event.tail > .05;
+  event.stop = stopped;
+  history.push_back(std::move(event));
+  reference_fits += 2 * (bootstrap_pairs + 1) * right.references.size();
+  reference_density_rows += 4 * members * (bootstrap_pairs + 1) * right.references.size();
+  comparison = State{};
+  comparison_sweep = -1;
+}
+} // namespace byom

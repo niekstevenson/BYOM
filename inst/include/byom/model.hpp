@@ -1,0 +1,84 @@
+#pragma once
+#include "data.hpp"
+#include "mapping.hpp"
+#include <string>
+#include <vector>
+
+namespace byom {
+
+// Designs are stored by factor: each matrix is predictors × coefficients.
+struct Factor {
+    std::string name;
+    int evaluator = 0;
+    int data_index = 0;
+    int observations = 1;
+};
+
+struct FixedBlock {
+    std::string name;
+    std::vector<std::string> coefficient_names;
+    std::vector<Mat> design;
+    Vec prior_mean;
+    Mat prior_covariance, prior_cholesky;
+    int offset = 0;
+    std::vector<int> affected;
+    int dimension() const { return static_cast<int>(coefficient_names.size()); }
+};
+
+struct RandomTerm {
+    std::string name;
+    std::vector<std::string> level_names, coefficient_names;
+    std::vector<std::string> grouping_variables; // Reporting key, e.g. {site, participant}.
+    IVec membership; // -1 means that this factor is absent from the family.
+    std::vector<Mat> design;
+    double df = 2.0;
+    Vec scale;
+    int effect_offset = 0, covariance_offset = 0;
+    std::vector<std::vector<int>> level_factors;
+    std::vector<int> affected;
+    int dimension() const { return static_cast<int>(coefficient_names.size()); }
+    int levels() const { return static_cast<int>(level_names.size()); }
+    int covariance_dimension() const { return dimension() * (dimension() + 1) / 2; }
+};
+
+struct Association {
+    std::string name;
+    int fixed = 0, term = 0;
+    std::vector<Mat> maps; // One common random × fixed map, or one per level.
+    const Mat &map(int level) const { return maps[maps.size() == 1 ? 0 : level]; }
+};
+
+struct Shift {
+    std::string name;
+    int positive = 0, negative = 0;
+    Vec positive_direction, negative_direction;
+};
+
+struct Model {
+    std::string target_id;
+    std::vector<std::string> response_names;
+    std::vector<Factor> factors;
+    std::vector<FixedBlock> fixed;
+    std::vector<RandomTerm> terms;
+    std::vector<Association> associations;
+    std::vector<Shift> shifts;
+    // Original design rows for reporting, restricted to variables used in the
+    // model. Numerical models may omit these labels entirely.
+    DataFrame design_data;
+    std::vector<std::string> grouping_variables;
+    std::vector<LinkTransform> parameter_links;
+    Mat linear_offset; // Optional known factor × channel contribution before the link.
+    int fixed_dimension = 0, effect_dimension = 0, covariance_dimension = 0;
+
+    int factor_count() const { return static_cast<int>(factors.size()); }
+    int response_count() const { return static_cast<int>(response_names.size()); }
+    // Assign layouts, validate target dimensions, and certify structural moves.
+    void compile();
+    std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;
+};
+
+// An empty result means no exact identity could be certified. Least squares
+// constructs candidates only; scaled residual checks authorize the identity.
+std::vector<Mat> absorption_maps(const std::vector<Mat> &fixed, const RandomTerm &term);
+
+} // namespace byom

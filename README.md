@@ -1,126 +1,263 @@
-# LMM
+# BYOM — bring your own model
 
-Standalone MCMC with true-likelihood corrections for continuous additive mixed models with
-value-only black-box likelihoods. `LMM/` imports only itself, NumPy and SciPy.
-The separate `framework/` sampler is not used.
+A standalone C++ sampler for additive Gaussian mixed models with expensive,
+value-only likelihoods. Unary, crossed and nested models use one factorized
+implementation with full Huang–Wand covariance priors. The R package is a thin
+interface to native model construction, sampling and diagnostics.
 
-There is one production algorithm: shared covariance-collapsed population
-construction, followed by Student proposals and covariance transports. An
-optional controller learns guide charts and local slice choices throughout
-sampling, or freezes after warm-up when requested.
+All BYOM source stays in this repository's `LMM/` directory. It has no runtime
+dependency on EMC2, AccumulatR, Python or the repository's other samplers.
 
-## Use
+## Install and run
 
-Install just this sampler with `python -m pip install ./LMM`, or import it from
-the repository. Only NumPy and SciPy are runtime dependencies.
-
-```python
-import numpy as np
-from LMM import HuangWandModel, Site, sample_mcmc
-
-model = HuangWandModel(
-    sites=(
-        Site("a", lambda u: -0.5 * (u[:, 0] - 1.0) ** 2),
-        Site("b", lambda u: -0.5 * (u[:, 0] + 0.5) ** 2),
-    ),
-    parameter_names=("location",),
-    mean_prior_mean=np.zeros(1),
-    mean_prior_covariance=np.eye(1),
-)
-result = sample_mcmc(model, 4000, warmup=1000, adapt_mechanisms=True, seed=123)
-```
-
-Defaults: four chains, automatic population construction, 1,000 subsequent
-warm-up sweeps, then the requested retained draws. `population_sweeps=N`
-specifies a fixed construction budget; zero skips the population. A shorter
-`warmup` is an explicit user choice, not a convergence guarantee.
-
-`refresh_guide=True` (benchmark flag `--refresh-guide`) refits the likelihood
-charts once halfway through warm-up, provided `warmup >= 2`, then freezes them
-for retention. For response dimension `p`, this adds `2 * min(4, chains) * p**2`
-likelihood rows per factor, grouped in one same-factor callback. It is off by
-default: the measured refit improved LNR and the larger crossed DDM example but
-reduced ESS per row on unary DDM. Resume with the same option.
-See the [efficiency audit](EFFICIENCY_AUDIT.md) for matched costs, diagnostics,
-alternative-kernel experiments and reproduction commands.
-
-`adapt_mechanisms=True` (or `"online"`, benchmark flag `--adapt-mechanisms`)
-continues learning during retained sampling. It fits guide corrections to paid
-proposals, including rejections, with data-selected regularization and no extra
-likelihood queries. New charts are scored on later proposals before promotion;
-a persistent factor-level archive informs retention of older charts. It selects
-among Metropolis and every local slice dimension using uncertainty in movement
-per likelihood row. Each window contributes one chain-averaged log reward;
-within-method residuals across levels and methods regularize sparse variance
-estimates. A fitted reward-drift model lets old evidence become uncertain as
-guides change. Repeated windows update the choices; proposal scales and
-transport tuning also continue
-learning. `adapt_mechanisms="warmup"` (`--adapt-mechanisms warmup`) freezes before
-retention. Do not combine either mode with the manual `refresh_guide` option.
-
-The controller remains opt-in. Each fixed transition retains its true-likelihood
-correction; general convergence of the online history-dependent process is not
-proved. It needs no benchmark labels or likelihood derivatives, and a weak
-window does not permanently exclude a mechanism. See
-[controller design and evidence](CONTROLLER.md). Decisions and actual method
-costs are available in `result.mechanism_diagnostics`.
-
-For crossed effects, nested effects, covariates and multiple likelihood
-channels, use `factor_graph_from_formula` or `FactorGraphModel`. The model has
-Gaussian fixed-block priors and the full Huang–Wand covariance prior for each
-random-effect term. Formula compilation recognizes exact fixed/random maps,
-including maps that vary between levels. The hierarchy lives on the supplied
-unconstrained coordinates; decoding a likelihood does not add a Jacobian.
-
-`FactorEvaluator` receives factor indices and a matrix of predictor rows and
-returns one deterministic log likelihood per row. Results must be unchanged
-by batching. `LikelihoodFactor.observation_count` records the elementary rows
-represented by a factor evaluation.
-
-Checkpoint with `checkpoint="run.npz"` and a stable `model.target_id` or
-`checkpoint_target_id`. Resume using the same settings and `resume=True`;
-`iterations` then means the total retained horizon. Resumption verifies and
-charges the current likelihood cache. Old experimental checkpoint schemas
-require their original frozen sampler; there is no migration layer.
-
-Named results include `fixed_draws`, `effect_draws`, `hierarchy_draws`, factor
-log likelihoods, acceptance summaries and cost by stage, factor, evaluator and
-kernel. Unary models also expose `global_draws` and `local_draws` for
-`LMM.diagnostics.diagnose`. `store_predictors=True` retains predictor draws.
-
-## Benchmarks and checks
-
-From the repository root:
+From `LMM/`, with R, a C++17 compiler, Rcpp, RcppEigen and BH installed:
 
 ```sh
-.venv/bin/python -m benchmarks.run_lmm ddm25 --iterations 5000 --output output/ddm
-.venv/bin/python -m benchmarks.run_lmm lnr --iterations 5000 --output output/lnr
-.venv/bin/python -m benchmarks.run_lmm_crossed balanced --iterations 5000 --output output/crossed
-OPENBLAS_NUM_THREADS=1 .venv/bin/python -m unittest discover -s LMM/tests -v
+R CMD INSTALL .
+Rscript examples/crossed.R
 ```
 
-The benchmark adapters supply data and likelihoods; the sampler has no
-benchmark-specific switches. The LNR adapter enforces the requested native
-`t0 >= 0.05` likelihood boundary.
+```r
+library(BYOM)
+data <- data.frame(participant = factor(c("a", "a", "b", "b")),
+                   item = factor(c("x", "y", "x", "y")))
+model <- byom_model(
+  location ~ 1 + (1 | participant) + (1 | item), data,
+  normal_likelihood(c(0.2, 0.6, -0.1, 0.4), sd = 0.3),
+  fixed_prior_scale = 2,
+  target_id = "my-crossed-model"
+)
+fit <- sample_mcmc(model, 4000, warmup = 1000, seed = 123)
+print(fit)
+diagnostics(fit)
+```
 
-## Evidence
+One data row identifies one likelihood factor. A custom factor can represent a
+participant's entire trial history; it need not be a single observation.
 
-The adopted adaptive-construction baseline, seed 20260910, four chains and
-5,000 retained draws per chain:
+## Native model and design construction
 
-| Benchmark | Population sweeps | Warm-up | Minimum ESS | Maximum Rhat | Total site rows | Total observation rows |
-|---|---:|---:|---:|---:|---:|---:|
-| DDM25 | 50 | 1,000 | 382.50 | 1.0106 | 2,392,063 | 478,412,600 |
-| LNR | 100 | 1,000 | 86.23 | 1.0483 | 2,287,639 | 1,905,478,747 |
+The C++ compiler supports `1`, `0`/`-1`, additive terms, `:`, `*`, correlated
+`(1 + x | participant)` terms, independent `||` terms, and `/` nesting. Factors
+use declared level ordering and numerical contrasts. `design_matrix()` returns
+the matrix and its column names. Covariate transformations must be supplied as data columns. The
+compiler does not evaluate arbitrary R expressions.
+Parameter and covariate identifiers may contain dots, including names for future
+trend parameters such as `rate.alpha`.
 
-Totals include initialization, population construction, chart probes, warm-up
-and production. These are the completed frozen experiments, not newly measured
-5,000-draw cleanup runs. DDM met the declared diagnostic targets. LNR still
-missed minimum ESS 100; the baseline improves it without establishing that its
-convergence problem is solved. Auto construction has only this one fresh paired
-seed; the fixed-duration construction studies provide additional evidence.
+For multiple likelihood parameters, pass named formulas. Separate response
+formulas define separate random terms, as in the Python reference. To declare a
+joint covariance across response parameters, use `byom_graph()` with an explicit
+multichannel random-effect design. That API also accepts correlated fixed priors
+and factors with different providers. Explicit `associations` and `shifts` use
+one-based block indices and are checked against the complete predictor algebra.
+It never infers a covariance model merely from matching parameter names.
 
-See [DESIGN.md](DESIGN.md) for the transition and its mathematical guarantees,
-[BENCHMARKS.md](BENCHMARKS.md) for cost details and cleanup verification, and
-[history/](history/) for the earlier research record. Historical settings are
-not the current API.
+## Participant coefficients and observation designs
+
+`coefficient_model(designs, data, group, likelihood, ...)` compiles a Gaussian
+hierarchy of complete group coefficient vectors and retains their observation
+matrices. The likelihood provider receives coefficient candidates; BYOM's native
+mapping API applies those same matrices and links to trial rows. `draws()` uses
+the retained observation design for both prior and posterior parameters.
+
+Named `mean_designs` add population regressions; omitted coefficients keep an
+intercept. `prior` specifies the Gaussian mean/covariance and Huang--Wand df/scale.
+`blocks` partitions coefficient names into independent covariance blocks. Named
+`constants` contribute fixed linear offsets and are excluded from sampling;
+constant-only log-zero parameters are represented exactly. `parameter_designs()`
+flattens affine compositions of linear parameter designs before transformations.
+
+Provider packages include `<byom/mapping_api.hpp>` and call the installed
+`R_GetCCallable` interface. They share BYOM's compiled mapping implementation;
+no source copying or R callback is needed. Mapping phases retain space for
+premap, pretransform and posttransform operations.
+
+`new_individuals(fit, seed)` keeps each joint population draw and generates new
+Gaussian random levels at the existing design profiles and sharing identities.
+It evaluates no likelihood and does not copy a fitted likelihood cache.
+
+## Bring a compiled likelihood
+
+A native provider supplies `byom::Likelihood`: a callback receiving a zero-based
+data index and a matrix of complete candidate predictor rows, returning one log
+likelihood per row. It owns its prepared data. Values must be deterministic and
+unchanged by batching; negative infinity denotes zero likelihood.
+
+[examples/custom_likelihood.cpp](examples/custom_likelihood.cpp) is a complete
+provider that can be compiled with `Rcpp::sourceCpp()` after installing BYOM:
+
+```r
+Rcpp::sourceCpp("examples/custom_likelihood.cpp")
+provider <- native_likelihood(quartic_likelihood_pointer(c(-0.2, 0.3, 0.7)))
+model <- byom_model(location ~ 1, data.frame(row = 1:3), provider)
+```
+
+The provider external pointer must carry `byom::likelihood_pointer_tag`, as shown
+in the example, so BYOM can reject a pointer to another native type before using it.
+
+Likelihood evaluation and transitions remain in C++. There is no R-function
+callback inside the sampling loop. The hierarchy is on the declared Gaussian
+coordinates; decoding those coordinates adds no Jacobian.
+
+## Mapping stages
+
+The native `MappingPlan` composes matrix operations, links and custom compiled
+operations in explicit order. It supports `Premap`, `Pretransform` and
+`Posttransform`, with ordinary `Map` and `Transform` stages between them.
+Premap operations may change trial-specific coefficient values before matrix
+multiplication. An early trend-parameter link can itself run during Premap.
+Named input/output dependencies are bound at construction; per-candidate scratch
+is reset before evaluation and can cache shared intermediate results.
+
+The sampler sees every Gaussian input consumed by this program. Only certified
+moves preserving those complete inputs may skip likelihood evaluation. Fitted
+trend trajectories must not masquerade as fixed design columns. The extension
+boundary is tested; EMC2 trend declarations and kernels are not integrated yet.
+
+## Sampling, output and continuation
+
+The port retains population construction, four-chart Student proposals,
+covariance-marginal local updates, subspace slice, scalar/Hamiltonian transports,
+prospective guide refits and the window-based mechanism controller.
+
+`adaptation = "online"` continues learning during retention. `"warmup"` freezes
+learning first. Each fixed transition retains its likelihood correction;
+general convergence of continued adaptation remains unproved.
+
+`iterations` counts retained draws per chain. Construction is additional work;
+`population_sweeps = NULL` uses the existing empirical stability rule and zero
+skips it. The rule is a geometry heuristic, not a convergence certificate.
+
+Draw arrays use chain and iteration as their first two dimensions. `draws()`
+returns named parameters and ordinary covariance matrices; the sampler keeps
+unconstrained covariance coordinates internally. `store_predictors = TRUE`
+retains factor predictors. `diagnostics()` reports rank-normalized split Rhat and bulk ESS.
+
+Costs include every construction, rejected, warm-up, retained and resume-check
+row. Results report same-factor batching, callbacks and cost breakdowns by
+factor, stage and kernel, plus guide/controller and transport diagnostics.
+
+Set `checkpoint = "run.byom"` and a stable model `target_id` to persist the
+complete run. Resume with the same model/settings and `resume = TRUE`;
+`iterations` is then the total retained horizon. Resume verifies predictors and
+pays for rechecking current likelihoods. Recreate native providers after restarting
+R: an external pointer is not a serializable model implementation. Native
+checkpoints use format version 3 and the current platform; earlier
+checkpoints cannot be resumed. There is no migration layer.
+
+## Prior and posterior draws
+
+`draws()` uses the same interface for prior and posterior results. Declare
+`links`, `offset` and `multiplier` once in the model constructor; the natural
+parameter is `offset + multiplier * link(eta)`. These declarations must match
+the likelihood provider's parameter interpretation.
+
+```r
+prior <- sample_prior(model, 1000, seed = 123)
+draws(fit, "individual", "natural")  # complete fitted parameters
+draws(fit, "individual", "linear")   # X beta + all present random effects
+draws(fit, "mean", "coefficient")    # fixed coefficients beta
+draws(fit, "covariance", "coefficient") # one ordinary Sigma per random term
+draws(prior, "mean", "natural")      # population means, one result per draw
+```
+
+Selections are `individual`, `mean`, `variance`, `covariance` and `correlation`.
+On the coefficient scale, individuals are random deviations, returned separately
+for each term. On linear/natural scales, individuals include fixed coefficients
+and all present random terms. The other selections integrate Gaussian random
+effects conditional on each population draw; they describe population
+heterogeneity, not posterior uncertainty in an estimated mean.
+
+Population means integrate all random-effect populations. For a 2×2 design in
+`A` and `B`, this retains `A` and averages the existing `B` conditions:
+
+```r
+draws(fit, "mean", "natural", ~ A)
+```
+
+`~ A * B` retains both variables; `~ 1` averages all nongroup design conditions.
+Distinct omitted condition combinations receive equal weight, divided among
+their original rows. Missing cells are not created. Natural parameters are
+transformed and integrated before averaging. A grouping bar is rejected for means.
+
+Population variance, covariance and correlation are returned separately for each
+random grouping structure:
+
+```r
+draws(fit, "variance", "natural", ~ A)  # participant and item results
+# Optionally select one grouping structure:
+draws(fit, "covariance", "natural", ~ A | participant)
+```
+
+The participant result describes variation **between new participants in their
+item-marginal parameters**: integrate the item distribution for each participant,
+then compute variance or covariance across the participant distribution. The
+item result reverses those roles. Neither averages a finite set of fitted people
+or items. With a nonlinear transformation these group covariances need not add up
+to the total covariance of a new participant–item pair. Repeated random terms
+using the same grouping tuple contribute to one result.
+
+Condition averages use the full covariance across their cells; correlations are
+recomputed afterward. For individuals, plain `~ A` keeps every fitted grouping
+identity separate, while `~ A | participant` gives fitted summaries by participant.
+Nested identifiers include their enclosing key when labels are reused, for
+example `~ A | site + participant`.
+
+Mapped arrays are ordered chain × iteration × row × parameter; covariance and
+correlation append a second row × parameter pair. Without a formula, individual
+queries retain original rows, while population queries retain only distinct
+numerical design rows, independent of the number of fitted levels. With a formula,
+rows become retained condition cells. Population dispersion always returns a
+named list by grouping structure, including when there is only one. Means return
+an array without a formula and a single-element list named `all` with a formula.
+Individual formula queries return a named list by fitted grouping key.
+Covariance storage is quadratic in the requested design rows and parameters.
+Coefficient means are a coefficient array; other coefficient selections are
+named lists by random term.
+
+Formula queries do not apply to coefficient scale. Explicit graphs require
+aligned reporting `data` for formula queries, plus `grouping` names when random
+terms are present. Population dispersion also needs each term's
+`grouping_variables` tuple when there are multiple grouping columns; a single
+grouping column is inferred. Numerical-only graphs still support coefficient and
+individual queries, and population means without a formula.
+
+Identity, exp and probit support analytic population moments, with deterministic
+Gaussian special-function evaluation for probit pairs. Logit supports individual
+parameters only. Trend trajectories, arbitrary provider operations and likelihood
+bounds are not integrated. Means-only requests avoid covariance computation;
+all queries use zero likelihood evaluations.
+
+[The runnable population-moment example](examples/population_moments.R) uses one
+specified crossed-model draw and prints full-condition and marginal variances,
+covariances and correlations on both linear and natural scales.
+
+`sample_prior()` directly samples the Gaussian/Huang–Wand prior without likelihood
+support filtering. `effects = FALSE` saves level-effect storage when only
+population moments are needed and preserves the same population draws for a
+seed. Heavy-tailed HW scales can make exponential moments overflow and their
+prior/posterior averages divergent. Use the returned per-draw distribution;
+finite posterior averages are not guaranteed.
+
+## C++ build and focused checks
+
+```sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native -j 4
+ctest --test-dir build/native --output-on-failure
+./build/native/byom_native_example
+Rscript tests/api.R
+Rscript tests/parameters.R
+```
+
+CMake discovers Eigen and Boost headers from RcppEigen and BH; explicit
+`EIGEN_INCLUDE_DIR` and `BOOST_INCLUDE_DIR` also work. The compiled numerical
+library and native example do not link R.
+
+[DESIGN.md](DESIGN.md) describes the retained mathematics;
+[CONTROLLER.md](CONTROLLER.md) describes adaptation assumptions;
+[BENCHMARKS.md](BENCHMARKS.md) separates historical Python results from native-port
+evidence. Existing Python files remain unchanged as the numerical port reference;
+the active package is BYOM's C++ implementation. No Python compatibility wrapper
+is introduced.
