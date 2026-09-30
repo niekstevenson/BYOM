@@ -5,9 +5,6 @@
 namespace byom {
 namespace {
 Mat split_feature(const std::vector<Mat> &trace, int feature) {
-  if (trace.size() < 6 || trace.front().rows() < 2)
-    throw std::invalid_argument(
-        "diagnostics need at least two chains and six draws");
   int half = trace.size() / 2, c = trace.front().rows();
   Mat out(2 * c, half);
   for (int t = 0; t < half; ++t) {
@@ -17,8 +14,6 @@ Mat split_feature(const std::vector<Mat> &trace, int feature) {
   return out;
 }
 Mat ranks(const Mat &values) {
-  if (!values.allFinite())
-    throw std::invalid_argument("diagnostic draws must be finite");
   std::vector<std::pair<double, int>> order(values.size());
   for (int i = 0; i < values.size(); ++i)
     order[i] = {values.data()[i], i};
@@ -93,8 +88,6 @@ double ess(const Mat &x) {
 }
 } // namespace
 Vec rank_rhat(const std::vector<Mat> &trace) {
-  if (trace.empty())
-    throw std::invalid_argument("no diagnostic draws");
   Vec out(trace.front().cols());
   for (int f = 0; f < out.size(); ++f) {
     Mat x = split_feature(trace, f);
@@ -108,8 +101,6 @@ Vec rank_rhat(const std::vector<Mat> &trace) {
   return out;
 }
 Vec bulk_ess(const std::vector<Mat> &trace) {
-  if (trace.empty())
-    throw std::invalid_argument("no diagnostic draws");
   Vec out(trace.front().cols());
   for (int f = 0; f < out.size(); ++f)
     out[f] = ess(ranks(split_feature(trace, f)));

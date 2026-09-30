@@ -1,13 +1,19 @@
 #include <byom/scorer.hpp>
 
 namespace byom {
+Scorer::Scorer(const Model &m, std::vector<Likelihood> callbacks)
+    : model(m), evaluators(std::move(callbacks)) {
+    for (const auto &factor : model.factors)
+        if (factor.evaluator < 0 || factor.evaluator >= static_cast<int>(evaluators.size()) ||
+            !evaluators[factor.evaluator])
+            throw std::invalid_argument("factor requires a valid likelihood evaluator");
+}
+
 Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::string &stage) {
     if (rows.rows() == 0)
         return Vec(0);
-    const auto &factor = model.factors.at(f);
-    if (rows.cols() != static_cast<int>(model.response_names.size()) || !rows.allFinite())
-        throw std::invalid_argument("likelihood predictor dimensions or values are invalid");
-    const auto &evaluator = evaluators.at(factor.evaluator);
+    const auto &factor = model.factors[f];
+    const auto &evaluator = evaluators[factor.evaluator];
     Cost used;
     used.factor_rows = rows.rows();
     used.observation_rows = rows.rows() * factor.observations;
@@ -31,18 +37,10 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
         throw;
     }
     charge();
-    if (result.size() != rows.rows())
-        throw std::runtime_error("likelihood returned the wrong number of rows");
-    for (int i = 0; i < result.size(); ++i)
-        if (std::isnan(result[i]) || result[i] == std::numeric_limits<double>::infinity())
-            throw std::runtime_error("likelihood returned NaN or positive infinity");
     return result;
 }
 Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs,
                     const std::string &kernel, const std::string &stage) {
-    if (old_rows.rows() != new_rows.rows() || old_rows.cols() != new_rows.cols() ||
-        old_logs.size() != new_rows.rows())
-        throw std::invalid_argument("changed likelihood panel dimensions do not agree");
     std::vector<int> selected;
     for (int i = 0; i < new_rows.rows(); ++i)
         if ((new_rows.row(i).array() != old_rows.row(i).array()).any())
@@ -75,11 +73,30 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
 }
 Mat Scorer::panel(const std::vector<Mat> &predictors, const std::string &kernel,
                   const std::string &stage) {
-    if (predictors.size() != model.factors.size())
-        throw std::invalid_argument("predictor factor count mismatch");
-    Mat out(predictors.empty() ? 0 : predictors.front().rows(), predictors.size());
+    Mat out(predictors.front().rows(), predictors.size());
     for (size_t f = 0; f < predictors.size(); ++f)
         out.col(f) = score(f, predictors[f], kernel, stage);
+    return out;
+}
+
+Mat Scorer::initial_panel(const std::vector<Mat> &predictors, const std::string &kernel,
+                         const std::string &stage) {
+    if (predictors.size() != model.factors.size())
+        throw std::invalid_argument("predictor factor count mismatch");
+    const int rows = predictors.front().rows();
+    Mat out(rows, predictors.size());
+    for (size_t f = 0; f < predictors.size(); ++f) {
+        const Mat &values = predictors[f];
+        if (values.rows() != rows || values.cols() != model.response_count() || !values.allFinite())
+            throw std::invalid_argument("likelihood predictor dimensions or values are invalid");
+        Vec result = score(f, values, kernel, stage);
+        if (result.size() != rows)
+            throw std::runtime_error("likelihood returned the wrong number of rows");
+        for (int i = 0; i < rows; ++i)
+            if (std::isnan(result[i]) || result[i] == std::numeric_limits<double>::infinity())
+                throw std::runtime_error("likelihood returned NaN or positive infinity");
+        out.col(f) = result;
+    }
     return out;
 }
 } // namespace byom

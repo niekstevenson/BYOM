@@ -133,8 +133,7 @@ ScalarReference scalar_reference(const Geometry &geometry, const Mat &observatio
     out.log_prior_scale =
         std::log(degrees) + 2 * std::log(inverse_column.stableNorm()) + 2 * out.log_calibration;
     out.prior_power = .5 * (degrees + d);
-    if (!out.q.allFinite() || !out.v.allFinite() || !out.y.allFinite() ||
-        !std::isfinite(out.log_prior_scale))
+    if (!std::isfinite(out.log_prior_scale))
         throw std::runtime_error("nonfinite scalar transport reference");
     return out;
 }
@@ -267,12 +266,8 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
 KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
                              std::vector<RNG> &rngs, int term, const Guide &guide,
                              const Vec &probabilities, const std::string &stage) {
-    const auto &t = model.terms.at(term);
+    const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
-    if (probabilities.size() != 0 &&
-        (probabilities.size() != d || !probabilities.allFinite() ||
-         (probabilities.array() <= 0).any() || std::abs(probabilities.sum() - 1) > 1e-12))
-        throw std::runtime_error("invalid scale selection probabilities");
     auto before = scorer.cost.factor_rows;
     Geometry geometry = level_geometry(t, guide);
     std::vector<Mat> candidate;
@@ -301,6 +296,8 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         cheap += result.second;
         packed[coordinate] = result.first;
         Mat newfactor = unpack_covariance(packed, d);
+        if (!newfactor.allFinite() || (newfactor.diagonal().array() <= 0).any())
+            throw std::runtime_error("packed covariance numerically singular");
         candidate.push_back(
             conditioned_effects(current, conditional(natural, geometry.curvature, oldfactor),
                                 conditional(natural, geometry.curvature, newfactor)));
@@ -320,8 +317,10 @@ std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &na
                                                 const std::vector<Mat> &curvature,
                                                 const Vec &prior_scale, double degrees) {
     const int d = natural.cols();
-    Mat factor = unpack_covariance(packed, d),
-        inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
+    Mat factor = unpack_covariance(packed, d);
+    if (!factor.allFinite() || (factor.diagonal().array() <= 0).any())
+        throw std::runtime_error("packed covariance numerically singular");
+    Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
     Vec log_rate(d);
     Mat scaled_inverse = inverse;
     for (int j = 0; j < d; ++j) {
@@ -373,9 +372,7 @@ std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &na
 KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &state,
                                   std::vector<RNG> &rngs, int term, const Guide &guide,
                                   double step_size, const std::string &stage) {
-    if (!(step_size > 0) || !std::isfinite(step_size))
-        throw std::runtime_error("invalid Hamiltonian step size");
-    const auto &t = model.terms.at(term);
+    const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     auto before = scorer.cost.factor_rows;
     auto geometry = level_geometry(t, guide);

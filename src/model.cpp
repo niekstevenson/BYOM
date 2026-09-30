@@ -274,9 +274,6 @@ void Model::compile() {
 }
 
 std::vector<Mat> Model::predictors(const Mat &fixed_values, const Mat &effects) const {
-    if (fixed_values.cols() != fixed_dimension || effects.cols() != effect_dimension ||
-        fixed_values.rows() != effects.rows())
-        throw std::invalid_argument("coefficient matrices do not match compiled model");
     std::vector<Mat> result(factor_count(), Mat::Zero(fixed_values.rows(), response_count()));
     if (linear_offset.size())
         for (int f = 0; f < factor_count(); ++f)

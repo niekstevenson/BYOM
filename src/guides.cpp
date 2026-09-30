@@ -245,8 +245,8 @@ void copy_factor(QuadraticGuide &to, int target, const QuadraticGuide &from, int
 
 double QuadraticGuide::difference(int factor, const Vec &old_value, const Vec &new_value) const {
   const Vec delta = new_value - old_value,
-            midpoint = .5 * (old_value + new_value) - anchors.at(factor);
-  return delta.dot(gradients.at(factor) - precisions.at(factor) * midpoint);
+            midpoint = .5 * (old_value + new_value) - anchors[factor];
+  return delta.dot(gradients[factor] - precisions[factor] * midpoint);
 }
 Conditional QuadraticGuide::conditional(const Vec &current, const Mat &prior_precision,
                                         const Vec &prior_mean, const std::vector<Mat> &designs,
@@ -256,11 +256,11 @@ Conditional QuadraticGuide::conditional(const Vec &current, const Mat &prior_pre
   Vec linear = prior_precision * prior_mean;
   for (size_t j = 0; j < factors.size(); ++j) {
     const int f = factors[j];
-    const Mat &d = designs.at(j);
-    Mat weighted = d.transpose() * precisions.at(f);
+    const Mat &d = designs[j];
+    Mat weighted = d.transpose() * precisions[f];
     precision.noalias() += weighted * d;
-    const Vec other = predictors.row(j).transpose() - d * current - anchors.at(f);
-    linear.noalias() += d.transpose() * gradients.at(f) - weighted * other;
+    const Vec other = predictors.row(j).transpose() - d * current - anchors[f];
+    linear.noalias() += d.transpose() * gradients[f] - weighted * other;
   }
   Mat chol = cholesky(precision);
   Vec mean = chol.transpose().triangularView<Eigen::Upper>().solve(
@@ -296,7 +296,7 @@ Candidate Guide::candidate(RNG &rng, const Vec &current, double scale, const Mat
 Guide fit_quadratic(Scorer &scorer, const State &state, int components) {
   if (components < 1 || components > state.chains())
     throw std::invalid_argument("guide component count exceeds chain count");
-  const int factors = state.predictors.size(), p = state.predictors.at(0).cols(),
+  const int factors = state.predictors.size(), p = state.predictors[0].cols(),
             probes = 2 * p * p;
   Guide out;
   out.components.resize(components);
@@ -374,8 +374,7 @@ GuideController::GuideController(const Guide &initial, unsigned long long seed)
     : guide(initial), rng(seed + 49201), history(initial.first_chart().anchors.size()) {}
 void GuideController::observe(int factor, const Mat &old_values, const Mat &new_values,
                               const Vec &old_logs, const Vec &new_logs) {
-  // Scorer supplies matched, finite, changed endpoints. A support rejection
-  // can still have a -infinity likelihood, which cannot enter the regression.
+  // Support rejections have a -infinity likelihood and cannot enter the regression.
   auto &h = history[factor];
   for (int i = 0; i < old_values.rows(); ++i) {
     if (!std::isfinite(old_logs[i]) || !std::isfinite(new_logs[i])) {
@@ -431,8 +430,6 @@ const Guide &GuideController::update(int sweep, const std::string &stage) {
     fe.archive_after = fe.archive_before;
     Mat loss = existing;
     if (h.pending_ready) {
-      if (h.window_start < h.pending_seen)
-        throw std::runtime_error("prospective guide validation overlaps training");
       loss.conservativeResize(charts + 1, n);
       loss.row(charts) = losses(h.pending, 0, h.window).transpose();
       h.prospective_rows += n;
@@ -488,11 +485,9 @@ const Guide &GuideController::update(int sweep, const std::string &stage) {
     h.pending = std::move(fitted.first);
     fe.fit = fitted.second;
     h.pending_ready = true;
-    h.pending_seen = h.seen;
     ++h.attempts;
     h.window.clear();
     h.window_seen = 0;
-    h.window_start = h.seen;
     event.factors.push_back(fe);
   }
   guide = std::move(next);

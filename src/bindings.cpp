@@ -7,6 +7,15 @@
 #include <unordered_map>
 
 using namespace Rcpp;
+namespace {
+struct NormalLikelihood {
+    byom::Vec y, sd;
+    byom::Vec operator()(int index, const byom::Mat &rows) const {
+        return (-0.5 * ((rows.col(0).array() - y[index]) / sd[index]).square() -
+                std::log(sd[index]) - 0.5 * std::log(2 * byom::pi)).matrix();
+    }
+};
+}
 namespace byom_r {
 using namespace byom;
 Mat matrix(SEXP value) {
@@ -439,15 +448,7 @@ SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector
     if (y.size() == 0 || sd.size() != y.size() || !y.allFinite() || !sd.allFinite() ||
         (sd.array() <= 0).any())
         stop("normal likelihood requires finite observations and positive scales");
-    auto callback = new byom::Likelihood([y, sd](int index, const byom::Mat &rows) {
-        if (index < 0 || index >= y.size() || rows.cols() != 1)
-            throw std::invalid_argument("normal likelihood requires one location "
-                                        "parameter and a valid data index");
-        return (-0.5 * ((rows.col(0).array() - y[index]) / sd[index]).square() -
-                std::log(sd[index]) - 0.5 * std::log(2 * byom::pi))
-            .matrix()
-            .eval();
-    });
+    auto callback = new byom::Likelihood(NormalLikelihood{std::move(y), std::move(sd)});
     return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
 }
 // [[Rcpp::export]]
@@ -456,6 +457,10 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
     if (dimensions.size() != 3)
         stop("expected a three-dimensional draw array");
     int c = dimensions[0], n = dimensions[1], p = dimensions[2];
+    if (c < 2 || n < 6)
+        stop("diagnostics need at least two chains and six draws");
+    for (double value : values)
+        if (!std::isfinite(value)) stop("diagnostic draws must be finite");
     std::vector<byom::Mat> trace(n, byom::Mat(c, p));
     for (int j = 0; j < p; ++j)
         for (int t = 0; t < n; ++t)
@@ -477,10 +482,11 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
             stop("native likelihood pointer is null; reconstruct the provider");
         providers.push_back(*p);
     }
-    for (const auto &f : model.factors)
-        if (f.evaluator < 0 || f.evaluator >= int(providers.size()))
-            stop("factor evaluator index is out of range");
     byom::Scorer scorer(model, std::move(providers));
+    for (const auto &f : model.factors)
+        if (const auto* normal = scorer.evaluators[f.evaluator].target<NormalLikelihood>())
+            if (f.data_index >= normal->y.size() || model.response_count() != 1)
+                stop("normal likelihood requires one location parameter and a valid data index");
     byom::SamplerOptions o;
     auto integer_option = [&](const char *name, int fallback) {
         double x = option<double>(options, name, fallback);

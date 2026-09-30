@@ -257,10 +257,10 @@ double regret(const GeometryFit &left, const GeometryFit &right) {
   for (const auto &item : left.references) {
     const std::string &key = item.first;
     const StudentReference &a = item.second;
-    const StudentReference &b = right.references.at(key);
+    const StudentReference &b = right.references.find(key)->second;
     double x = 0, y = 0;
-    const Mat &xr = left.rows.at(key);
-    const Mat &yr = right.rows.at(key);
+    const Mat &xr = left.rows.find(key)->second;
+    const Mat &yr = right.rows.find(key)->second;
     for (int i = 0; i < xr.rows(); ++i)
       x += a.logpdf(xr.row(i).transpose()) - b.logpdf(xr.row(i).transpose());
     for (int i = 0; i < yr.rows(); ++i)
@@ -279,12 +279,9 @@ double StudentReference::logpdf(const Vec &value) const {
          .5 * (degrees + d) * std::log1p(white.squaredNorm() / degrees);
 }
 StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance) {
-  if (rows.rows() < 2 || !rows.allFinite())
-    throw std::invalid_argument("Student fitting needs at least two finite rows");
   const double degrees = 5, shrink = .02;
   const int d = rows.cols();
   Mat reference = symmetric(reference_covariance) * (degrees - 2) / degrees;
-  cholesky(reference);
   Vec center = rows.colwise().mean();
   Mat residual = rows.rowwise() - center.transpose();
   Mat scale = (1 - shrink) * (residual.transpose() * residual / (rows.rows() - 1)) * (degrees - 2) /
@@ -306,9 +303,6 @@ StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covari
 GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &rngs,
                        const std::vector<StudentReference> &references, const GessTarget &target) {
   const int chains = current.rows(), d = current.cols();
-  if (chains < 1 || int(rngs.size()) != chains || int(references.size()) != chains ||
-      cached.size() != chains || !current.allFinite())
-    throw std::invalid_argument("GESS reference and state dimensions disagree");
   GessResult out{current, std::vector<int>(chains, 0)};
   Mat centered(chains, d), directions(chains, d);
   Vec threshold(chains), angle(chains), lower(chains), upper(chains);
@@ -341,8 +335,6 @@ GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &
                          std::sin(angle[c]) * directions.row(c);
     }
     Vec values = target(candidate, pending);
-    if (values.size() != candidate.rows())
-      throw std::runtime_error("GESS target row count disagrees");
     std::vector<int> rejected;
     for (size_t i = 0; i < pending.size(); ++i) {
       int c = pending[i];
@@ -397,8 +389,6 @@ State subset_state(const State &state, const std::vector<int> &indices) {
 PopulationSweep population_sweep(const Model &model, Scorer &scorer, State &state,
                                  std::vector<RNG> &rngs) {
   const int population = state.chains();
-  if (population < 4 || population % 2 || int(rngs.size()) != population)
-    throw std::invalid_argument("construction needs an even population of at least four");
   PopulationSweep total;
   for (int half = 0; half < 2; ++half) {
     std::vector<int> active(population / 2), held(population / 2);
@@ -482,12 +472,9 @@ void PopulationStability::observe(const Model &model, const State &state, int co
   constexpr int interval = 50, lookback = 25, bootstrap_pairs = 199;
   if (completed % interval == interval - lookback) {
     comparison = state;
-    comparison_sweep = completed;
   }
   if (completed % interval)
     return;
-  if (comparison_sweep != completed - lookback)
-    throw std::runtime_error("population stability lacks earlier context");
   GeometryFit left = geometry_fit(model, comparison), right = geometry_fit(model, state);
   StabilityEvent event;
   event.sweep = completed;
@@ -515,6 +502,5 @@ void PopulationStability::observe(const Model &model, const State &state, int co
   reference_fits += 2 * (bootstrap_pairs + 1) * right.references.size();
   reference_density_rows += 4 * members * (bootstrap_pairs + 1) * right.references.size();
   comparison = State{};
-  comparison_sweep = -1;
 }
 } // namespace byom

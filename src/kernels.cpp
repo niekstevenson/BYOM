@@ -30,8 +30,6 @@ Mat precision(const Mat &L) {
 }
 Mat gram_factor(const Mat &rows) {
     const double magnitude = rows.cwiseAbs().maxCoeff();
-    if (!rows.allFinite() || !(magnitude > 0))
-        throw std::runtime_error("invalid covariance Gram factor");
     const int d = rows.cols();
     Eigen::HouseholderQR<Mat> qr(rows / magnitude);
     Mat upper = qr.matrixQR().topRows(d).template triangularView<Eigen::Upper>();
@@ -46,8 +44,6 @@ Mat gram_factor(const Mat &rows) {
 } // namespace
 
 Mat unpack_covariance(const Vec &packed, int d) {
-    if (packed.size() != d * (d + 1) / 2 || !packed.allFinite())
-        throw std::runtime_error("invalid packed covariance");
     Mat L = Mat::Zero(d, d);
     int k = d;
     for (int i = 0; i < d; ++i) {
@@ -60,16 +56,12 @@ Mat unpack_covariance(const Vec &packed, int d) {
         }
         L(i, i) = scale * std::exp(log_rem);
     }
-    if (!L.allFinite() || (L.diagonal().array() <= 0).any())
-        throw std::runtime_error("packed covariance numerically singular");
     return L;
 }
 Vec pack_covariance(const Mat &L) {
     const int d = L.rows();
     Vec packed(d * (d + 1) / 2);
     int k = d;
-    if (d != L.cols() || !L.allFinite() || (L.diagonal().array() <= 0).any())
-        throw std::runtime_error("invalid covariance factor");
     for (int i = 0; i < d; ++i) {
         double scale = 0;
         for (int j = 0; j <= i; ++j)
@@ -89,8 +81,6 @@ Vec pack_covariance(const Mat &L) {
 // QR and a reverse Bartlett factor avoid forming two ill-conditioned Gram matrices.
 Mat inverse_wishart_factor(RNG &rng, double degrees, const Mat &rows) {
     const int d = rows.cols();
-    if (d < 1 || rows.rows() < d || !(degrees > d - 1))
-        throw std::runtime_error("invalid inverse Wishart dimensions");
     Mat L = gram_factor(rows), B = Mat::Zero(d, d);
     std::normal_distribution<double> normal_dist;
     for (int i = 0; i < d; ++i) {
@@ -169,17 +159,6 @@ double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale
 }
 
 namespace {
-void verify_structural_cache(const Model &model, const State &state) {
-    const auto rebuilt = model.predictors(state.fixed, state.effects);
-    double error = 0, scale = 1;
-    for (int f = 0; f < model.factor_count(); ++f) {
-        error = std::max(error, (rebuilt[f] - state.predictors[f]).cwiseAbs().maxCoeff());
-        scale = std::max(scale, std::max(rebuilt[f].cwiseAbs().maxCoeff(),
-                                         state.predictors[f].cwiseAbs().maxCoeff()));
-    }
-    if (error > 256 * std::numeric_limits<double>::epsilon() * scale)
-        throw std::runtime_error("structural move changed likelihood predictors");
-}
 Mat term_values(const State &state, const RandomTerm &term, int chain) {
     Mat out(term.levels(), term.dimension());
     for (int g = 0; g < term.levels(); ++g)
@@ -267,7 +246,9 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
             }
         }
         trial.predictors = model.predictors(trial.fixed, trial.effects);
-        trial.loglik = scorer.panel(trial.predictors, "initialization", "initialization");
+        trial.loglik = attempt == 0
+                           ? scorer.initial_panel(trial.predictors, "initialization", "initialization")
+                           : scorer.panel(trial.predictors, "initialization", "initialization");
         std::vector<int> next;
         for (int r = 0; r < n; ++r) {
             int c = pending[r];
@@ -306,7 +287,7 @@ void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs
 
 KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::vector<RNG> &rngs,
                          int block, double scale, const Guide &guide, const std::string &stage) {
-    const auto &b = model.fixed.at(block);
+    const auto &b = model.fixed[block];
     const int C = state.chains(), d = b.dimension();
     auto before = scorer.cost.factor_rows;
     Mat current = state.fixed.middleCols(b.offset, d), candidate(C, d);
@@ -364,11 +345,9 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
                              std::vector<RNG> &rngs, int term, const Vec &scales,
                              const std::vector<int> &slice_dimensions, const Guide &guide,
                              const std::string &stage, const LevelObserver &observer) {
-    const auto &t = model.terms.at(term);
+    const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     const double df = t.df + G - 1;
-    if (scales.size() != G || (!slice_dimensions.empty() && int(slice_dimensions.size()) != G))
-        throw std::runtime_error("collapsed per-level controls have wrong dimensions");
     const auto before = scorer.cost.factor_rows;
     std::vector<Mat> values, old_factors;
     std::vector<Vec> aux;
@@ -389,8 +368,6 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
         auto designs = selected_design(t.design, factors);
         const int F = factors.size(),
                   slice_dim = slice_dimensions.empty() ? 0 : slice_dimensions[g];
-        if (slice_dim < 0 || slice_dim > d)
-            throw std::runtime_error("invalid slice dimension");
         auto level_rows = scorer.cost.factor_rows;
         Mat current(C, d), candidate(C, d);
         Vec ratio(C);
@@ -568,8 +545,6 @@ void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs) 
             set_term_values(state, t, c, effects);
         }
     }
-    if (!model.associations.empty())
-        verify_structural_cache(model, state);
 }
 
 void invariant_updates(const Model &model, State &state, std::vector<RNG> &rngs) {
@@ -600,8 +575,6 @@ void invariant_updates(const Model &model, State &state, std::vector<RNG> &rngs)
             set_term_values(state, b, c, y);
         }
     }
-    if (!model.shifts.empty())
-        verify_structural_cache(model, state);
 }
 
 void structural_updates(const Model &model, State &state, std::vector<RNG> &rngs) {

@@ -24,7 +24,7 @@ struct QuadraticGuide {
 };
 struct Guide {
   std::vector<QuadraticGuide> components;
-  const QuadraticGuide &first_chart() const { return components.at(0); }
+  const QuadraticGuide &first_chart() const { return components[0]; }
   Conditional conditional(const Vec &current, const Mat &prior_precision, const Vec &prior_mean,
                           const std::vector<Mat> &designs, const std::vector<int> &factors,
                           const Mat &predictors) const;
@@ -54,12 +54,12 @@ struct GuideFactorHistory {
   Vec archive_center, archive_scale;
   bool archive_initialized = false, pending_ready = false;
   QuadraticGuide pending;
-  long long window_seen = 0, window_start = 0, seen = 0, checked = 0, unsupported = 0;
-  long long pending_seen = 0, prospective_rows = 0, attempts = 0, accepted = 0, promoted = 0;
+  long long window_seen = 0, seen = 0, checked = 0, unsupported = 0;
+  long long prospective_rows = 0, attempts = 0, accepted = 0, promoted = 0;
   double old_loss = 0, new_loss = 0;
   template <class A> void serialize(A &a) {
     a(recent, window, archive, archive_center, archive_scale, archive_initialized, pending_ready,
-      pending, window_seen, window_start, seen, checked, unsupported, pending_seen,
+      pending, window_seen, seen, checked, unsupported,
       prospective_rows, attempts, accepted, promoted, old_loss, new_loss);
   }
 };
@@ -196,14 +196,13 @@ struct StabilityEvent {
 struct PopulationStability {
   RNG rng;
   State comparison;
-  int comparison_sweep = -1;
   bool stopped = false;
   long long reference_fits = 0, reference_density_rows = 0;
   std::vector<StabilityEvent> history;
   explicit PopulationStability(unsigned long long seed = 0);
   void observe(const Model &, const State &, int completed);
   template <class A> void serialize(A &a) {
-    a(rng, comparison, comparison_sweep, stopped, reference_fits, reference_density_rows, history);
+    a(rng, comparison, stopped, reference_fits, reference_density_rows, history);
   }
 };
 

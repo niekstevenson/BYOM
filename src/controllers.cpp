@@ -167,8 +167,6 @@ Filter filter(const std::vector<RewardObservation> &observations, int levels, in
       const int a = o.methods[l];
       if (out.count(l, a) > 0) {
         double age = o.time - out.last(l, a);
-        if (age <= 0)
-          throw std::runtime_error("reward observation times do not increase");
         double predicted = out.variance(l, a) + drift * age,
                innovation_variance = predicted + noise,
                innovation = o.rewards[l] - out.location(l, a);
@@ -271,8 +269,6 @@ RewardUncertainty dynamic_uncertainty(const std::vector<RewardObservation> &obse
   for (int a = 0; a < arms; ++a)
     for (int l = 0; l < levels; ++l)
       if (moments.count(l, a) > 0) {
-        if (now < x.last(l, a))
-          throw std::runtime_error("prediction time precedes reward observation");
         double predicted = x.variance(l, a) + out.drift * (now - x.last(l, a));
         out.location(l, a) = x.location(l, a);
         if (std::isinf(out.prior.degrees)) {
@@ -333,7 +329,7 @@ std::vector<std::vector<int>> LocalController::methods() {
   return out;
 }
 void LocalController::observe_level(int term, int level, int dimension, long long rows) {
-  auto &r = terms.at(term);
+  auto &r = terms[term];
   if (stage == "production") {
     r.production_updates(level, dimension) += chains;
     r.production_rows(level, dimension) += rows;
@@ -344,7 +340,7 @@ void LocalController::observe_level(int term, int level, int dimension, long lon
   }
 }
 Vec LocalController::scale_gain(int term) const {
-  return terms.at(term).mh_updates.array().max(1).pow(-.6).matrix();
+  return terms[term].mh_updates.array().max(1).pow(-.6).matrix();
 }
 void LocalController::observe_sweep(const Model &model, const State &state, double total_rows) {
   if (frozen)

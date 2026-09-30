@@ -8,7 +8,7 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-3"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
+    a(std::string("BYOM-4"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
       o.seed, o.online, o.store_predictors);
     a(m.linear_offset);
     for (const auto &f : m.factors)
@@ -181,7 +181,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-3"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-4"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -204,7 +204,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-3" || endian != 0x01020304)
+    if (magic != "BYOM-native-checkpoint-4" || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -241,6 +241,13 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             throw std::invalid_argument("checkpoint target or sampler settings differ");
         if (run.draws.fixed.size() > size_t(o.iterations) || run.warmup_completed > o.warmup)
             throw std::invalid_argument("checkpoint exceeds requested horizon");
+        if (run.state.fixed.cols() != m.fixed_dimension ||
+            run.state.effects.cols() != m.effect_dimension ||
+            run.state.covariance.cols() != m.covariance_dimension ||
+            run.state.fixed.rows() != static_cast<int>(run.rngs.size()) ||
+            run.state.effects.rows() != run.state.fixed.rows() ||
+            run.state.covariance.rows() != run.state.fixed.rows())
+            throw std::runtime_error("checkpoint coefficient dimensions differ");
         auto rebuilt = m.predictors(run.state.fixed, run.state.effects);
         if (rebuilt.size() != run.state.predictors.size())
             throw std::runtime_error("checkpoint predictor dimensions differ");
@@ -255,7 +262,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         scorer.kernel_cost = run.kernel_cost;
         scorer.stage_cost = run.stage_cost;
         scorer.evaluator_cost = run.evaluator_cost;
-        Mat checked = scorer.panel(run.state.predictors, "resume_check", "resume");
+        Mat checked = scorer.initial_panel(run.state.predictors, "resume_check", "resume");
         if (checked.rows() != run.state.loglik.rows() ||
             checked.cols() != run.state.loglik.cols() ||
             (checked.array() != run.state.loglik.array()).any())
