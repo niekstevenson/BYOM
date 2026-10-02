@@ -14,10 +14,11 @@ struct MappingAPI {
     void (*prepare)(const MappingPlan *, MappingScratch &);
     void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     void (*destroy)(MappingPlan *);
+    std::vector<std::vector<int>> (*output_groups)(const MappingPlan *, int column);
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_2"));
     return *accessor();
 }
 

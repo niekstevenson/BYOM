@@ -1,3 +1,4 @@
+#include "scatter.hpp"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
 #include <set>
@@ -166,7 +167,7 @@ void install_block(State &state, const std::vector<int> &factors, const BlockUpd
   }
 }
 PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, const State &held,
-                            std::vector<RNG> &rngs) {
+                            std::vector<RNG> &rngs, int cores) {
   References references = fit_references(model, held);
   PopulationSweep result;
   result.reference_fits = references.size();
@@ -194,12 +195,15 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
   for (size_t ti = 0; ti < model.terms.size(); ++ti) {
     const auto &term = model.terms[ti];
     std::vector<Vec> auxiliary;
+    std::vector<detail::ScatterScan> scatter_scans;
+    scatter_scans.reserve(state.chains());
     for (int c = 0; c < state.chains(); ++c) {
       Mat l = unpack_covariance(state.covariance.row(c)
                                     .segment(term.covariance_offset, term.covariance_dimension())
                                     .transpose(),
                                 term.dimension());
       auxiliary.push_back(hw_auxiliary(rngs[c], l, term.df, term.scale));
+      scatter_scans.emplace_back(effect_rows(state, term, c), auxiliary.back(), term.df);
     }
     const auto offsets = centered_offsets(model, state, ti);
     for (int level = 0; level < term.levels(); ++level) {
@@ -213,8 +217,7 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
           ref.mean -= offsets[level].row(c).transpose();
           refs.push_back(std::move(ref));
         }
-        scatter.push_back(
-            leave_one_out_factor(effect_rows(state, term, c), level, auxiliary[c], term.df));
+        scatter.push_back(scatter_scans[c].factor(level));
       }
       const std::string label = "population:term:" + term.name + ":" + std::to_string(level);
       const int offset = term.effect_offset + level * term.dimension();
@@ -223,6 +226,8 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
                        Vec::Zero(term.dimension()), select_designs(term.design, factors), factors,
                        refs, label, scatter, term.df + term.levels() - 1.);
       state.effects.middleCols(offset, term.dimension()) = updated.value;
+      for (int c = 0; c < state.chains(); ++c)
+        scatter_scans[c].advance(updated.value.row(c).transpose());
       install_block(state, factors, updated);
       result.brackets.emplace(label, updated.steps);
     }
@@ -232,12 +237,8 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
               hw_conditional_factor(rngs[c], effect_rows(state, term, c), auxiliary[c], term.df))
               .transpose();
   }
-  invariant_updates(model, state, rngs);
-  for (int scan = 0; scan < 8; ++scan) {
-    centered_updates(model, state, rngs);
-    if (!model.terms.empty())
-      update_covariances(model, state, rngs, 1);
-  }
+  invariant_updates(model, state, rngs, cores);
+  gibbs_sweeps(model, state, rngs, 8, false, cores);
   return result;
 }
 struct GeometryFit {
@@ -387,7 +388,7 @@ State subset_state(const State &state, const std::vector<int> &indices) {
   return out;
 }
 PopulationSweep population_sweep(const Model &model, Scorer &scorer, State &state,
-                                 std::vector<RNG> &rngs) {
+                                 std::vector<RNG> &rngs, int cores) {
   const int population = state.chains();
   PopulationSweep total;
   for (int half = 0; half < 2; ++half) {
@@ -399,7 +400,7 @@ PopulationSweep population_sweep(const Model &model, Scorer &scorer, State &stat
     for (int c : active)
       active_rngs.push_back(rngs[c]);
     PopulationSweep result =
-        group_sweep(model, scorer, updated, subset_state(state, held), active_rngs);
+        group_sweep(model, scorer, updated, subset_state(state, held), active_rngs, cores);
     replace_members(state, active, updated);
     for (size_t j = 0; j < active.size(); ++j)
       rngs[active[j]] = active_rngs[j];

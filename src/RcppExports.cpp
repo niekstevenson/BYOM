@@ -11,18 +11,6 @@ Rcpp::Rostream<true>&  Rcpp::Rcout = Rcpp::Rcpp_cout_get();
 Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
-// cpp_design
-Rcpp::List cpp_design(std::string formula, SEXP data);
-RcppExport SEXP _BYOM_cpp_design(SEXP formulaSEXP, SEXP dataSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< std::string >::type formula(formulaSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type data(dataSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_design(formula, data));
-    return rcpp_result_gen;
-END_RCPP
-}
 // cpp_compile_formula
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data, Rcpp::IntegerVector observations, Rcpp::List options, std::string target_id);
 RcppExport SEXP _BYOM_cpp_compile_formula(SEXP formulasSEXP, SEXP dataSEXP, SEXP observationsSEXP, SEXP optionsSEXP, SEXP target_idSEXP) {
@@ -162,7 +150,6 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_BYOM_cpp_design", (DL_FUNC) &_BYOM_cpp_design, 2},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
     {"_BYOM_cpp_normal_likelihood", (DL_FUNC) &_BYOM_cpp_normal_likelihood, 2},

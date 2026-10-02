@@ -58,7 +58,7 @@ for name, problem in [('ddm25', ddm_problem(25)), ('lnr', lnr_problem())]:
 
 # Reuse only the established immutable 8 x 5 fixture; no posterior states.
 from benchmarks.ddm_crossed import CrossedDDMData, build_problem as crossed_problem
-crossed_data = CrossedDDMData.load(root / 'output/lmm-lnr-repair-20260928/runs/crossed-small/data.npz')
+crossed_data = CrossedDDMData.load(output / 'crossed-source.npz')
 crossed = crossed_problem(crossed_data)
 with (output / 'crossed.dat').open('w') as handle:
     dimension = len(crossed.response_names)

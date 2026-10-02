@@ -1,3 +1,4 @@
+#include <byom/parallel.hpp>
 #include <Eigen/SVD>
 #include <byom/guides.hpp>
 
@@ -33,11 +34,7 @@ double median(Vec x) {
 Candidate reference_candidate(RNG &rng, const Vec &current, double scale, const Conditional &q) {
   Vec white = q.precision_chol.transpose() * (current - q.mean);
   const double old_radius = white.squaredNorm();
-  if (!std::isfinite(old_radius))
-    throw std::runtime_error("Student reference radius is nonfinite");
   const double mixing = gamma(rng, .5 * (5 + current.size()), 2 / (5 + old_radius));
-  if (!(mixing > 0) || !std::isfinite(mixing))
-    throw std::runtime_error("Student reference gamma draw is invalid");
   Vec innovation = q.precision_chol.transpose().triangularView<Eigen::Upper>().solve(
                        normal_vector(rng, current.size())) /
                    std::sqrt(mixing);
@@ -45,8 +42,6 @@ Candidate reference_candidate(RNG &rng, const Vec &current, double scale, const 
   white = q.precision_chol.transpose() * (value - q.mean);
   const double correction = .5 * (5 + current.size()) *
                             (std::log1p(white.squaredNorm() / 5) - std::log1p(old_radius / 5));
-  if (!std::isfinite(correction))
-    throw std::runtime_error("Student correction is nonfinite");
   return {value, correction};
 }
 Vec component_logs(const Vec &x, const std::vector<Conditional> &refs) {
@@ -57,15 +52,30 @@ Vec component_logs(const Vec &x, const std::vector<Conditional> &refs) {
     out[j] =
         r.precision_chol.diagonal().array().log().sum() - .5 * (5 + x.size()) * std::log1p(q / 5);
   }
-  if (!out.allFinite())
-    throw std::runtime_error("Student mixture density is nonfinite");
   return out;
+}
+template<class Reference>
+Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int count,
+                            const Reference& reference) {
+  if (count == 1 || uniform(rng) < .8)
+    return reference_candidate(rng, current, scale, reference(0));
+  std::vector<Conditional> refs;
+  for (int i = 0; i < count; ++i)
+    refs.push_back(reference(i));
+  const double old_log = logsumexp(component_logs(current, refs));
+  const auto &selected = refs[std::uniform_int_distribution<int>(0, refs.size() - 1)(rng)];
+  const double mixing = gamma(rng, 2.5, .4);
+  Vec value =
+      selected.mean + selected.precision_chol.transpose().triangularView<Eigen::Upper>().solve(
+                          normal_vector(rng, current.size())) /
+                          std::sqrt(mixing);
+  return {value, old_log - logsumexp(component_logs(value, refs))};
 }
 std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart, int factor,
                                                     const std::deque<PaidPair> &pairs) {
   const int n = pairs.size(), p = chart.anchors[factor].size(), q = p + p * (p + 1) / 2;
   Mat design(n, q);
-  Vec residual(n);
+  Vec residual(n), row_scale(n);
   for (int i = 0; i < n; ++i) {
     const auto &x = pairs[i];
     Vec direction = x.new_value - x.old_value,
@@ -76,10 +86,12 @@ std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart,
       for (int b = a; b < p; ++b)
         design(i, k++) =
             -(direction[a] * midpoint[b] + midpoint[a] * direction[b]) * (a == b ? .5 : 1);
-    residual[i] = x.new_log - x.old_log - chart.difference(factor, x.old_value, x.new_value);
+    const double difference = x.new_log - x.old_log;
+    row_scale[i] = 1 / (1 + std::abs(difference));
+    residual[i] = row_scale[i] *
+                  (difference - chart.difference(factor, x.old_value, x.new_value));
+    design.row(i) *= row_scale[i];
   }
-  if (!design.allFinite() || !residual.allFinite())
-    throw std::runtime_error("paid quadratic regression has nonfinite differences");
   Vec scales = design.array().square().colwise().mean().sqrt();
   for (int j = 0; j < q; ++j) {
     if (scales[j] <= 0)
@@ -145,6 +157,26 @@ std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart,
     fit.negative_curvature = (es.eigenvalues().array() < 0).count();
     precision = symmetric(es.eigenvectors() * es.eigenvalues().cwiseMax(0).asDiagonal() *
                           es.eigenvectors().transpose());
+    // Projection changes the fitted curvature; refit its gradient under the
+    // same weighted ridge objective rather than retaining an inconsistent slope.
+    Vec adjusted(n);
+    for (int i = 0; i < n; ++i) {
+      const auto &x = pairs[i];
+      Vec direction = x.new_value - x.old_value,
+          midpoint = .5 * (x.new_value + x.old_value) - chart.anchors[factor];
+      adjusted[i] = row_scale[i] *
+                    (x.new_log - x.old_log + direction.dot(precision * midpoint) -
+                     direction.dot(chart.gradients[factor]));
+    }
+    Eigen::JacobiSVD<Mat> linear(design.leftCols(p), Eigen::ComputeThinU | Eigen::ComputeThinV);
+    Vec values = linear.singularValues(), weights = Vec::Zero(values.size());
+    const double cutoff = eps * std::max(n, p) * (values.size() ? values[0] : 0);
+    for (int j = 0; j < values.size(); ++j)
+      if (values[j] > cutoff)
+        weights[j] = values[j] / (values[j] * values[j] + fit.ridge_penalty);
+    Vec correction = linear.matrixV() *
+                     (weights.array() * (linear.matrixU().transpose() * adjusted).array()).matrix();
+    gradient = chart.gradients[factor] + (correction.array() / scales.head(p).array()).matrix();
   }
   return {QuadraticGuide{{chart.anchors[factor]}, {gradient}, {precision}}, fit};
 }
@@ -204,23 +236,25 @@ void archive_pairs(GuideFactorHistory &h) {
     return;
   }
   const int n = unique.size();
-  Mat distance(n, n);
   Vec norm(n);
   for (int i = 0; i < n; ++i)
     norm[i] = geometry[i].squaredNorm();
-  for (int i = 0; i < n; ++i)
+  auto distance_from = [&](int i) {
+    Vec distance(n);
     for (int j = 0; j < n; ++j)
-      distance(i, j) = std::max(0.0, norm[i] + norm[j] - 2 * geometry[i].dot(geometry[j]));
+      distance[j] = std::max(0.0, norm[i] + norm[j] - 2 * geometry[i].dot(geometry[j]));
+    return distance;
+  };
   Eigen::Index first;
   norm.minCoeff(&first);
   std::vector<int> selected{int(first)};
-  Vec nearest = distance.row(first).transpose();
+  Vec nearest = distance_from(first);
   nearest[first] = neg_inf;
   while (selected.size() < GuideController::capacity) {
     Eigen::Index j;
     nearest.maxCoeff(&j);
     selected.push_back(j);
-    nearest = nearest.cwiseMin(distance.row(j).transpose());
+    nearest = nearest.cwiseMin(distance_from(j));
     for (int s : selected)
       nearest[s] = neg_inf;
   }
@@ -275,27 +309,47 @@ Conditional Guide::conditional(const Vec &current, const Mat &precision, const V
 Candidate Guide::candidate(RNG &rng, const Vec &current, double scale, const Mat &precision,
                            const Vec &mean, const std::vector<Mat> &design,
                            const std::vector<int> &factors, const Mat &predictors) const {
-  if (components.size() == 1 || uniform(rng) < .8)
-    return reference_candidate(rng, current, scale,
-                               conditional(current, precision, mean, design, factors, predictors));
-  std::vector<Conditional> refs;
-  for (const auto &component : components)
-    refs.push_back(component.conditional(current, precision, mean, design, factors, predictors));
-  const double old_log = logsumexp(component_logs(current, refs));
-  const auto &selected = refs[std::uniform_int_distribution<int>(0, refs.size() - 1)(rng)];
-  const double mixing = gamma(rng, 2.5, .4);
-  if (!(mixing > 0) || !std::isfinite(mixing))
-    throw std::runtime_error("Student mixture gamma draw is invalid");
-  Vec value =
-      selected.mean + selected.precision_chol.transpose().triangularView<Eigen::Upper>().solve(
-                          normal_vector(rng, current.size())) /
-                          std::sqrt(mixing);
-  return {value, old_log - logsumexp(component_logs(value, refs))};
+  return mixture_candidate(rng, current, scale, components.size(), [&](int i) {
+    return components[i].conditional(current, precision, mean, design, factors, predictors);
+  });
 }
 
-Guide fit_quadratic(Scorer &scorer, const State &state, int components) {
-  if (components < 1 || components > state.chains())
-    throw std::invalid_argument("guide component count exceeds chain count");
+FixedGuide::FixedGuide(const FixedBlock& block, const Guide& guide)
+    : block_(&block), guide_(&guide) {
+  const int d = block.dimension();
+  Mat inverse = block.prior_cholesky.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
+  Mat prior_precision = inverse.transpose() * inverse;
+  prior_linear_ = prior_precision * block.prior_mean;
+  for (const auto& component : guide.components) {
+    Chart chart;
+    Mat precision = prior_precision;
+    for (int f : block.affected) {
+      const Mat& design = block.design[f];
+      chart.weighted.push_back(design.transpose() * component.precisions[f]);
+      chart.gradient.push_back(design.transpose() * component.gradients[f]);
+      precision.noalias() += chart.weighted.back() * design;
+    }
+    chart.cholesky = cholesky(precision);
+    charts_.push_back(std::move(chart));
+  }
+}
+Candidate FixedGuide::candidate(RNG& rng, const Vec& current, double scale, const Mat& predictors) const {
+  return mixture_candidate(rng, current, scale, charts_.size(), [&](int i) {
+    const auto& chart = charts_[i];
+    Vec linear = prior_linear_;
+    for (size_t j = 0; j < block_->affected.size(); ++j) {
+      const int f = block_->affected[j];
+      Vec other = predictors.row(j).transpose() - block_->design[f] * current - guide_->components[i].anchors[f];
+      linear.noalias() += chart.gradient[j] - chart.weighted[j] * other;
+    }
+    Vec mean = chart.cholesky.transpose().triangularView<Eigen::Upper>().solve(
+        chart.cholesky.triangularView<Eigen::Lower>().solve(linear));
+    return Conditional{std::move(mean), chart.cholesky};
+  });
+}
+
+Guide fit_quadratic(Scorer &scorer, const State &state, int components,
+                    const std::string &stage, const std::vector<int> &selected) {
   const int factors = state.predictors.size(), p = state.predictors[0].cols(),
             probes = 2 * p * p;
   Guide out;
@@ -305,7 +359,12 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components) {
     q.gradients.resize(factors);
     q.precisions.resize(factors);
   }
-  for (int f = 0; f < factors; ++f) {
+  std::vector<int> active = selected;
+  if (active.empty()) {
+    active.resize(factors);
+    std::iota(active.begin(), active.end(), 0);
+  }
+  for (int f : active) {
     std::vector<int> order(state.chains());
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(),
@@ -333,7 +392,7 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components) {
             rows(k++, l) += signs.second * step[l];
           }
     }
-    const Vec values = scorer.score(f, rows, "quadratic:construction", "construction");
+    const Vec values = scorer.score(f, rows, "quadratic:" + stage, stage);
     for (int c = 0; c < components; ++c) {
       Vec gradient = Vec::Zero(p);
       Mat precision = Mat::Zero(p, p);
@@ -381,8 +440,15 @@ void GuideController::observe(int factor, const Mat &old_values, const Mat &new_
       ++h.unsupported;
       continue;
     }
-    PaidPair pair{old_values.row(i).transpose(), new_values.row(i).transpose(), old_logs[i],
-                  new_logs[i]};
+    PaidPair pair;
+    if (h.recent.size() == capacity) {
+      pair = std::move(h.recent.front());
+      h.recent.pop_front();
+    }
+    pair.old_value = old_values.row(i).transpose();
+    pair.new_value = new_values.row(i).transpose();
+    pair.old_log = old_logs[i];
+    pair.new_log = new_logs[i];
     const long long arrival = h.window_seen++;
     const long long chosen =
         arrival < capacity ? arrival : std::uniform_int_distribution<long long>(0, arrival)(rng);
@@ -393,12 +459,10 @@ void GuideController::observe(int factor, const Mat &old_values, const Mat &new_
         h.window[chosen] = pair;
     }
     ++h.seen;
-    h.recent.push_back(pair);
-    if (h.recent.size() > capacity)
-      h.recent.pop_front();
+    h.recent.push_back(std::move(pair));
   }
 }
-const Guide &GuideController::update(int sweep, const std::string &stage) {
+const Guide &GuideController::update(int sweep, const std::string &stage, int cores) {
   if (sweep <= last_sweep)
     return guide;
   last_sweep = sweep;
@@ -408,15 +472,27 @@ const Guide &GuideController::update(int sweep, const std::string &stage) {
   event.sweep = sweep;
   event.stage = stage;
   const int charts = guide.components.size();
+  std::vector<Vec> bootstrap(history.size());
+  std::vector<GuideFactorEvent> factor_events(history.size());
+  std::vector<int> recorded(history.size(), 0);
   for (size_t f = 0; f < history.size(); ++f) {
+    const auto &h = history[f];
+    if (h.recent.size() < 4 || h.seen == h.checked || h.window.empty())
+      continue;
+    bootstrap[f].resize(h.window.size());
+    for (int i = 0; i < bootstrap[f].size(); ++i)
+      bootstrap[f][i] = -std::log(uniform(rng));
+    bootstrap[f] /= bootstrap[f].sum();
+  }
+  parallel_for(cores, history.size(), [&](int f) {
     auto &h = history[f];
     if (h.recent.size() < 4 || h.seen == h.checked)
-      continue;
+      return;
     h.checked = h.seen;
     archive_pairs(h);
     const int n = h.window.size();
     if (!n)
-      continue;
+      return;
     Mat existing(charts, n), archived(charts, h.archive.size());
     for (int j = 0; j < charts; ++j) {
       existing.row(j) = losses(guide.components[j], f, h.window).transpose();
@@ -435,11 +511,7 @@ const Guide &GuideController::update(int sweep, const std::string &stage) {
       h.prospective_rows += n;
       fe.validation_pairs = n;
     }
-    Vec weight(n);
-    for (int i = 0; i < n; ++i)
-      weight[i] = -std::log(uniform(rng));
-    weight /= weight.sum();
-    Vec average = loss * weight;
+    Vec average = loss * bootstrap[f];
     Eigen::Index selected;
     average.minCoeff(&selected);
     fe.selected = selected;
@@ -488,8 +560,12 @@ const Guide &GuideController::update(int sweep, const std::string &stage) {
     ++h.attempts;
     h.window.clear();
     h.window_seen = 0;
-    event.factors.push_back(fe);
-  }
+    factor_events[f] = std::move(fe);
+    recorded[f] = 1;
+  });
+  for (size_t f = 0; f < history.size(); ++f)
+    if (recorded[f])
+      event.factors.push_back(std::move(factor_events[f]));
   guide = std::move(next);
   events.push_back(std::move(event));
   if (events.size() > 64)

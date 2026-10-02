@@ -1,7 +1,9 @@
 #pragma once
 #include "likelihoods.hpp"
 #include <byom/model.hpp>
+#include <byom/parallel.hpp>
 #include <fstream>
+#include <memory>
 
 namespace benchmark {
 inline double read_number(std::istream& input) {
@@ -23,7 +25,21 @@ struct Fixture {
     std::vector<Vec> expected;
     std::vector<int> compressed_trials;
     byom::Likelihood evaluator() const {
-        return [callbacks = likelihoods](int index, const Mat& rows) { return callbacks.at(index)(rows); };
+        auto cores = std::make_shared<int>(1);
+        return {[callbacks = likelihoods, cores](int index, const Mat& rows) {
+            if (*cores == 1) return callbacks[index](rows);
+            Vec result(rows.rows());
+            const int tasks = std::min(*cores, int(rows.rows()));
+            byom::parallel_for(*cores, tasks, [&](int worker) {
+                const int first = rows.rows() * worker / tasks;
+                const int count = rows.rows() * (worker + 1) / tasks - first;
+                result.segment(first, count) = callbacks[index](rows.middleRows(first, count));
+            });
+            return result;
+        }, [cores](int workers) { *cores = workers; },
+        [callbacks = likelihoods](int index, const Mat& rows, int) {
+            return callbacks[index](rows);
+        }};
     }
     double check() const {
         double error = 0;

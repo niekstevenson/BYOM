@@ -1,4 +1,4 @@
-"""Standalone exact MCMC for additive Gaussian factor hierarchies."""
+"""Standalone likelihood-corrected MCMC for additive Gaussian factor hierarchies."""
 
 from .factor_graph import (
     CenteredAssociation,

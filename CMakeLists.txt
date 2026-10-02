@@ -11,10 +11,28 @@ endif()
 if(NOT EXISTS "${EIGEN_INCLUDE_DIR}/Eigen/Core")
   message(FATAL_ERROR "Set EIGEN_INCLUDE_DIR to an Eigen include directory or install RcppEigen")
 endif()
+find_package(TBB QUIET CONFIG)
+if(NOT TARGET TBB::tbb)
+  if(NOT TBB_ROOT)
+    execute_process(COMMAND Rscript -e "cat(system.file(package='RcppParallel'))"
+      OUTPUT_VARIABLE TBB_ROOT OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND Rscript -e "cat(RcppParallel::tbbLibraryPath())"
+      OUTPUT_VARIABLE TBB_RCPP_LIBRARY_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+  endif()
+  find_path(TBB_INCLUDE_DIR tbb/parallel_for.h HINTS "${TBB_ROOT}/include")
+  find_library(TBB_LIBRARY NAMES tbb HINTS "${TBB_RCPP_LIBRARY_DIR}" "${TBB_ROOT}/lib")
+  if(NOT TBB_INCLUDE_DIR OR NOT TBB_LIBRARY)
+    message(FATAL_ERROR "Install TBB or RcppParallel, or set TBB_ROOT")
+  endif()
+  add_library(TBB::tbb UNKNOWN IMPORTED)
+  set_target_properties(TBB::tbb PROPERTIES IMPORTED_LOCATION "${TBB_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${TBB_INCLUDE_DIR}")
+endif()
 add_library(byom_core STATIC src/model.cpp src/design.cpp src/coefficient_model.cpp src/mapping.cpp src/scorer.cpp
   src/kernels.cpp src/transport.cpp src/guides.cpp src/controllers.cpp src/discovery.cpp
   src/diagnostics.cpp src/sampler.cpp src/prior.cpp src/moments.cpp src/summary.cpp src/parameters.cpp)
 target_include_directories(byom_core PUBLIC inst/include)
+target_link_libraries(byom_core PUBLIC TBB::tbb)
 target_include_directories(byom_core SYSTEM PUBLIC "${EIGEN_INCLUDE_DIR}" "${BOOST_INCLUDE_DIR}")
 target_compile_definitions(byom_core PUBLIC EIGEN_DONT_PARALLELIZE)
 enable_testing()

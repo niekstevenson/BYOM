@@ -26,10 +26,18 @@ sample_mcmc(model, iterations, chains = 4L, warmup = 1000L,
   seed = 20260812, population_sweeps = NULL,
   adaptation = c("online", "warmup"), store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
-  progress = interactive())
+  progress = interactive(), cores = 1L,
+  local_update = c("collapsed", "conditional"))
 diagnostics(x)
 }
 \arguments{
+\item{local_update}{Local prior used during a random-term sweep. The default
+\code{"collapsed"} integrates population covariance out and updates levels
+sequentially. \code{"conditional"} holds covariance fixed, updates levels in
+parallel for native likelihoods, then redraws covariance. It also adds a collapsed
+sweep every 32 iterations and four likelihood-free hierarchy updates each iteration.
+The two choices target
+the same posterior with fixed tuning but can have different mixing efficiency.}
 \item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
 \item{data}{A data frame, one row per likelihood factor. For byom_graph this is
 aligned reporting metadata required for formula queries, optional otherwise;
@@ -48,7 +56,8 @@ rule as links: natural parameter = offset + multiplier times link(eta).}
 \item{huang_wand_df, huang_wand_scale}{Huang--Wand degrees of freedom and scale.}
 \item{observation_count}{Number of elementary observations represented by each factor.}
 \item{target_id}{Stable target identifier, required for checkpointing.}
-\item{contrasts}{Named list of numerical factor contrast matrices.}
+\item{contrasts}{Named list of factor contrast matrices. For \code{design_matrix},
+contrast functions or their names are also accepted, as in \code{stats::model.matrix}.}
 \item{response_names}{Names of the complete predictor vector consumed by each callback.}
 \item{factors}{List of declarations with name, evaluator, data_index and observation_count. R indices are one-based.}
 \item{fixed}{List of blocks with name, coefficient_names, design, prior_mean and prior_covariance. Each design is a list of predictor-by-coefficient matrices, one per factor.}
@@ -62,6 +71,9 @@ A single grouping column is inferred.}
 \item{model}{A compiled byom_model object.}
 \item{iterations}{Total retained horizon per chain, including existing draws on resume.}
 \item{chains, warmup}{Chain count and discarded warm-up sweeps.}
+\item{cores}{Maximum threads in the shared native pool, used across chains,
+candidate batches, affected likelihood factors and guide fitting.
+R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{population_sweeps}{Construction sweeps; NULL uses empirical geometry stability, zero skips population construction.}
 \item{adaptation}{Continue learning online or freeze after warm-up. Fixed transitions retain likelihood corrections; general convergence under online adaptation is unproved.}
@@ -70,7 +82,13 @@ A single grouping column is inferred.}
 \item{progress}{Print periodic progress.}
 \item{x}{A fit or numerical array with chain, iteration and feature dimensions.}
 }
-\details{The native formula grammar supports intercepts, additive terms, colon
+\details{\code{design_matrix} uses \code{stats::model.frame} and
+\code{stats::model.matrix} once during setup, including transformed covariates
+and ordinary R contrast and interaction semantics. The response is a parameter
+label and need not occur in data. Missing or nonfinite design values are rejected.
+It returns a list containing the numerical \code{matrix} and its column \code{names}.
+
+The native \code{byom_model} formula grammar supports intercepts, additive terms, colon
 interactions, star expansion, correlated random terms with a single bar,
 independent terms with a double bar, and slash nesting. Transform covariates
 before supplying data; arbitrary R expressions are not evaluated. Separate

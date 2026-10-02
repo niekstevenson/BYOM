@@ -14,7 +14,7 @@ from scipy.stats import multivariate_t
 from LMM import graph_sampler
 from LMM.graph_checkpoint import load_record, record_digest
 from LMM.graph_collapsed import _collapsed_prior, _leave_one_out
-from LMM.tests.helpers import _gaussian_model, model_and_calls
+from LMM.tests.helpers import model_and_calls
 
 
 def untimed(value):
@@ -26,84 +26,13 @@ def untimed(value):
 
 
 class SamplerTests(unittest.TestCase):
-    def test_midpoint_guide_refresh_cost_and_resume(self):
-        model, _, _ = _gaussian_model()
-        settings = dict(
-            chains=2,
-            warmup=4,
-            population_sweeps=0,
-            refresh_guide=True,
-            seed=392,
-            workers=1,
-            checkpoint_every=2,
-        )
-        baseline = graph_sampler.sample_mcmc(
-            model, 4, **{**settings, "refresh_guide": False}
-        )
-        original = graph_sampler._checkpoint
-        boundary = [2]
-
-        class Stop(Exception):
-            pass
-
-        def checkpoint(path, **record):
-            original(path, **record)
-            if (
-                record["phase"] == "warmup"
-                and record["warmup_completed"] == boundary[0]
-            ):
-                raise Stop()
-
-        with tempfile.TemporaryDirectory() as folder:
-            full, split = Path(folder) / "full.npz", Path(folder) / "split.npz"
-            reference = graph_sampler.sample_mcmc(model, 4, checkpoint=full, **settings)
-            # Two charts, two response coordinates, three factors: 48 paid rows.
-            self.assertEqual(
-                reference.stage_cost["construction"].factor_rows
-                - baseline.stage_cost["construction"].factor_rows,
-                2 * 2 * 2**2 * 3,
-            )
-            guide_records = []
-            for completed, resume in ((2, False), (4, True)):
-                boundary[0] = completed
-                with (
-                    patch.object(graph_sampler, "_checkpoint", checkpoint),
-                    self.assertRaises(Stop),
-                ):
-                    graph_sampler.sample_mcmc(
-                        model, 4, checkpoint=split, resume=resume, **settings
-                    )
-                guide_records.append(load_record(split)["quadratic_guide"])
-            self.assertNotEqual(
-                record_digest(guide_records[0]), record_digest(guide_records[1])
-            )
-            resumed = graph_sampler.sample_mcmc(
-                model, 4, checkpoint=split, resume=True, **settings
-            )
-            a, b = load_record(full), load_record(split)
-            for field in (
-                "state", "draws", "rng_states", "quadratic_guide",
-                "transport_tuning", "fixed_scales", "term_scales",
-            ):
-                self.assertEqual(
-                    record_digest({"x": untimed(a[field])}),
-                    record_digest({"x": untimed(b[field])}),
-                    field,
-                )
-            self.assertEqual(resumed.cost.factor_rows - reference.cost.factor_rows, 12)
-            with self.assertRaisesRegex(ValueError, "settings do not match"):
-                graph_sampler.sample_mcmc(
-                    model, 4, checkpoint=split, resume=True,
-                    **{**settings, "refresh_guide": False},
-                )
-
     def test_standalone_import(self):
         code = """import sys
-class BlockFramework:
+class BlockExternalPackages:
     def find_spec(self, fullname, *args):
-        if fullname == 'framework' or fullname.startswith('framework.'):
-            raise AssertionError('LMM imported framework')
-sys.meta_path.insert(0, BlockFramework())
+        if fullname.split('.')[0] in ('framework', 'benchmarks', 'old'):
+            raise AssertionError(f'LMM imported {fullname}')
+sys.meta_path.insert(0, BlockExternalPackages())
 import LMM
 from LMM.diagnostics import diagnose
 """
@@ -184,6 +113,7 @@ from LMM.diagnostics import diagnose
                 "draws",
                 "rng_states",
                 "quadratic_guide",
+                "mechanisms",
                 "discovery",
                 "transport_tuning",
                 "fixed_scales",

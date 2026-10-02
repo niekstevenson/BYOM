@@ -11,7 +11,7 @@ Description: Native likelihood-corrected Monte Carlo sampling for additive Gauss
     parameter moments under Gaussian identity, exponential and probit links.
 License: GPL-3
 Encoding: UTF-8
-Imports: Rcpp
-LinkingTo: Rcpp, RcppEigen, BH
+Imports: Rcpp, RcppParallel, stats
+LinkingTo: Rcpp, RcppEigen, BH, RcppParallel
 SystemRequirements: C++17
 NeedsCompilation: yes

@@ -48,13 +48,20 @@ byom_graph <- function(response_names, factors, fixed = list(), random = list(),
   structure(list(graph = graph, likelihoods = likelihoods), class = "byom_model")
 }
 
-#' Construct a design matrix using BYOM's native formula compiler
+#' Construct an observation design using standard R formula semantics
+#'
+#' Formulas are evaluated once during setup. The response is a parameter label
+#' and need not occur in data; all observation rows must have complete covariates.
 #' @export
 design_matrix <- function(formula, data, contrasts = list()) {
-  if (inherits(formula, "formula")) formula <- paste(deparse(formula), collapse = " ")
   data <- as.data.frame(data, stringsAsFactors = FALSE)
-  for (name in names(contrasts)) attr(data[[name]], "contrasts") <- contrasts[[name]]
-  cpp_design(as.character(formula), data)
+  terms <- stats::delete.response(stats::terms(stats::as.formula(formula), data = data))
+  frame <- stats::model.frame(terms, data, na.action = stats::na.fail)
+  matrix <- stats::model.matrix(terms, frame,
+                                contrasts.arg = if (length(contrasts)) contrasts else NULL)
+  if (any(!is.finite(matrix))) stop("Design values must be finite")
+  attributes(matrix) <- list(dim = dim(matrix), dimnames = list(NULL, colnames(matrix)))
+  list(matrix = matrix, names = colnames(matrix))
 }
 
 .check_provider <- function(x) {
@@ -82,25 +89,30 @@ normal_likelihood <- function(y, sd = 1) {
 #' iterations is the retained horizon per chain. population_sweeps = NULL uses
 #' the existing empirical construction-stability rule. Online adaptation retains
 #' fixed-kernel likelihood corrections but has no general convergence guarantee.
+#' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
 #' @export
 sample_mcmc <- function(model, iterations, chains = 4L, warmup = 1000L,
                         seed = 20260812, population_sweeps = NULL,
                         adaptation = c("online", "warmup"), store_predictors = FALSE,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
-                        progress = interactive()) {
+                        progress = interactive(), cores = 1L,
+                        local_update = c("collapsed", "conditional")) {
   adaptation <- match.arg(adaptation)
+  local_update <- match.arg(local_update)
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   invisible(lapply(model$likelihoods, .check_provider))
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
-                       list(iterations = iterations, chains = chains, warmup = warmup,
+                       list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
                             seed = seed, population_sweeps = if (is.null(population_sweeps)) -1L else population_sweeps,
                             online = adaptation == "online", store_predictors = store_predictors,
+                            collapse_covariance = local_update == "collapsed",
                             checkpoint = if (is.null(checkpoint)) "" else checkpoint,
                             checkpoint_every = checkpoint_every, resume = resume,
                             progress = progress))
   result$model <- model$graph
   result$reporting_graph <- model$reporting_graph
   result$adaptation <- adaptation
+  result$local_update <- local_update
   class(result) <- "byom_fit"
   result
 }

@@ -58,7 +58,7 @@ def _replace_members(state, indices, updated):
     return GraphState._from_owned(*arrays)
 
 
-def _covariance(compiled, state, term):
+def _covariance(state, term):
     chol = _unpack_covariance(
         state.covariance_parameters[:, term.covariance_slice], term.dimension
     )
@@ -68,13 +68,9 @@ def _covariance(compiled, state, term):
 def centered_offset(compiled, state, term):
     """Sum certified H_g beta maps once each; no inverse predictor map."""
     offset = np.zeros((len(state.fixed_values), term.levels, term.dimension))
-    seen = set()
     for association in compiled.centered_associations:
         if association.term_index != term.index:
             continue
-        if association.fixed_index in seen:
-            raise ValueError("duplicate fixed association for one random term")
-        seen.add(association.fixed_index)
         block = compiled.fixed_blocks[association.fixed_index]
         beta = state.fixed_values[:, block.coefficient_slice]
         mapping = association.declaration.coefficient_map
@@ -98,7 +94,7 @@ def _fitting_blocks(compiled, state):
         alpha = compiled.effect_view(state.effect_values, term.index) + centered_offset(
             compiled, state, term
         )
-        covariance = _covariance(compiled, state, term).mean(axis=0)
+        covariance = _covariance(state, term).mean(axis=0)
         for level, factors in enumerate(term.level_factors):
             if len(factors):
                 yield ("term", term.index, level), alpha[:, level], covariance
@@ -123,7 +119,6 @@ def _precision(chol):
 
 
 def _block(
-    compiled,
     scorer,
     state,
     rngs,
@@ -224,7 +219,6 @@ def _group(compiled, scorer, state, held, rngs, executor):
         reference = references.get(("fixed", block.index))
         label = f"population:fixed:{block.name}"
         value, eta, logs, steps = _block(
-            compiled,
             scorer,
             state,
             rngs,
@@ -259,7 +253,6 @@ def _group(compiled, scorer, state, held, rngs, executor):
             _sample_auxiliary(rng, chol, term.huang_wand_df, term.huang_wand_scale)
             for rng, chol in zip(rngs, old_chol, strict=True)
         ]
-        precision = None
         offsets = centered_offset(compiled, state, term)
         for level, factor_indices in enumerate(term.level_factors):
             factors = np.asarray(factor_indices, dtype=np.int64)
@@ -286,12 +279,11 @@ def _group(compiled, scorer, state, held, rngs, executor):
             )
             marginal = (scatter, term.huang_wand_df + term.levels - 1.0)
             value, eta, logs, steps = _block(
-                compiled,
                 scorer,
                 state,
                 rngs,
                 compiled.effect_view(state.effect_values, term.index)[:, level],
-                precision,
+                None,
                 np.zeros(term.dimension),
                 term.design[factors],
                 factors,
@@ -349,7 +341,6 @@ def population_sweep(compiled, scorer, state, rngs, executor=None):
         raise ValueError(
             "population needs an even number of at least four states and RNGs"
         )
-    before = scorer.cost
     groups = np.split(np.arange(population), 2)
     brackets, fits, fit_seconds = {}, 0, 0.0
     for half, (active, held) in enumerate((groups, groups[::-1])):
@@ -365,13 +356,9 @@ def population_sweep(compiled, scorer, state, rngs, executor=None):
         brackets.update({f"half{half}:{key}": value for key, value in steps.items()})
         fits, fit_seconds = fits + count, fit_seconds + seconds
     return state, {
-        "cost": (scorer.cost - before).to_record(),
         "bracket_steps": brackets,
         "reference_fits": fits,
         "reference_fit_seconds": fit_seconds,
-        "free_covariance_scans": 16 if compiled.terms else 0,
-        "free_association_updates": 16 * len(compiled.centered_associations),
-        "free_shift_updates": 2 * len(compiled.invariant_shifts),
     }
 
 

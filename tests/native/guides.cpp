@@ -79,7 +79,7 @@ int main() {
     }
     return out;
   };
-  Scorer scorer(quadratic_model, {log_likelihood});
+  Scorer scorer(quadratic_model, {{log_likelihood, {}}});
   State fit_state;
   fit_state.fixed.resize(2, 0);
   fit_state.predictors = {rows.topRows(2), rows.middleRows(2, 2)};

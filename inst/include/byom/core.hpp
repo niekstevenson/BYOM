@@ -71,6 +71,15 @@ struct Cost {
 };
 inline Cost operator+(Cost a,const Cost& b) { return a+=b; }
 using CostMap = std::map<std::string,Cost>;
-using Likelihood = std::function<Vec(int,const Mat&)>;
+struct Likelihood {
+    std::function<Vec(int,const Mat&)> evaluate;
+    // Called once on the sampling thread to prepare the requested worker count.
+    std::function<void(int)> prepare;
+    // Optional native worker entry point. The prepared worker index owns its
+    // scratch space, including when several factors share the same data index.
+    std::function<Vec(int,const Mat&,int)> evaluate_worker;
+    explicit operator bool() const { return bool(evaluate); }
+    Vec operator()(int factor, const Mat& rows) const { return evaluate(factor, rows); }
+};
 using ProposalObserver = std::function<void(int,const Mat&,const Mat&,const Vec&,const Vec&)>;
 }

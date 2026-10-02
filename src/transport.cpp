@@ -1,3 +1,4 @@
+#include <byom/parallel.hpp>
 #include "byom/guides.hpp"
 #include "byom/kernels.hpp"
 #include <Eigen/Eigenvalues>
@@ -17,26 +18,6 @@ Mat effects_for(const State &state, const RandomTerm &term, int c) {
         x.row(g) = state.effects.row(c).segment(term.effect_offset + g * term.dimension(),
                                                 term.dimension());
     return x;
-}
-struct Geometry {
-    std::vector<Mat> curvature, noise;
-};
-Geometry level_geometry(const RandomTerm &term, const Guide &guide) {
-    Geometry out;
-    const auto &chart = guide.first_chart();
-    const int d = term.dimension();
-    for (const auto &factors : term.level_factors) {
-        Mat H = Mat::Zero(d, d);
-        for (int f : factors)
-            H += term.design[f].transpose() * chart.precisions[f] * term.design[f];
-        Eigen::SelfAdjointEigenSolver<Mat> eig(symmetric(H));
-        if (eig.info() != Eigen::Success)
-            throw std::runtime_error("transport curvature eigensolve failed");
-        Mat noise = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).cwiseSqrt().asDiagonal();
-        out.noise.push_back(noise);
-        out.curvature.push_back(noise * noise.transpose());
-    }
-    return out;
 }
 struct GaussianConditional {
     std::vector<Mat> precision_chol;
@@ -78,25 +59,27 @@ struct ScalarReference {
     double operator()(double log_scale) const {
         double value = log_scale - prior_power * logadd(0., 2 * log_scale - log_prior_scale),
                lr = log_scale - log_calibration;
+        Vec w(q.cols()), direction(q.cols()), residual(q.cols());
         for (int g = 0; g < q.rows(); ++g) {
             bool changing = (v.row(g).array() != 0).any();
             double shift = changing ? std::max(0., lr) : 0.;
-            Vec w = q.row(g).transpose() * std::exp(-shift) +
+            w = q.row(g).transpose() * std::exp(-shift) +
                     v.row(g).transpose() * std::exp(changing ? lr - shift : 0.);
             double norm = w.stableNorm();
-            Vec direction = Vec::Zero(w.size());
             if (norm > 0)
                 direction = w / norm;
+            else
+                direction.setZero();
             double determinant = logadd(0., 2 * (std::log(norm) + shift));
             double parallel = y.row(g).dot(direction);
-            Vec residual = y.row(g).transpose() - parallel * direction;
+            residual = y.row(g).transpose() - parallel * direction;
             double damped = parallel * std::exp(-.5 * determinant);
             value -= .5 * (determinant + residual.squaredNorm() + damped * damped);
         }
         return value;
     }
 };
-ScalarReference scalar_reference(const Geometry &geometry, const Mat &observation,
+ScalarReference scalar_reference(const TransportGeometry &geometry, const Mat &observation,
                                  const Mat &factor, const Mat &correlation, int coordinate,
                                  double calibration, double degrees) {
     const int d = factor.rows(), G = observation.rows();
@@ -178,13 +161,10 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
                              const std::string &kernel, const std::string &stage, bool scalar) {
     const int C = state.chains(), F = t.affected.size();
     std::vector<Mat> proposed(F);
-    Mat logs(C, F);
     Vec rejected = invalid;
-    const int P = model.response_count();
     for (int j = 0; j < F; ++j) {
         int f = t.affected[j], g = t.membership[f];
         proposed[j] = state.predictors[f];
-        logs.col(j) = state.loglik.col(f);
         for (int c = 0; c < C; ++c)
             proposed[j].row(c) +=
                 (t.design[f] * (candidate[c].row(g).transpose() -
@@ -200,21 +180,7 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
     for (int c = 0; c < C; ++c)
         if (!rejected[c])
             valid.push_back(c);
-    for (int j = 0; j < F; ++j) {
-        int f = t.affected[j];
-        Mat old(valid.size(), P), next(valid.size(), P);
-        Vec oldll(valid.size());
-        for (int r = 0; r < int(valid.size()); ++r) {
-            old.row(r) = state.predictors[f].row(valid[r]);
-            next.row(r) = proposed[j].row(valid[r]);
-            oldll[r] = state.loglik(valid[r], f);
-        }
-        if (!valid.empty()) {
-            Vec scored = scorer.changed(f, old, next, oldll, kernel, stage);
-            for (int r = 0; r < int(valid.size()); ++r)
-                logs(valid[r], j) = scored[r];
-        }
-    }
+    Mat logs = scorer.changed_panel(t.affected, state, proposed, valid, kernel, stage);
     KernelStats out;
     out.accepted = Mat::Zero(C, 1);
     out.squared_jump = Mat::Zero(C, 2);
@@ -261,19 +227,35 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
 }
 } // namespace
 
+TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide) {
+    TransportGeometry out;
+    const auto &chart = guide.first_chart();
+    const int d = term.dimension();
+    for (const auto &factors : term.level_factors) {
+        Mat H = Mat::Zero(d, d);
+        for (int f : factors)
+            H += term.design[f].transpose() * chart.precisions[f] * term.design[f];
+        Eigen::SelfAdjointEigenSolver<Mat> eig(symmetric(H));
+        if (eig.info() != Eigen::Success)
+            throw std::runtime_error("transport curvature eigensolve failed");
+        Mat noise = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).cwiseSqrt().asDiagonal();
+        out.noise.push_back(noise);
+        out.curvature.push_back(noise * noise.transpose());
+    }
+    return out;
+}
 // The scalar slice is reversible for the held Gaussian-data marginal. Its
 // density and the effect transport Jacobian cancel, leaving only the true likelihood ratio.
 KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
-                             std::vector<RNG> &rngs, int term, const Guide &guide,
-                             const Vec &probabilities, const std::string &stage) {
+                             std::vector<RNG> &rngs, int term, const TransportGeometry &geometry,
+                             const Vec &probabilities, const std::string &stage, int cores) {
     const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     auto before = scorer.cost.factor_rows;
-    Geometry geometry = level_geometry(t, guide);
-    std::vector<Mat> candidate;
+    std::vector<Mat> candidate(C);
     Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
-    std::uint64_t cheap = 0;
-    for (int c = 0; c < C; ++c) {
+    std::vector<std::uint64_t> cheap(C, 0);
+    parallel_for(cores, C, [&](int c) {
         RNG &rng = rngs[c];
         Mat current = effects_for(state, t, c), observation(G, d), natural(G, d);
         for (int g = 0; g < G; ++g) {
@@ -293,23 +275,22 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         ScalarReference reference = scalar_reference(geometry, observation, oldfactor, corr,
                                                      coordinate, t.scale[coordinate], t.df);
         auto result = slice_scale(rng, packed[coordinate], reference);
-        cheap += result.second;
+        cheap[c] = result.second;
         packed[coordinate] = result.first;
         Mat newfactor = unpack_covariance(packed, d);
         if (!newfactor.allFinite() || (newfactor.diagonal().array() <= 0).any())
             throw std::runtime_error("packed covariance numerically singular");
-        candidate.push_back(
-            conditioned_effects(current, conditional(natural, geometry.curvature, oldfactor),
-                                conditional(natural, geometry.curvature, newfactor)));
-        if (!candidate.back().allFinite())
+        candidate[c] = conditioned_effects(current, conditional(natural, geometry.curvature, oldfactor),
+                                conditional(natural, geometry.curvature, newfactor));
+        if (!candidate[c].allFinite())
             throw std::runtime_error("nonfinite scale transport");
         covariance.row(c) = packed.transpose();
-    }
+    });
     KernelStats out =
         finish_transport(model, scorer, state, rngs, t, candidate, covariance, Vec::Zero(C),
                          Vec::Zero(C), Vec::Zero(C), "surrogate_scale:" + t.name, stage, true);
     out.rows = scorer.cost.factor_rows - before;
-    out.cheap_evaluations = cheap;
+    out.cheap_evaluations = std::accumulate(cheap.begin(), cheap.end(), std::uint64_t(0));
     return out;
 }
 
@@ -371,21 +352,20 @@ std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &na
 // endpoint correction includes its energy defect and the true-minus-surrogate change.
 KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &state,
                                   std::vector<RNG> &rngs, int term, const Guide &guide,
-                                  double step_size, const std::string &stage) {
+                                  const TransportGeometry &geometry, double step_size, const std::string &stage, int cores) {
     const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     auto before = scorer.cost.factor_rows;
-    auto geometry = level_geometry(t, guide);
     const auto &chart = guide.first_chart();
-    std::vector<Mat> candidate;
+    std::vector<Mat> candidate(C);
     Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
     Vec invalid = Vec::Zero(C),
         correction = Vec::Constant(C, std::numeric_limits<double>::quiet_NaN()),
         quadratic_change = Vec::Zero(C);
-    std::uint64_t evaluations = 0;
-    for (int c = 0; c < C; ++c) {
+    std::vector<std::uint64_t> evaluations(C, 0);
+    parallel_for(cores, C, [&](int c) {
         Mat current = effects_for(state, t, c);
-        candidate.push_back(current);
+        candidate[c] = current;
         try {
             Vec packed = covariance.row(c).transpose(),
                 momentum = normal_vector(rngs[c], packed.size());
@@ -399,7 +379,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
                                           .transpose();
                 }
             auto evaluate = [&](const Vec &x) {
-                ++evaluations;
+                ++evaluations[c];
                 return collapsed_value_gradient(x, natural, geometry.curvature, t.scale, t.df);
             };
             auto initial = evaluate(packed);
@@ -416,8 +396,6 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
             }
             velocity += .5 * step_size * gradient;
             velocity = -velocity;
-            if (!velocity.allFinite())
-                throw std::runtime_error("nonfinite Hamiltonian momentum");
             Mat nextfactor = unpack_covariance(position, d),
                 transported = conditioned_effects(
                     current, conditional(natural, geometry.curvature, oldfactor),
@@ -433,19 +411,19 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
             }
             if (!transported.allFinite() || !std::isfinite(energy) || !std::isfinite(quadratic))
                 throw std::runtime_error("nonfinite Hamiltonian endpoint");
-            candidate.back() = std::move(transported);
+            candidate[c] = std::move(transported);
             covariance.row(c) = position.transpose();
             correction[c] = energy;
             quadratic_change[c] = quadratic;
         } catch (const std::runtime_error &) {
             invalid[c] = 1;
         }
-    }
+    });
     KernelStats out = finish_transport(model, scorer, state, rngs, t, candidate, covariance,
                                        correction, quadratic_change, invalid,
                                        "surrogate_hamiltonian:" + t.name, stage, false);
     out.rows = scorer.cost.factor_rows - before;
-    out.cheap_evaluations = evaluations;
+    out.cheap_evaluations = std::accumulate(evaluations.begin(), evaluations.end(), std::uint64_t(0));
     return out;
 }
 } // namespace byom

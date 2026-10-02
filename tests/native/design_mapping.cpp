@@ -224,7 +224,7 @@ int main() {
     plan.data_names = {"reward"};
     plan.data.resize(3, 1);
     plan.data << 0, 1, 0;
-    plan.output_names = {"v"};
+    plan.output_names = {"v", "coef:a", "reward"};
     plan.operations.push_back(
         link_operation("rate", MappingPhase::Premap, "coef:rate", "rate", Link::Probit));
     MappingOperation learning;
@@ -260,18 +260,23 @@ int main() {
     plan.operations.push_back(link_operation("native offset", MappingPhase::Posttransform, "v", "v",
                                              Link::Identity, 2, 1));
     plan.compile();
+    check(plan.output_groups(0) == std::vector<std::vector<int>>{{0}, {1}, {2}});
+    check(plan.output_groups(1) == std::vector<std::vector<int>>{{0, 1, 2}});
+    check(plan.output_groups(2) == std::vector<std::vector<int>>{{0, 2}, {1}});
     Vec coefficients(4);
     coefficients << 1, 2, 0, 1;
     MappingScratch scratch;
     plan.prepare(scratch);
     Mat first(plan.rows, plan.output_names.size()), second(first.rows(), first.cols());
-    const double* workspace = scratch.channels.data();
+    const double* workspace = scratch.outputs.front().data();
     plan.evaluate_into(coefficients, scratch, first.data());
     plan.evaluate_into(coefficients, scratch, second.data());
-    check(scratch.channels.data() == workspace);
+    check(scratch.outputs.front().data() == workspace);
     check((first - second).norm() == 0);
     check(std::abs(first(0, 0) - (std::exp(4) + 2)) < 1e-12);
     check(std::abs(first(2, 0) - (std::exp(9.5) + 2)) < 1e-10);
+    check((first.col(1).array() == coefficients[0]).all());
+    check((first.col(2) - plan.data.col(0)).norm() == 0);
     Mat candidates(2, 4);
     candidates.row(0) = coefficients;
     candidates.row(1) = coefficients;
@@ -295,5 +300,35 @@ int main() {
         rejected = true;
     }
     check(rejected);
+    // Repeated condition rows may stay compact through built-in stages, but
+    // custom operations must still see the complete ordered trial sequence.
+    MappingPlan repeated;
+    repeated.rows = 4;
+    repeated.coefficient_names = {"a", "b"};
+    repeated.data.resize(4, 0);
+    repeated.output_names = {"value"};
+    Mat condition(4, 2);
+    condition << 1, 0, 1, 1, 1, 0, 1, 1;
+    repeated.operations = {
+        design_operation("condition", {"a", "b"}, "eta", condition),
+        link_operation("link", MappingPhase::Transform, "eta", "value", Link::Exp)};
+    repeated.compile();
+    check(repeated.output_groups(0) == std::vector<std::vector<int>>{{0, 2}, {1, 3}});
+    MappingOperation ordered;
+    ordered.name = "ordered";
+    ordered.phase = MappingPhase::Posttransform;
+    ordered.inputs = ordered.outputs = {"value"};
+    ordered.apply = [](const Mat &in, Eigen::Ref<Mat> out, MappingScratch &) {
+        check(in.rows() == 4);
+        for (int row = 0; row < 4; ++row)
+            out(row, 0) = in(row, 0) + row;
+    };
+    repeated.operations.push_back(ordered);
+    repeated.compile();
+    check(repeated.output_groups(0) == std::vector<std::vector<int>>{{0}, {1}, {2}, {3}});
+    Mat mapped = repeated.evaluate(coefficients.head(2));
+    for (int row = 0; row < 4; ++row)
+        check(mapped(row, 0) == std::exp(1.0 + 2.0 * (row % 2)) + row);
     std::cout << "native designs, structural identities, staged mapping and scratch reset passed\n";
+    return 0;
 }

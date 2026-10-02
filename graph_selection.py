@@ -2,10 +2,9 @@
 
 The reward is a multi-lag mixing proxy, not an ESS estimate. Decisions are
 pooled across chains. Online learning holds each selected method fixed within
-its window. Frozen
-learning instead draws from its fixed mixture each sweep. No likelihood is
-called by this controller; uncertainty here is a selection heuristic, not
-posterior uncertainty about ESS.
+its window. After learning is frozen, each sweep draws from the fixed mixture.
+No likelihood is called by this controller; uncertainty here is a selection
+heuristic, not posterior uncertainty about ESS.
 """
 
 from copy import deepcopy
@@ -42,35 +41,6 @@ def _rate(movement, variance):
     rates = movement / np.maximum(variance, 1e-12)
     return float(
         np.quantile(np.exp(np.mean(np.log(np.maximum(rates, 1e-12)), axis=0)), 0.2)
-    )
-
-
-def _mixing_rate(trace):
-    """Standalone diagnostic used by the focused reflection check."""
-    if len(trace) < 32:
-        return 0.0
-    features = _features(trace, *_reference(trace))
-    movement = np.stack(
-        [
-            np.mean(np.square(features[lag:] - features[:-lag]), axis=(0, 1))
-            / (2 * lag)
-            for lag in (1, 4, 16)
-        ]
-    )
-    return _rate(movement, features.var(axis=(0, 1)))
-
-
-def _combine_moments(count, mean, m2, samples):
-    """Merge window rewards without counting shared chains as replicates."""
-    batch_mean = np.mean(samples)
-    batch_count = len(samples)
-    total = count + batch_count
-    delta = batch_mean - mean
-    return (
-        total,
-        mean + delta * batch_count / total,
-        m2 + np.sum(np.square(samples - batch_mean))
-        + delta * delta * count * batch_count / total,
     )
 
 
@@ -230,21 +200,18 @@ def _ordinary_moments(observations, shape):
     return count, mean, m2
 
 
-def _dynamic_uncertainty(observations, shape, now, *, predictive=False):
-    """Fit past-only drift and return latent-current or future-reward t scales.
+def _dynamic_uncertainty(observations, shape, now):
+    """Fit past-only drift and return current reward locations and t scales.
 
-    Never-observed cells retain v5's separate pooled prediction heuristic.
-    Before residual variance is identifiable the complete v5 rule is retained.
+    Never-observed cells use the pooled prediction heuristic. Before residual
+    variance is identifiable, use stationary reward uncertainty.
     """
     observations = list(observations)
     counts, means, m2 = _ordinary_moments(observations, shape)
     location, scale, degrees, stationary_prior = _reward_uncertainty(counts, means, m2)
-    if predictive:
-        scale *= np.sqrt(1.0 + counts)
     if stationary_prior is None:
         return dict(location=location, scale=scale, df=degrees, prior=None, drift=0.0,
-                    counts=counts,
-                    stationary_loss=None, fitted_loss=None)
+                    counts=counts, historical_mean=means)
     candidates = {}
 
     def evaluate(drift):
@@ -256,19 +223,17 @@ def _dynamic_uncertainty(observations, shape, now, *, predictive=False):
             candidates[key] = (loss, state, prior)
         return candidates[key][0]
 
-    stationary_loss = evaluate(0.0)
+    evaluate(0.0)
     evaluate(1.0)
     fit = minimize_scalar(evaluate, bounds=(0.0, 1.0), method="bounded")
     if fit.success:
         evaluate(fit.x)
     drift = min(candidates, key=lambda value: candidates[value][0])
-    loss, state, prior = candidates[drift]
+    _, state, prior = candidates[drift]
     observed = counts > 0
     if np.any(now < state["last"][observed]):
         raise ValueError("Prediction time precedes an observation")
     predicted_variance = state["variance"] + drift * (now - state["last"])
-    if predictive:
-        predicted_variance += 1.0 - drift
     location[observed] = state["location"][observed]
     if np.isinf(prior[0]):
         scale[observed] = np.sqrt(predicted_variance[observed] * prior[1])
@@ -279,8 +244,7 @@ def _dynamic_uncertainty(observations, shape, now, *, predictive=False):
                            / degrees[observed])
         scale[observed] = np.sqrt(predicted_variance[observed] * posterior_scale)
     return dict(location=location, scale=scale, df=degrees, prior=prior, drift=drift,
-                counts=counts,
-                stationary_loss=stationary_loss, fitted_loss=loss)
+                counts=counts, historical_mean=means)
 
 
 class LocalController:
@@ -305,8 +269,7 @@ class LocalController:
             self.terms.append(dict(
                 choices=choices, methods=np.zeros(term.levels, dtype=int),
                 visits=np.zeros(shape, dtype=int), scores=np.zeros(shape),
-                reward_count=np.zeros(shape, dtype=int), reward_mean=np.zeros(shape),
-                reward_m2=np.zeros(shape), uncertainty=np.zeros(shape),
+                uncertainty=np.zeros(shape),
                 probabilities=probabilities, rows=np.zeros(term.levels),
                 mh_updates=np.zeros(term.levels, dtype=int), trace=[],
                 centers=None, choleskies=None,
@@ -377,7 +340,7 @@ class LocalController:
             record["choleskies"] = np.stack([x[1] for x in references])
         count = self.sweeps * self.chains
         window_rewards = []
-        for level, arm in enumerate(record["methods"]):
+        for level in range(term.levels):
             features = _features(traces[:, :, level], record["centers"][level], record["choleskies"][level])
             if first_window:
                 # Scalar reward histories cannot be rescored after changing
@@ -393,38 +356,29 @@ class LocalController:
                 np.log(max(_rate(movement[:, chain], variance) / rows_per_step, 1e-12))
                 for chain in range(self.chains)
             ])
-            n, mean, m2 = _combine_moments(
-                record["reward_count"][level, arm], record["reward_mean"][level, arm],
-                # Chains share the learning conditions. Average within a
-                # window, then estimate uncertainty between window averages.
-                record["reward_m2"][level, arm], np.asarray([rewards.mean()]),
-            )
-            record["reward_count"][level, arm] = n
-            record["reward_mean"][level, arm] = mean
-            record["reward_m2"][level, arm] = m2
+            # Shared-chain rewards contribute one observation per window.
             window_rewards.append(float(rewards.mean()))
-            record["visits"][level, arm] += 1
-            record["scores"][level, arm] = np.exp(mean)
 
         record["reward_observations"].append((
             float(self.completed_windows), record["methods"].copy(), np.asarray(window_rewards)))
 
     def _allocation(self, record):
-        counts, means, m2 = (record[key] for key in ("reward_count", "reward_mean", "reward_m2"))
-        n = int(counts.sum())
+        shape = record["visits"].shape
         arms = len(record["choices"])
-        if not n:
-            return np.full(counts.shape, 1.0 / arms)
-        fitted = _dynamic_uncertainty(record["reward_observations"], counts.shape,
+        if not record["reward_observations"]:
+            return np.full(shape, 1.0 / arms)
+        fitted = _dynamic_uncertainty(record["reward_observations"], shape,
                                       float(self.completed_windows))
         locations, errors, degrees, prior = (fitted[key] for key in ("location", "scale", "df", "prior"))
+        record["visits"] = fitted["counts"]
+        record["scores"] = np.where(fitted["counts"], np.exp(fitted["historical_mean"]), 0.0)
         record["drift"] = fitted["drift"]
         record["current_scores"] = np.exp(locations)
         record["uncertainty"] = errors
         record["variance_prior"] = (None if prior is None else dict(
             degrees=None if np.isinf(prior[0]) else prior[0], scale=prior[1]))
         # Numerical integration resolution only; no temperature or reward power.
-        standardized = self.rng.normal(size=(256, *counts.shape))
+        standardized = self.rng.normal(size=(256, *shape))
         finite = np.isfinite(degrees)
         # Quantile coupling preserves the controller's RNG draw schedule.
         probabilities = np.clip(ndtr(standardized[:, finite]),
@@ -435,7 +389,7 @@ class LocalController:
         winners = np.argmax(np.where(ties, self.rng.random(simulated.shape), -1.0), axis=-1)
         probabilities = np.stack([
             np.bincount(winners[:, level], minlength=arms) / len(winners)
-            for level in range(len(counts))
+            for level in range(shape[0])
         ])
         exploration = 1.0 / (1.0 + self.completed_windows)
         return (1.0 - exploration) * probabilities + exploration / arms

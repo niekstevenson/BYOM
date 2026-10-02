@@ -1,12 +1,38 @@
 #include <byom/scorer.hpp>
+#include <byom/parallel.hpp>
+#include <atomic>
 
 namespace byom {
-Scorer::Scorer(const Model &m, std::vector<Likelihood> callbacks)
-    : model(m), evaluators(std::move(callbacks)) {
+Scorer::Scorer(const Model &m, std::vector<Likelihood> callbacks, int cores, int worker_offset)
+    : model(m), evaluators(std::move(callbacks)), cores_(cores), worker_offset_(worker_offset) {
     for (const auto &factor : model.factors)
         if (factor.evaluator < 0 || factor.evaluator >= static_cast<int>(evaluators.size()) ||
             !evaluators[factor.evaluator])
             throw std::invalid_argument("factor requires a valid likelihood evaluator");
+}
+void Scorer::prepare(int cores, int workers) {
+    cores_ = cores;
+    for (auto& likelihood : evaluators)
+        if (likelihood.prepare) likelihood.prepare(workers ? workers : cores);
+}
+void Scorer::collect(Scorer& other) {
+    cost += other.cost;
+    other.cost = {};
+    for (auto pair : {std::pair<CostMap*, CostMap*>{&factor_cost, &other.factor_cost},
+                      {&stage_cost, &other.stage_cost}, {&kernel_cost, &other.kernel_cost},
+                      {&evaluator_cost, &other.evaluator_cost}})
+        for (auto& entry : *pair.second) {
+            (*pair.first)[entry.first] += entry.second;
+            entry.second = {};
+        }
+}
+
+void Scorer::charge(int f, const Cost& used, const std::string& kernel, const std::string& stage) {
+    cost += used;
+    factor_cost[model.factors[f].name] += used;
+    stage_cost[stage] += used;
+    kernel_cost[kernel] += used;
+    evaluator_cost[std::to_string(model.factors[f].evaluator)] += used;
 }
 
 Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::string &stage) {
@@ -14,6 +40,37 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
         return Vec(0);
     const auto &factor = model.factors[f];
     const auto &evaluator = evaluators[factor.evaluator];
+    if (worker_offset_ >= 0 && cores_ > 1 && rows.rows() > 1) {
+        const int count = std::min(cores_, int(rows.rows()));
+        Vec result(rows.rows());
+        std::vector<Cost> costs(count);
+        auto record = [&] {
+            Cost total;
+            for (const auto& used : costs) total += used;
+            charge(f, total, kernel, stage);
+        };
+        try {
+            parallel_for(cores_, count, [&](int worker) {
+                const int begin = rows.rows() * worker / count, end = rows.rows() * (worker + 1) / count;
+                auto& used = costs[worker];
+                used.factor_rows = end - begin;
+                used.observation_rows = used.factor_rows * factor.observations;
+                used.physical_callbacks = used.logical_factor_calls = 1;
+                used.same_factor_grouped_rows = end - begin > 1 ? end - begin : 0;
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    result.segment(begin, end - begin) = evaluator.evaluate_worker(
+                        factor.data_index, rows.middleRows(begin, end - begin), worker_offset_ + worker);
+                } catch (...) {
+                    used.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                    throw;
+                }
+                used.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            });
+        } catch (...) { record(); throw; }
+        record();
+        return result;
+    }
     Cost used;
     used.factor_rows = rows.rows();
     used.observation_rows = rows.rows() * factor.observations;
@@ -23,20 +80,91 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
     auto charge = [&]() {
         used.callback_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        cost += used;
-        factor_cost[factor.name] += used;
-        stage_cost[stage] += used;
-        kernel_cost[kernel] += used;
-        evaluator_cost[std::to_string(factor.evaluator)] += used;
+        this->charge(f, used, kernel, stage);
     };
     Vec result;
     try {
-        result = evaluator(factor.data_index, rows);
+        result = worker_offset_ >= 0 ? evaluator.evaluate_worker(factor.data_index, rows, worker_offset_)
+                                    : evaluator(factor.data_index, rows);
     } catch (...) {
         charge();
         throw;
     }
     charge();
+    return result;
+}
+Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
+                         const std::vector<Mat>& proposed, const std::vector<int>& chains,
+                         const std::string& kernel, const std::string& stage) {
+    const int F = factors.size(), P = model.response_count();
+    Mat result(state.chains(), F);
+    std::vector<std::vector<int>> selected(F);
+    std::vector<Mat> rows(F);
+    std::vector<Vec> values(F);
+    std::vector<Cost> used(F);
+    std::vector<int> native;
+    for (int j = 0; j < F; ++j) {
+        const int f = factors[j];
+        result.col(j) = state.loglik.col(f);
+        for (int c : chains)
+            if ((proposed[j].row(c).array() != state.predictors[f].row(c).array()).any())
+                selected[j].push_back(c);
+        if (selected[j].empty()) continue;
+        rows[j].resize(selected[j].size(), P);
+        for (int r = 0; r < rows[j].rows(); ++r)
+            rows[j].row(r) = proposed[j].row(selected[j][r]);
+        if (cores_ > 1 && F > 1 && evaluators[model.factors[f].evaluator].evaluate_worker)
+            native.push_back(j);
+        else
+            values[j] = score(f, rows[j], kernel, stage);
+    }
+    auto record = [&] {
+        for (int j : native)
+            if (used[j].physical_callbacks) charge(factors[j], used[j], kernel, stage);
+    };
+    try {
+        const int workers = std::min(cores_, int(native.size()));
+        std::atomic<int> next{0};
+        parallel_for(cores_, workers, [&](int worker) {
+            for (int task = next.fetch_add(1, std::memory_order_relaxed);
+                 task < int(native.size()); task = next.fetch_add(1, std::memory_order_relaxed)) {
+                const int j = native[task];
+                const auto& factor = model.factors[factors[j]];
+                auto& count = used[j];
+                count.factor_rows = rows[j].rows();
+                count.observation_rows = count.factor_rows * factor.observations;
+                count.physical_callbacks = count.logical_factor_calls = 1;
+                count.same_factor_grouped_rows = rows[j].rows() > 1 ? rows[j].rows() : 0;
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    values[j] = evaluators[factor.evaluator].evaluate_worker(factor.data_index, rows[j], std::max(0, worker_offset_) + worker);
+                } catch (...) {
+                    count.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                    throw;
+                }
+                count.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            }
+        });
+    } catch (...) {
+        record();
+        throw;
+    }
+    record();
+    for (int j = 0; j < F; ++j) {
+        if (selected[j].empty()) continue;
+        const int f = factors[j];
+        if (observer) {
+            Mat old(selected[j].size(), P);
+            Vec previous(selected[j].size());
+            for (int r = 0; r < old.rows(); ++r) {
+                old.row(r) = state.predictors[f].row(selected[j][r]);
+                previous[r] = state.loglik(selected[j][r], f);
+            }
+            observer(f, old, rows[j], previous, values[j]);
+        }
+        for (int r = 0; r < int(selected[j].size()); ++r)
+            result(selected[j][r], j) = values[j][r];
+    }
     return result;
 }
 Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs,

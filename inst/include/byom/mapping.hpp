@@ -19,7 +19,7 @@ struct LinkTransform {
 };
 
 struct MappingScratch {
-    Mat channels;
+    // Executor buffers may be compact. Custom stages use named inputs and matrices.
     std::vector<Mat> inputs, outputs;
     std::unordered_map<std::string, Mat> matrices;
     void reset() { matrices.clear(); }
@@ -51,17 +51,25 @@ public:
     // Recompile after editing declarations; providers capture prepared plans as const.
     void compile();
     void prepare(MappingScratch& scratch) const;
+    // Rows guaranteed to have identical output values, for provider preparation.
+    std::vector<std::vector<int>> output_groups(int column) const;
     // Prepared native providers guarantee dimensions; output is column-major.
     void evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const;
     Mat evaluate(const Vec& coefficients) const;
     std::vector<Mat> evaluate_batch(const Mat& coefficients) const;
 
 private:
-    struct BoundOperation {
-        std::vector<int> inputs, outputs;
+    struct Channel {
+        enum class Source { Coefficient, Data, Operation };
+        Source source;
+        int column, operation = 0;
     };
-    int channel_count_ = 0;
-    std::vector<int> coefficient_indices_, data_indices_, output_indices_;
+    struct BoundOperation {
+        std::vector<Channel> inputs;
+        std::vector<int> representatives, row_index;
+        MappingFunction apply;
+    };
+    std::vector<Channel> outputs_;
     std::vector<BoundOperation> bound_;
 };
 

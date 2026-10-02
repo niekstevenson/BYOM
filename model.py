@@ -10,9 +10,8 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.linalg import solve_triangular
 from scipy.special import gammaln, multigammaln
-from scipy.stats import invwishart
 
-from .covariance import pack_covariance, unpack_covariance
+from .covariance import unpack_covariance
 
 Array = NDArray[np.float64]
 
@@ -139,7 +138,7 @@ class HuangWandModel:
 
 
 class GaussianHierarchy:
-    """Pack and unpack ``theta = [mu, log(tau), partial-correlation eta]``."""
+    """Decode ``theta = [mu, log(tau), partial-correlation eta]`` for diagnostics."""
 
     def __init__(self, dimension: int):
         self.dimension = int(dimension)
@@ -153,35 +152,6 @@ class GaussianHierarchy:
         cholesky = unpack_covariance(theta[d:], d)
         return theta[:d], np.exp(theta[d : 2 * d]), cholesky
 
-    def pack(self, mean: Array, covariance: Array) -> Array:
-        mean = np.asarray(mean, dtype=float)
-        covariance = np.asarray(covariance, dtype=float)
-        d = self.dimension
-        scale = np.sqrt(np.diag(covariance))
-        correlation = covariance / scale[:, None] / scale[None, :]
-        correlation = 0.5 * (correlation + correlation.T)
-        np.fill_diagonal(correlation, 1.0)
-        cholesky = np.linalg.cholesky(correlation)
-        eta: list[float] = []
-        for row in range(1, d):
-            remainder = 1.0
-            for column in range(row):
-                partial = np.clip(
-                    cholesky[row, column] / remainder,
-                    np.nextafter(-1.0, 0.0),
-                    np.nextafter(1.0, 0.0),
-                )
-                eta.append(float(np.arctanh(partial)))
-                remainder *= np.sqrt(1.0 - partial * partial)
-        return np.concatenate((mean, np.log(scale), np.asarray(eta)))
-
-    def pack_cholesky(self, mean: Array, cholesky: Array) -> Array:
-        """Pack a covariance factor without forming its ill-conditioned Gram."""
-        mean = np.asarray(mean, dtype=float)
-        if not np.all(np.isfinite(mean)):
-            raise ValueError("covariance factor is outside the packed coordinates")
-        return np.concatenate((mean, pack_covariance(cholesky)))
-
     def covariance(self, theta: Array) -> Array:
         _, _, cholesky = self.unpack(theta)
         return cholesky @ cholesky.T
@@ -191,10 +161,6 @@ class GaussianHierarchy:
         covariance = cholesky @ cholesky.T
         return covariance / scale[:, None] / scale[None, :]
 
-    def sample(self, rng: np.random.Generator, theta: Array, size: int) -> Array:
-        mean, _, cholesky = self.unpack(theta)
-        return mean + rng.normal(size=(size, self.dimension)) @ cholesky.T
-
     def standardize(self, theta: Array, values: Array) -> Array:
         mean, _, cholesky = self.unpack(theta)
         return solve_triangular(
@@ -203,14 +169,6 @@ class GaussianHierarchy:
             lower=True,
             check_finite=False,
         ).T
-
-    def from_standardized(self, theta: Array, values: Array) -> Array:
-        mean, _, cholesky = self.unpack(theta)
-        return mean + np.asarray(values) @ cholesky.T
-
-    def natural_row(self, row: int) -> tuple[int, ...]:
-        start = 2 * self.dimension + row * (row - 1) // 2
-        return (row, self.dimension + row, *range(start, start + row))
 
 
 class HuangWandPrior:
@@ -222,42 +180,6 @@ class HuangWandPrior:
         self.mean_cholesky = model.mean_prior_cholesky
         self.partial_columns = model._partial_columns
         self.constant = model._huang_wand_constant
-
-    def sample(self, rng: np.random.Generator, size: int) -> Array:
-        """Draw packed hierarchy rows from the normalized Huang--Wand prior.
-
-        Sampling uses the defining auxiliary representation
-
-        ``a_j ~ InvGamma(1/2, A_j^-2)`` and
-        ``Sigma | a ~ InvWishart(nu + d - 1, 2 nu diag(a^-1))``.
-
-        The auxiliaries are discarded after packing ``(mu, Sigma)`` into the
-        marginal ``theta`` coordinates used by :meth:`logpdf`.
-        """
-
-        count = int(size)
-        output = np.empty((count, self.model.global_dimension))
-        d = self.model.local_dimension
-        nu = self.model.huang_wand_df
-        covariance_degrees = nu + d - 1.0
-        auxiliary_gamma_scale = np.square(self.model.huang_wand_scale)
-        for row in range(count):
-            auxiliary = 1.0 / rng.gamma(
-                shape=0.5,
-                scale=auxiliary_gamma_scale,
-            )
-            covariance = np.asarray(
-                invwishart.rvs(
-                    df=covariance_degrees,
-                    scale=np.diag(2.0 * nu / auxiliary),
-                    random_state=rng,
-                ),
-                dtype=float,
-            ).reshape(d, d)
-            covariance = 0.5 * (covariance + covariance.T)
-            mean = self.model.mean_prior_mean + self.mean_cholesky @ rng.normal(size=d)
-            output[row] = self.geometry.pack(mean, covariance)
-        return frozen(output)
 
     def logpdf(self, theta: Array) -> float:
         theta = np.asarray(theta, dtype=float)

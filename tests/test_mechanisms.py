@@ -12,7 +12,7 @@ from LMM import graph_sampler
 from LMM.graph_checkpoint import load_record, record_digest
 from LMM.graph_guidance import GuideController
 from LMM.graph_quadratic import QuadraticGuide
-from LMM.graph_selection import _mixing_rate
+from LMM.graph_selection import LocalController
 from LMM.tests.helpers import model_and_calls
 
 
@@ -53,12 +53,25 @@ class MechanismTests(unittest.TestCase):
         self.assertTrue(np.all(controller._pairs(0)[0][:, 0, 0] > 0.0))
 
     def test_reflections_do_not_win_through_large_jumps(self):
+        def window_reward(trace):
+            sweeps, chains, dimension = trace.shape
+            term = SimpleNamespace(name="group", dimension=dimension, levels=1,
+                                   design=np.eye(dimension)[None], level_factors=((0,),))
+            controller = LocalController(SimpleNamespace(terms=(term,)), chains, seed=73)
+            controller.sweeps = sweeps
+            controller.completed_windows = 1
+            record = controller.terms[0]
+            record["trace"] = list(trace[:, :, None, :])
+            record["rows"].fill(sweeps * chains)
+            controller._score_window(term, record)
+            return np.exp(record["reward_observations"][-1][2][0])
+
         rng = np.random.default_rng(73)
         independent = rng.normal(size=(64, 4, 3))
         reflected = np.repeat(independent[:1], 64, axis=0)
         reflected[1::2] *= -1
-        self.assertGreater(_mixing_rate(independent), 0.05)
-        self.assertLess(_mixing_rate(reflected), 1e-8)
+        self.assertGreater(window_reward(independent), 0.05)
+        self.assertLess(window_reward(reflected), 1e-8)
 
     def test_controller_checkpoint_midwindow_and_rows(self):
         model, calls, _ = model_and_calls()
@@ -66,7 +79,7 @@ class MechanismTests(unittest.TestCase):
             chains=2,
             warmup=144,
             population_sweeps=0,
-            adapt_mechanisms="warmup",
+            adaptation="warmup",
             workers=1,
             seed=39,
             checkpoint_every=32,
@@ -116,7 +129,7 @@ class MechanismTests(unittest.TestCase):
     def test_online_continuation_keeps_learning_after_retention_starts(self):
         model, calls, _ = model_and_calls()
         settings = dict(chains=2, warmup=80, population_sweeps=0,
-                        adapt_mechanisms=True, workers=1, seed=39,
+                        adaptation="online", workers=1, seed=39,
                         checkpoint_every=16)
         with tempfile.TemporaryDirectory() as folder:
             full, split = Path(folder) / "full.npz", Path(folder) / "split.npz"

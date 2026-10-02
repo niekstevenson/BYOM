@@ -1,4 +1,5 @@
 #include <byom/sampler.hpp>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -18,6 +19,9 @@ Vec gaussian_likelihood(int factor, const Mat &rows) {
     Mat residual = rows.rowwise() - y.transpose();
     return (-.5 * (4 * residual.col(0).array().square() + 9 * residual.col(1).array().square()))
         .matrix();
+}
+Vec gaussian_worker(int factor, const Mat& rows, int) {
+    return gaussian_likelihood(factor, rows);
 }
 Model gaussian_model(bool crossed) {
     Model m;
@@ -120,12 +124,12 @@ void mathematical_boundaries() {
 void transition_and_cost() {
     Model m = gaussian_model(true);
     std::uint64_t paid = 0, callbacks = 0, observations = 0;
-    Scorer scorer(m, {[&](int factor, const Mat &rows) {
+    Scorer scorer(m, {{[&](int factor, const Mat &rows) {
                       paid += rows.rows();
                       ++callbacks;
                       observations += (factor + 1) * rows.rows();
                       return gaussian_likelihood(factor, rows);
-                  }});
+                  }, {}}});
     std::vector<RNG> rngs;
     for (int c = 0; c < 4; ++c)
         rngs.emplace_back(99 + c);
@@ -134,7 +138,7 @@ void transition_and_cost() {
     auto cached = state.predictors;
     Mat oldll = state.loglik;
     auto before = scorer.cost.factor_rows;
-    structural_updates(m, state, rngs);
+    gibbs_sweeps(m, state, rngs, 1, true, 8);
     require(scorer.cost.factor_rows == before, "structural move spent likelihood rows");
     require(exact(oldll, state.loglik), "structural move altered likelihood cache");
     for (int f = 0; f < m.factor_count(); ++f)
@@ -172,23 +176,23 @@ void transition_and_cost() {
     require(exact(updated, expected), "partial proposal lost cached or updated likelihoods");
     scorer.observer = {};
     Guide guide = fit_quadratic(scorer, state, 2);
-    fixed_update(m, scorer, state, rngs, 0, .5, guide, "probe");
+    fixed_update(m, scorer, state, rngs, 0, .5, FixedGuide(m.fixed[0], guide), "probe");
     check_cache(m, state);
     for (int term = 0; term < 2; ++term) {
         auto mh = collapsed_update(m, scorer, state, rngs, term, Vec::Constant(2, .5), {0, 0},
-                                   guide, "probe");
+                                   guide, guide, "probe");
         check_cache(m, state);
         auto slice = collapsed_update(m, scorer, state, rngs, term, Vec::Constant(2, .5), {1, 2},
-                                      guide, "probe");
+                                      guide, guide, "probe");
         require((slice.accepted.array() == 1).all(), "slice endpoint was not accepted");
         check_cache(m, state);
-        scalar_transport(m, scorer, state, rngs, term, guide, Vec(), "probe");
+        scalar_transport(m, scorer, state, rngs, term, transport_geometry(m.terms[term], guide), Vec(), "probe");
         check_cache(m, state);
-        hamiltonian_transport(m, scorer, state, rngs, term, guide, .05, "probe");
+        hamiltonian_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), .05, "probe");
         check_cache(m, state);
         State incumbent = state;
         auto paid_before = scorer.cost.factor_rows;
-        auto invalid = hamiltonian_transport(m, scorer, state, rngs, term, guide, 1e100, "probe");
+        auto invalid = hamiltonian_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), 1e100, "probe");
         require((invalid.invalid.array() == 1).all(), "invalid trajectory was not rejected");
         require(scorer.cost.factor_rows == paid_before, "invalid trajectory spent likelihood rows");
         require(exact(state.effects, incumbent.effects) &&
@@ -204,9 +208,63 @@ void transition_and_cost() {
             "same-factor batching lost");
     require(density_components(m, state).allFinite(), "target density invalid");
 }
+void parallel_panel() {
+    Model m = gaussian_model(true);
+    for (auto& factor : m.factors) factor.data_index = 0;
+    std::atomic<int> active[8]{};
+    std::atomic<uint64_t> paid{0};
+    bool fail = false;
+    Scorer scorer(m, {{gaussian_likelihood, {}, [&](int f, const Mat& rows, int worker) {
+        require(active[worker].fetch_add(1) == 0, "native worker scratch overlaps");
+        paid += rows.rows();
+        Vec values = gaussian_likelihood(f, rows);
+        active[worker]--;
+        if (fail) throw std::runtime_error("injected native failure");
+        return values;
+    }}});
+    scorer.prepare(8);
+    State state;
+    state.fixed = Mat::Zero(4, m.fixed_dimension);
+    state.predictors.assign(4, Mat::Zero(4, 2));
+    state.loglik = scorer.panel(state.predictors, "initial", "probe");
+    auto proposed = state.predictors;
+    proposed[0](1, 0) = .2;
+    proposed[1].setConstant(.1);
+    proposed[3](3, 1) = -.4;
+    std::vector<int> observed;
+    scorer.observer = [&](int f, const Mat&, const Mat& rows, const Vec&, const Vec& values) {
+        observed.push_back(f);
+        require(exact(values, gaussian_likelihood(0, rows)), "parallel observer values differ");
+    };
+    auto before = scorer.cost;
+    Mat actual = scorer.changed_panel({3, 0, 2, 1}, state,
+        {proposed[3], proposed[0], proposed[2], proposed[1]}, {1, 3}, "parallel", "probe");
+    require(observed == std::vector<int>({3, 0, 1}), "parallel observer order changed");
+    require(paid == 4 && scorer.cost.factor_rows - before.factor_rows == 4 &&
+            scorer.cost.physical_callbacks - before.physical_callbacks == 3,
+            "parallel rows or callbacks miscounted");
+    for (int j = 0; j < 4; ++j) {
+        int f = std::vector<int>{3, 0, 2, 1}[j];
+        Vec expected = gaussian_likelihood(0, proposed[f]);
+        for (int c = 0; c < 4; ++c)
+            require(actual(c, j) == ((c == 1 || c == 3) ? expected[c] : state.loglik(c, f)),
+                    "parallel proposal lost cached or changed rows");
+    }
+    fail = true;
+    paid = 0;
+    before = scorer.cost;
+    bool caught = false;
+    try {
+        scorer.changed_panel({0, 1, 2, 3}, state, proposed, {1, 3}, "failure", "probe");
+    } catch (const std::runtime_error& error) {
+        caught = std::string(error.what()) == "injected native failure";
+    }
+    require(caught && paid > 0 && scorer.cost.factor_rows - before.factor_rows == paid,
+            "failed native callbacks were not charged");
+}
 void analytic_posterior() {
     Model m = gaussian_model(false);
-    Scorer scorer(m, {gaussian_likelihood});
+    Scorer scorer(m, {{gaussian_likelihood, {}}});
     SamplerOptions o;
     o.population_sweeps = 0;
     o.warmup = 100;
@@ -231,9 +289,10 @@ void analytic_posterior() {
             "Gaussian posterior variance discrepancy");
     check_cache(m, run.state);
 }
-void checkpoint_continuation() {
+void checkpoint_continuation(bool collapsed) {
     Model m = gaussian_model(true);
     SamplerOptions o;
+    o.collapse_covariance = collapsed;
     o.population_sweeps = 2;
     o.warmup = 70;
     o.iterations = 70;
@@ -241,13 +300,13 @@ void checkpoint_continuation() {
     o.seed = 733;
     o.online = true;
     o.store_predictors = true;
-    Scorer baseline_scorer(m, {gaussian_likelihood});
+    Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);
     auto path = std::filesystem::temp_directory_path() / "byom-native-sampler-checkpoint.bin";
     std::filesystem::remove(path);
     o.checkpoint = path.string();
     for (const std::string stage : {"construction", "warmup", "production"}) {
-        Scorer scorer(m, {gaussian_likelihood});
+        Scorer scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
         bool interrupted = false;
         try {
             sample_mcmc(m, scorer, o, [&](const std::string &current, int sweep) {
@@ -261,8 +320,9 @@ void checkpoint_continuation() {
         }
         require(interrupted, "checkpoint interruption not reached");
         o.resume = true;
+        o.cores = stage == "construction" ? 2 : 8;
     }
-    Scorer resumed_scorer(m, {gaussian_likelihood});
+    Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto resumed = sample_mcmc(m, resumed_scorer, o);
     require(baseline.draws.fixed.size() == resumed.draws.fixed.size(), "resume draw count differs");
     for (size_t i = 0; i < baseline.draws.fixed.size(); ++i) {
@@ -290,33 +350,36 @@ void checkpoint_continuation() {
     o.population_sweeps = 0;
     o.warmup = 4;
     o.iterations = 4;
-    Scorer frozen_scorer(m, {gaussian_likelihood});
+    Scorer frozen_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto frozen = sample_mcmc(m, frozen_scorer, o);
     check_cache(m, frozen.state);
 }
-void failed_transition_checkpoint() {
+void failed_transition_checkpoint(bool collapsed) {
     Model m = gaussian_model(true);
     SamplerOptions o;
+    o.collapse_covariance = collapsed;
     o.population_sweeps = 0;
     o.warmup = 3;
     o.iterations = 3;
     o.chains = 3;
+    o.cores = 8;
     o.seed = 419;
     o.checkpoint_every = 1;
-    Scorer baseline_scorer(m, {gaussian_likelihood});
+    Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);
     auto path = std::filesystem::temp_directory_path() / "byom-failed-transition-checkpoint.bin";
     std::filesystem::remove(path);
     o.checkpoint = path.string();
     std::string saved;
     bool fail = false, interrupted = false;
-    std::uint64_t actual_rows = 0;
-    Scorer scorer(m, {[&](int factor, const Mat &rows) {
-                      actual_rows += rows.rows();
-                      if (fail)
-                          throw std::runtime_error("injected likelihood failure");
-                      return gaussian_likelihood(factor, rows);
-                  }});
+    std::atomic<uint64_t> actual_rows{0};
+    auto evaluate = [&](int factor, const Mat &rows) {
+        actual_rows += rows.rows();
+        if (fail)
+            throw std::runtime_error("injected likelihood failure");
+        return gaussian_likelihood(factor, rows);
+    };
+    Scorer scorer(m, {{evaluate, {}, [&](int f, const Mat& rows, int) { return evaluate(f, rows); }}});
     try {
         sample_mcmc(m, scorer, o, [&](const std::string &stage, int sweep) {
             if (stage == "warmup" && sweep == 1) {
@@ -340,7 +403,7 @@ void failed_transition_checkpoint() {
     require(!saved.empty() && saved == bytes.str(),
             "partial transition overwrote valid checkpoint");
     o.resume = true;
-    Scorer resumed_scorer(m, {gaussian_likelihood});
+    Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto resumed = sample_mcmc(m, resumed_scorer, o);
     for (size_t i = 0; i < baseline.draws.fixed.size(); ++i)
         require(exact(baseline.draws.fixed[i], resumed.draws.fixed[i]) &&
@@ -354,9 +417,12 @@ int main() {
     try {
         mathematical_boundaries();
         transition_and_cost();
+        parallel_panel();
         analytic_posterior();
-        checkpoint_continuation();
-        failed_transition_checkpoint();
+        for (bool collapsed : {true, false}) {
+            checkpoint_continuation(collapsed);
+            failed_transition_checkpoint(collapsed);
+        }
         std::cout << "sampler mathematical boundaries, caches, costs and continuation passed\n";
         return 0;
     } catch (const std::exception &e) {

@@ -45,15 +45,19 @@ void evaluate_mapping(const byom::MappingPlan *plan, const byom::Vec &coefficien
     plan->evaluate_into(coefficients, scratch, output);
 }
 void destroy_mapping(byom::MappingPlan *plan) { delete plan; }
+std::vector<std::vector<int>> mapping_output_groups(const byom::MappingPlan *plan, int column) {
+    return plan->output_groups(column);
+}
 const byom::MappingAPI *native_mapping_api() {
-    static const byom::MappingAPI api{create_mapping, prepare_mapping, evaluate_mapping, destroy_mapping};
+    static const byom::MappingAPI api{create_mapping, prepare_mapping, evaluate_mapping,
+                                    destroy_mapping, mapping_output_groups};
     return &api;
 }
 } // namespace
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_2", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]

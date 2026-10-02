@@ -10,7 +10,7 @@ dependency on EMC2, AccumulatR, Python or the repository's other samplers.
 
 ## Install and run
 
-From `LMM/`, with R, a C++17 compiler, Rcpp, RcppEigen and BH installed:
+From `LMM/`, with R, a C++17 compiler, Rcpp, RcppEigen, RcppParallel and BH installed:
 
 ```sh
 R CMD INSTALL .
@@ -34,14 +34,32 @@ diagnostics(fit)
 
 One data row identifies one likelihood factor. A custom factor can represent a
 participant's entire trial history; it need not be a single observation.
+Pass `cores = 8` to `sample_mcmc()` for native parallel execution. With worker-capable
+likelihoods, chains run independently through each sweep; spare workers parallelize
+candidate batches and global likelihood panels within a chain. Chains exchange
+adaptation information once per sweep, in deterministic proposal order. Construction
+and guide fitting use the same total worker limit. Serial/R callbacks remain on the
+calling thread. No separate parallelism options are needed.
+
+`local_update = "conditional"` holds population covariance fixed while updating
+participants in parallel, then redraws covariance. For crossed models, levels
+within each term run together; terms update in sequence. It supplements these
+sweeps with a collapsed sweep every 32 iterations and four likelihood-free
+population/effect/covariance updates per iteration to reduce conditioning dependence.
+The default, `local_update = "collapsed"`, integrates covariance
+out and updates levels sequentially. Both use the same likelihood-corrected
+proposals and controller. See [BENCHMARKS.md](BENCHMARKS.md) for the measured trade-off.
 
 ## Native model and design construction
 
 The C++ compiler supports `1`, `0`/`-1`, additive terms, `:`, `*`, correlated
 `(1 + x | participant)` terms, independent `||` terms, and `/` nesting. Factors
-use declared level ordering and numerical contrasts. `design_matrix()` returns
-the matrix and its column names. Covariate transformations must be supplied as data columns. The
-compiler does not evaluate arbitrary R expressions.
+use declared level ordering and numerical contrasts. In `byom_model()`, covariate
+transformations must be supplied as data columns; the native mixed-model compiler
+does not evaluate arbitrary R expressions.
+`design_matrix()` uses R's standard formula and contrast machinery once during
+setup and returns the numerical matrix and its column names. It supports transformed
+covariates and interaction cell coding; sampling uses the compiled numerical designs.
 Parameter and covariate identifiers may contain dots, including names for future
 trend parameters such as `rate.alpha`.
 
@@ -72,6 +90,9 @@ Provider packages include `<byom/mapping_api.hpp>` and call the installed
 `R_GetCCallable` interface. They share BYOM's compiled mapping implementation;
 no source copying or R callback is needed. Mapping phases retain space for
 premap, pretransform and posttransform operations.
+Built-in designs and links evaluate each distinct condition value once, then
+expand into the provider's trial layout. Custom operations receive full ordered
+trial rows; equivalence is compiled once from the declared mapping.
 
 `new_individuals(fit, seed)` keeps each joint population draw and generates new
 Gaussian random levels at the existing design profiles and sharing identities.
@@ -79,10 +100,25 @@ It evaluates no likelihood and does not copy a fitted likelihood cache.
 
 ## Bring a compiled likelihood
 
-A native provider supplies `byom::Likelihood`: a callback receiving a zero-based
+A native provider supplies `byom::Likelihood`: `evaluate` receives a zero-based
 data index and a matrix of complete candidate predictor rows, returning one log
-likelihood per row. It owns its prepared data. Values must be deterministic and
-unchanged by batching; negative infinity denotes zero likelihood.
+likelihood per row. Optional `prepare(workers)` runs once before scoring and allocates private
+worker buffers. This is scratch capacity, not a thread count: native chain
+execution reserves up to `cores` slots per concurrent chain so each can use
+spare threads from the shared pool. The sampler caps that pool at `cores`. The provider owns its prepared data. Values must
+be deterministic and unchanged by batching; negative infinity denotes zero likelihood.
+Providers can use `<byom/parallel.hpp>` to distribute independent candidate rows,
+with no R calls or shared mutable scratch inside workers. The complete same-factor
+batch remains one callback, and ordinary serial providers need only `evaluate`.
+An optional `evaluate_worker(data_index, rows, worker)` enables chain execution and
+within-chain likelihood parallelism. It runs the batch serially using private
+scratch for that worker (zero-based, less than the prepared capacity); it must
+not call R or launch nested work while holding that scratch.
+Each worker owns its buffers exclusively. Proposal observations are replayed in
+kernel, level, bracket, factor and chain order, preserving the shared adaptation
+stream. Every native chunk counts as a callback; smaller batches are the trade-off
+for fewer synchronization barriers.
+Native providers must be rebuilt when the likelihood interface version changes.
 
 [examples/custom_likelihood.cpp](examples/custom_likelihood.cpp) is a complete
 provider that can be compiled with `Rcpp::sourceCpp()` after installing BYOM:
@@ -251,7 +287,8 @@ Rscript tests/api.R
 Rscript tests/parameters.R
 ```
 
-CMake discovers Eigen and Boost headers from RcppEigen and BH; explicit
+CMake discovers Eigen and Boost headers from RcppEigen and BH, and links TBB
+from a system installation or RcppParallel. The core has no R runtime dependency. Explicit
 `EIGEN_INCLUDE_DIR` and `BOOST_INCLUDE_DIR` also work. The compiled numerical
 library and native example do not link R.
 

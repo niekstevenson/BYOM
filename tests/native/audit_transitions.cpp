@@ -172,21 +172,41 @@ int main() {
     chart.precisions.assign(2, Mat::Constant(1, 1, 4.));
     Guide guide;
     guide.components = {chart};
-    Scorer scorer(m, {likelihood});
+    Scorer scorer(m, {{likelihood, {}}});
     State next = start;
     update_covariances(m, next, rngs);
     stationary_transition("covariance Gibbs", m, start, next);
-    for (int slice : {0, 1}) {
+    for (int method : {0, 1, 2}) {
         next = start;
-        collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {slice, slice}, guide,
+        auto before = scorer.cost.factor_rows;
+        collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {method, method}, guide, guide,
                          "audit");
-        stationary_transition(slice ? "collapsed slice" : "collapsed MH", m, start, next);
+        stationary_transition(method == 2 ? "collapsed iSIR" :
+                              method == 1 ? "collapsed slice" : "collapsed MH", m, start, next);
+        if (method == 2)
+            require(scorer.cost.factor_rows - before == 16 * start.chains(),
+                    "iSIR likelihood rows differ");
+    }
+    LevelExecutor levels(scorer, start.chains(), 1);
+    for (int method : {0, 1, 2}) {
+        next = start;
+        auto before = scorer.cost.factor_rows;
+        levels.update(next, rngs, 0, Vec::Constant(2, .7), {method, method}, guide, guide, "audit");
+        stationary_transition(method == 2 ? "conditional iSIR" :
+                              method == 1 ? "conditional slice" : "conditional MH", m, start, next);
+        if (method == 2)
+            require(scorer.cost.factor_rows - before == 16 * start.chains(),
+                    "conditional iSIR likelihood rows differ");
+        collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {method, method},
+                         guide, guide, "audit");
+        gibbs_sweeps(m, next, rngs, 4, false);
+        stationary_transition("conditional with collapsed and hierarchy refresh", m, start, next);
     }
     next = start;
-    scalar_transport(m, scorer, next, rngs, 0, guide, Vec(), "audit");
+    scalar_transport(m, scorer, next, rngs, 0, transport_geometry(m.terms[0], guide), Vec(), "audit");
     stationary_transition("scalar transport", m, start, next);
     next = start;
-    hamiltonian_transport(m, scorer, next, rngs, 0, guide, .3, "audit");
+    hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m.terms[0], guide), .3, "audit");
     stationary_transition("Hamiltonian transport", m, start, next);
     std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
 }

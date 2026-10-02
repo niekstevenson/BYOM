@@ -188,11 +188,6 @@ void parameter_options(Model& model, const List& options) {
                         [&](int p, double x) { model.parameter_links[p].scale = x; });
     for (const auto& link : model.parameter_links) link.validate();
 }
-List design_list(const DesignMatrix &d) {
-    NumericMatrix values = wrap_matrix(d.values);
-    colnames(values) = wrap(d.names);
-    return List::create(_["matrix"] = values, _["names"] = d.names);
-}
 List model_list(const Model &m) {
     List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
     for (size_t i = 0; i < m.factors.size(); ++i) {
@@ -405,13 +400,6 @@ List controller_list(const Model &m, const SamplerRun &run) {
 using namespace byom_r;
 
 // [[Rcpp::export]]
-Rcpp::List cpp_design(std::string formula, SEXP data) {
-    auto tilde = formula.find('~');
-    if (tilde != std::string::npos)
-        formula = formula.substr(tilde + 1);
-    return design_list(byom::build_design(formula, data_frame(data)));
-}
-// [[Rcpp::export]]
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
                                Rcpp::IntegerVector observations, Rcpp::List options,
                                std::string target_id) {
@@ -448,7 +436,7 @@ SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector
     if (y.size() == 0 || sd.size() != y.size() || !y.allFinite() || !sd.allFinite() ||
         (sd.array() <= 0).any())
         stop("normal likelihood requires finite observations and positive scales");
-    auto callback = new byom::Likelihood(NormalLikelihood{std::move(y), std::move(sd)});
+    auto callback = new byom::Likelihood{NormalLikelihood{std::move(y), std::move(sd)}, {}};
     return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
 }
 // [[Rcpp::export]]
@@ -484,7 +472,7 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     }
     byom::Scorer scorer(model, std::move(providers));
     for (const auto &f : model.factors)
-        if (const auto* normal = scorer.evaluators[f.evaluator].target<NormalLikelihood>())
+        if (const auto* normal = scorer.evaluators[f.evaluator].evaluate.target<NormalLikelihood>())
             if (f.data_index >= normal->y.size() || model.response_count() != 1)
                 stop("normal likelihood requires one location parameter and a valid data index");
     byom::SamplerOptions o;
@@ -497,6 +485,7 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     };
     o.iterations = integer_option("iterations", 1000);
     o.chains = integer_option("chains", 4);
+    o.cores = integer_option("cores", 1);
     o.warmup = integer_option("warmup", 1000);
     o.population_sweeps = integer_option("population_sweeps", -1);
     o.checkpoint_every = integer_option("checkpoint_every", 1000);
@@ -505,6 +494,7 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         stop("seed must be a nonnegative exactly represented integer");
     o.seed = uint64_t(seed);
     o.online = option<bool>(options, "online", true);
+    o.collapse_covariance = option<bool>(options, "collapse_covariance", true);
     o.store_predictors = option<bool>(options, "store_predictors", false);
     o.resume = option<bool>(options, "resume", false);
     o.checkpoint = option<std::string>(options, "checkpoint", "");

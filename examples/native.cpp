@@ -29,16 +29,17 @@ int main() {
     auto model = compile_formula(
         {{"mean", "~ x + (1 + x | participant) + (1 | item)"}}, data, factors, prior);
     model.target_id = "native-crossed-normal-example-v1";
-    Likelihood likelihood = [observed](int data_index, const Mat& rows) {
+    Likelihood likelihood{[observed](int data_index, const Mat& rows) {
         constexpr double sd = 0.25;
         return (-0.5 * ((rows.col(0).array() - observed[data_index]) / sd).square()
                 - std::log(sd) - 0.5 * std::log(2 * pi)).matrix().eval();
-    };
+    }, {}};
     Scorer scorer(model, {likelihood});
     SamplerOptions options;
     options.iterations = 200;
     options.warmup = 100;
     options.chains = 4;
+    options.cores = 8;
     options.seed = 51;
     auto run = sample_mcmc(model, scorer, options);
     Vec mean = Vec::Zero(model.fixed_dimension);

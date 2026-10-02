@@ -1,7 +1,33 @@
 #include <byom/mapping.hpp>
 #include <set>
+#include <cstdint>
+#include <cstring>
 
 namespace byom {
+namespace {
+uint64_t row_key(double value) {
+    uint64_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+struct DesignOperation {
+    Mat design;
+    void operator()(const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) const {
+        outputs.setZero();
+        for (int col = 0; col < design.cols(); ++col)
+            for (int row = 0; row < design.rows(); ++row)
+                if (design(row, col) != 0.0)
+                    outputs(row, 0) += design(row, col) * inputs(row, col);
+    }
+};
+struct LinkOperation {
+    LinkTransform transform;
+    void operator()(const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) const {
+        for (int row = 0; row < inputs.rows(); ++row)
+            outputs(row, 0) = transform.apply(inputs(row, 0));
+    }
+};
+} // namespace
 void LinkTransform::validate() const {
     if (!std::isfinite(offset) || !std::isfinite(scale))
         throw std::invalid_argument("invalid affine link parameters");
@@ -25,14 +51,16 @@ double LinkTransform::apply(double value) const {
 void MappingPlan::compile() {
     if (rows < 1 || data.rows() != rows || data.cols() != static_cast<int>(data_names.size())
         || !data.allFinite()) throw std::invalid_argument("mapping data dimensions or values are invalid");
-    std::unordered_map<std::string, int> channels;
-    auto declare = [&](const std::string& name) {
+    std::unordered_map<std::string, Channel> channels;
+    auto declare = [&](const std::string& name, Channel channel) {
         if (name.empty() || channels.count(name)) throw std::invalid_argument("duplicate mapping input channel: " + name);
-        int index = channels.size(); channels[name] = index; return index;
+        channels.emplace(name, channel);
     };
-    coefficient_indices_.clear(); data_indices_.clear(); output_indices_.clear(); bound_.clear();
-    for (const auto& name : coefficient_names) coefficient_indices_.push_back(declare(name));
-    for (const auto& name : data_names) data_indices_.push_back(declare(name));
+    outputs_.clear(); bound_.clear();
+    for (int j = 0; j < static_cast<int>(coefficient_names.size()); ++j)
+        declare(coefficient_names[j], {Channel::Source::Coefficient, j});
+    for (int j = 0; j < static_cast<int>(data_names.size()); ++j)
+        declare(data_names[j], {Channel::Source::Data, j});
     MappingPhase phase = MappingPhase::Premap;
     std::set<std::string> operation_names;
     for (const auto& operation : operations) {
@@ -48,13 +76,55 @@ void MappingPlan::compile() {
             if (found == channels.end()) throw std::invalid_argument("mapping input is not available at this stage: " + name);
             bound.inputs.push_back(found->second);
         }
-        std::set<std::string> outputs;
-        for (const auto& name : operation.outputs) {
-            if (name.empty() || !outputs.insert(name).second) throw std::invalid_argument("invalid mapping output channel");
-            auto found = channels.find(name);
-            bound.outputs.push_back(found == channels.end() ? declare(name) : found->second);
+        bound.apply = operation.apply;
+        bound.row_index.resize(rows);
+        const auto* design = operation.apply.target<DesignOperation>();
+        const auto* link = operation.apply.target<LinkOperation>();
+        if (design && (design->design.rows() != rows ||
+                       design->design.cols() != int(bound.inputs.size()) ||
+                       operation.outputs.size() != 1))
+            throw std::invalid_argument("mapping design dimensions do not match its channels");
+        if (link && (bound.inputs.size() != 1 || operation.outputs.size() != 1))
+            throw std::invalid_argument("mapping link needs one input and one output");
+        if (design || link) {
+            // Only built-in row-wise operations can collapse equivalent rows.
+            // Custom stages keep all rows, and their consumers respect that identity.
+            std::map<std::vector<uint64_t>, int> unique;
+            for (int row = 0; row < rows; ++row) {
+                std::vector<uint64_t> key;
+                for (int j = 0; j < int(bound.inputs.size()); ++j) {
+                    if (design) key.push_back(row_key(design->design(row, j)));
+                    const auto& input = bound.inputs[j];
+                    if (design && design->design(row, j) == 0) key.push_back(0);
+                    else if (input.source == Channel::Source::Coefficient) key.push_back(0);
+                    else if (input.source == Channel::Source::Data)
+                        key.push_back(row_key(data(row, input.column)));
+                    else key.push_back(bound_[input.operation].row_index[row]);
+                }
+                auto entry = unique.emplace(std::move(key), int(unique.size()));
+                if (entry.second) bound.representatives.push_back(row);
+                bound.row_index[row] = entry.first->second;
+            }
+            if (design) {
+                Mat compact(bound.representatives.size(), design->design.cols());
+                for (int row = 0; row < compact.rows(); ++row)
+                    compact.row(row) = design->design.row(bound.representatives[row]);
+                bound.apply = DesignOperation{std::move(compact)};
+            }
+        } else {
+            bound.representatives.resize(rows);
+            std::iota(bound.representatives.begin(), bound.representatives.end(), 0);
+            bound.row_index = bound.representatives;
         }
-        if (bound.outputs.empty()) throw std::invalid_argument("mapping operation needs an output");
+        std::set<std::string> outputs;
+        for (int j = 0; j < static_cast<int>(operation.outputs.size()); ++j) {
+            const auto& name = operation.outputs[j];
+            if (name.empty() || !outputs.insert(name).second) throw std::invalid_argument("invalid mapping output channel");
+            // Inputs retain their preceding producer when this operation
+            // replaces a channel, including in-place staged transformations.
+            channels[name] = {Channel::Source::Operation, j, static_cast<int>(bound_.size())};
+        }
+        if (operation.outputs.empty()) throw std::invalid_argument("mapping operation needs an output");
         bound_.push_back(std::move(bound));
     }
     std::set<std::string> outputs;
@@ -62,43 +132,76 @@ void MappingPlan::compile() {
         auto found = channels.find(name);
         if (found == channels.end() || !outputs.insert(name).second)
             throw std::invalid_argument("mapping final outputs must be unique available channels");
-        output_indices_.push_back(found->second);
+        outputs_.push_back(found->second);
     }
-    if (output_indices_.empty()) throw std::invalid_argument("mapping needs final outputs");
-    channel_count_ = channels.size();
+    if (outputs_.empty()) throw std::invalid_argument("mapping needs final outputs");
 }
 
 void MappingPlan::prepare(MappingScratch& scratch) const {
-    if (bound_.size() != operations.size() || channel_count_ < 1)
+    if (bound_.size() != operations.size() || outputs_.empty())
         throw std::invalid_argument("mapping is uncompiled");
-    scratch.channels.resize(rows, channel_count_);
     scratch.inputs.resize(bound_.size());
     scratch.outputs.resize(bound_.size());
     for (std::size_t k = 0; k < bound_.size(); ++k) {
-        scratch.inputs[k].resize(rows, bound_[k].inputs.size());
-        scratch.outputs[k].resize(rows, bound_[k].outputs.size());
+        scratch.inputs[k].resize(bound_[k].representatives.size(), bound_[k].inputs.size());
+        scratch.outputs[k].resize(bound_[k].representatives.size(), operations[k].outputs.size());
     }
+}
+
+std::vector<std::vector<int>> MappingPlan::output_groups(int column) const {
+    const auto& channel = outputs_.at(column);
+    std::map<uint64_t, int> groups;
+    std::vector<std::vector<int>> result;
+    for (int row = 0; row < rows; ++row) {
+        uint64_t key = 0;
+        if (channel.source == Channel::Source::Data) key = row_key(data(row, channel.column));
+        else if (channel.source == Channel::Source::Operation)
+            key = bound_[channel.operation].row_index[row];
+        auto entry = groups.emplace(key, int(groups.size()));
+        if (entry.second) result.emplace_back();
+        result[entry.first->second].push_back(row);
+    }
+    return result;
 }
 
 void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const {
     scratch.reset();
-    Mat& channels = scratch.channels;
-    for (int j = 0; j < static_cast<int>(coefficient_indices_.size()); ++j)
-        channels.col(coefficient_indices_[j]).setConstant(coefficients[j]);
-    for (int j = 0; j < static_cast<int>(data_indices_.size()); ++j)
-        channels.col(data_indices_[j]) = data.col(j);
+    auto copy_channel = [&](const Channel& channel, auto destination,
+                            const std::vector<int>& representatives) {
+        if (channel.source == Channel::Source::Coefficient) {
+            destination.setConstant(coefficients[channel.column]);
+        } else if (channel.source == Channel::Source::Data) {
+            for (int r = 0; r < destination.rows(); ++r)
+                destination[r] = data(representatives[r], channel.column);
+        } else {
+            const auto& index = bound_[channel.operation].row_index;
+            const Mat& source = scratch.outputs[channel.operation];
+            for (int r = 0; r < destination.rows(); ++r)
+                destination[r] = source(index[representatives[r]], channel.column);
+        }
+    };
     for (std::size_t k = 0; k < operations.size(); ++k) {
         const auto& bound = bound_[k];
         Mat& inputs = scratch.inputs[k];
-        Mat& outputs = scratch.outputs[k];
         for (int j = 0; j < static_cast<int>(bound.inputs.size()); ++j)
-            inputs.col(j) = channels.col(bound.inputs[j]);
-        operations[k].apply(inputs, outputs, scratch);
-        for (int j = 0; j < static_cast<int>(bound.outputs.size()); ++j)
-            channels.col(bound.outputs[j]) = outputs.col(j);
+            copy_channel(bound.inputs[j], inputs.col(j), bound.representatives);
+        bound.apply(inputs, scratch.outputs[k], scratch);
     }
-    Eigen::Map<Mat> result(output, rows, output_indices_.size());
-    for (int j = 0; j < static_cast<int>(output_indices_.size()); ++j) result.col(j) = channels.col(output_indices_[j]);
+    Eigen::Map<Mat> result(output, rows, outputs_.size());
+    for (int j = 0; j < static_cast<int>(outputs_.size()); ++j) {
+        const auto& channel = outputs_[j];
+        if (channel.source == Channel::Source::Coefficient)
+            result.col(j).setConstant(coefficients[channel.column]);
+        else if (channel.source == Channel::Source::Data)
+            result.col(j) = data.col(channel.column);
+        else {
+            const auto& index = bound_[channel.operation].row_index;
+            const Mat& source = scratch.outputs[channel.operation];
+            if (source.rows() == 1) result.col(j).setConstant(source(0, channel.column));
+            else for (int r = 0; r < rows; ++r)
+                    result(r, j) = source(index[r], channel.column);
+        }
+    }
 }
 
 Mat MappingPlan::evaluate(const Vec& coefficients) const {
@@ -106,7 +209,7 @@ Mat MappingPlan::evaluate(const Vec& coefficients) const {
         throw std::invalid_argument("mapping coefficients have wrong dimensions");
     MappingScratch scratch;
     prepare(scratch);
-    Mat result(rows, output_indices_.size());
+    Mat result(rows, outputs_.size());
     evaluate_into(coefficients, scratch, result.data());
     return result;
 }
@@ -120,7 +223,7 @@ std::vector<Mat> MappingPlan::evaluate_batch(const Mat& coefficients) const {
     Vec candidate(coefficients.cols());
     for (int row = 0; row < coefficients.rows(); ++row) {
         candidate = coefficients.row(row).transpose();
-        result.emplace_back(rows, output_indices_.size());
+        result.emplace_back(rows, outputs_.size());
         evaluate_into(candidate, scratch, result.back().data());
     }
     return result;
@@ -137,14 +240,7 @@ MappingOperation design_operation(std::string name,
     operation.rows = design.rows();
     operation.inputs = std::move(coefficient_channels);
     operation.outputs = {std::move(output_channel)};
-    operation.apply = [design = std::move(design)](const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) {
-        outputs.setZero();
-        // Skip exact zeros so an inactive coefficient with an infinite link
-        // does not introduce a spurious 0 * infinity into another parameter.
-        for (int row = 0; row < design.rows(); ++row)
-            for (int col = 0; col < design.cols(); ++col)
-                if (design(row, col) != 0.0) outputs(row, 0) += design(row, col) * inputs(row, col);
-    };
+    operation.apply = DesignOperation{std::move(design)};
     return operation;
 }
 
@@ -158,10 +254,7 @@ MappingOperation link_operation(std::string name, MappingPhase phase,
     operation.phase = phase;
     operation.inputs = {std::move(input_channel)};
     operation.outputs = {std::move(output_channel)};
-    operation.apply = [transform](const Mat& inputs, Eigen::Ref<Mat> outputs, MappingScratch&) {
-        for (int row = 0; row < inputs.rows(); ++row)
-            outputs(row, 0) = transform.apply(inputs(row, 0));
-    };
+    operation.apply = LinkOperation{transform};
     return operation;
 }
 } // namespace byom

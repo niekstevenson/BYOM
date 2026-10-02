@@ -93,19 +93,22 @@ class SelectionWindowTests(unittest.TestCase):
         individual = [LocalController(compiled, 1, seed=83) for _ in range(2)]
         rng = np.random.default_rng(179)
 
-        def score(controller, trace, rows_per_chain_step):
+        def score(controller, trace, rows_per_chain_step, window):
             record = controller.terms[0]
             controller.sweeps = len(trace)
+            controller.completed_windows = window
             record["trace"] = list(trace)
             record["rows"][:] = len(trace) * controller.chains * rows_per_chain_step
             controller._score_window(term, record)
+            return controller._allocation(record)
 
         for windows, persistence in enumerate((0.0, 0.6, 0.9), start=1):
             trace = rng.normal(size=(64, 2, 1, 2))
             for time in range(1, len(trace)):
                 trace[time] += persistence * trace[time - 1]
-            score(original, trace, rows_per_chain_step=windows)
-            score(duplicated, np.repeat(trace, 2, axis=1), rows_per_chain_step=windows)
+            allocation = score(original, trace, rows_per_chain_step=windows, window=windows)
+            cloned_allocation = score(duplicated, np.repeat(trace, 2, axis=1),
+                                      rows_per_chain_step=windows, window=windows)
             a, b = original.terms[0], duplicated.terms[0]
 
             # Evaluate each original chain separately in the SAME feature
@@ -115,23 +118,23 @@ class SelectionWindowTests(unittest.TestCase):
                 record = controller.terms[0]
                 for name in ("centers", "choleskies", "feature_variance"):
                     record[name] = a[name].copy()
-                score(controller, trace[:, chain:chain + 1], rows_per_chain_step=windows)
+                score(controller, trace[:, chain:chain + 1],
+                      rows_per_chain_step=windows, window=windows)
             expected_mean = np.mean([
-                controller.terms[0]["reward_mean"][0, 0] for controller in individual
+                np.log(controller.terms[0]["scores"][0, 0]) for controller in individual
             ])
-            self.assertAlmostEqual(a["reward_mean"][0, 0], expected_mean, places=12)
-            self.assertEqual(a["reward_count"][0, 0], windows)
-            for name in ("reward_count", "reward_mean", "reward_m2", "scores"):
+            self.assertAlmostEqual(np.log(a["scores"][0, 0]), expected_mean, places=12)
+            self.assertEqual(a["visits"][0, 0], windows)
+            for name in ("visits", "scores", "current_scores"):
                 np.testing.assert_allclose(a[name], b[name], rtol=1e-12, atol=1e-12)
 
-            original.completed_windows = duplicated.completed_windows = windows
-            allocation = original._allocation(a)
-            cloned_allocation = duplicated._allocation(b)
             np.testing.assert_allclose(a["uncertainty"], b["uncertainty"],
                                        rtol=1e-12, atol=1e-12)
             np.testing.assert_array_equal(allocation, cloned_allocation)
 
-        self.assertGreater(original.terms[0]["reward_m2"][0, 0], 0.0)
+        observations = original.terms[0]["reward_observations"]
+        self.assertEqual(len(observations), windows)
+        self.assertGreater(np.var([rewards[0] for _, _, rewards in observations]), 0.0)
         self.assertGreater(original.terms[0]["uncertainty"][0, 0], 0.0)
 
 

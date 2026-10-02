@@ -875,6 +875,8 @@ def compile_factor_graph(
             raise ValueError(
                 f"centered association references unknown block {error.args[0]!r}"
             ) from error
+        if (block.index, term.index) in centered_pairs:
+            raise ValueError("centered associations must use distinct fixed/term pairs")
         matrix = declaration.coefficient_map
         if matrix.shape not in (
             (term.dimension, block.dimension),
@@ -976,7 +978,7 @@ def huang_wand_as_factor_graph(model: HuangWandModel) -> FactorGraphModel:
             site.name,
             site.name,
             0,
-            observation_count=getattr(site, "observation_count", 1),
+            observation_count=site.observation_count,
         )
         for site in model.sites
     )

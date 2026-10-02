@@ -82,6 +82,11 @@ class StructuralKernelTests(unittest.TestCase):
             target_id="level-absorption-v1",
         )
         compiled = compile_factor_graph(model)
+        with self.assertRaisesRegex(ValueError, "distinct fixed/term pairs"):
+            compile_factor_graph(replace(model, centered_associations=(
+                model.centered_associations[0],
+                CenteredAssociation("fixed", "A", maps, "duplicate"),
+            )))
         automatic = compile_factor_graph(replace(model, centered_associations=()))
         self.assertEqual(len(automatic.centered_associations), 1)
         np.testing.assert_allclose(

@@ -56,7 +56,7 @@ from .graph_transport import scale_selection_probabilities, surrogate_scale_upda
 from .model import HuangWandModel
 
 Array = np.ndarray
-_CHECKPOINT_SCHEMA = 4
+_CHECKPOINT_SCHEMA = 5
 
 
 @dataclass
@@ -76,11 +76,7 @@ def _restore_rngs(
 ) -> tuple[np.random.Generator, ...]:
     output: list[np.random.Generator] = []
     for state in states:
-        kind = state.get("bit_generator")
-        constructor = getattr(np.random, str(kind), None)
-        if constructor is None:
-            raise ValueError(f"unsupported NumPy bit generator {kind!r}")
-        bit_generator = constructor()
+        bit_generator = np.random.PCG64()
         bit_generator.state = dict(state)
         output.append(np.random.Generator(bit_generator))
     return tuple(output)
@@ -92,7 +88,7 @@ def _adapt_scale(value: Array, rate: Array, target: float, step: float) -> Array
     return np.asarray(expit(log_odds + step * (rate - target)), dtype=float)
 
 
-def _adapt_proposal_scales(stats, fixed, terms, step, controller=None, methods=None):
+def _adapt_proposal_scales(stats, fixed, terms, step, controller, methods):
     for item in stats.fixed_blocks:
         fixed[item.name] = float(
             _adapt_scale(np.asarray([fixed[item.name]]),
@@ -101,11 +97,10 @@ def _adapt_proposal_scales(stats, fixed, terms, step, controller=None, methods=N
     for item in stats.random_terms:
         adapted = _adapt_scale(
             terms[item.name], np.mean(item.accepted, axis=0), 0.35,
-            step if controller is None else controller.scale_gain(item.name),
+            controller.scale_gain(item.name),
         )
-        terms[item.name] = (
-            adapted if methods is None else
-            np.where(methods[item.name] == 0, adapted, terms[item.name])
+        terms[item.name] = np.where(
+            methods[item.name] == 0, adapted, terms[item.name]
         )
 
 
@@ -207,9 +202,7 @@ def _record_hamiltonian(tuning, stats, stage, adapt):
         )
 
 
-def _cost_map(record: Mapping[str, Any] | None) -> dict[str, GraphLikelihoodCost]:
-    if record is None:
-        return {}
+def _cost_map(record: Mapping[str, Any]) -> dict[str, GraphLikelihoodCost]:
     return {
         name: GraphLikelihoodCost.from_record(value) for name, value in record.items()
     }
@@ -405,8 +398,8 @@ def _graph_transition(
     sweep,
     executor=None,
     scale_probabilities=None,
-    local_methods=None,
-    observe_level=None,
+    local_methods,
+    observe_level,
     adapt_tuning=False,
 ):
     fixed_stats, term_stats, structural = [], [], []
@@ -449,8 +442,8 @@ def _graph_transition(
             stage=stage,
             executor=executor,
             guide=guide,
-            **({"slice_dimensions": local_methods[term.name],
-                "observe_level": observe_level} if local_methods is not None else {}),
+            slice_dimensions=local_methods[term.name],
+            observe_level=observe_level,
         )
         term_stats.append(stats)
     for shift in compiled.invariant_shifts:
@@ -510,10 +503,9 @@ def _graph_transition(
 
 
 def _checkpoint(path, **record):
-    if path is not None:
-        record["schema"] = _CHECKPOINT_SCHEMA
-        record["checkpoint_digest"] = record_digest(record)
-        save_record(path, record)
+    record["schema"] = _CHECKPOINT_SCHEMA
+    record["checkpoint_digest"] = record_digest(record)
+    save_record(path, record)
 
 
 def sample_mcmc(
@@ -524,8 +516,7 @@ def sample_mcmc(
     warmup: int = 1000,
     seed: int = 20260812,
     population_sweeps: int | None = None,
-    refresh_guide: bool = False,
-    adapt_mechanisms: bool | str = False,
+    adaptation: str = "online",
     workers: int | None = None,
     store_predictors: bool = False,
     checkpoint: str | Path | None = None,
@@ -539,11 +530,9 @@ def sample_mcmc(
     fitted references. This is a proposal heuristic, not a convergence test.
     An integer supplies a fixed construction budget; zero skips the population.
     ``iterations`` is the total retained horizon on resume.
-    ``refresh_guide=True`` refits the paid likelihood charts halfway through
-    warm-up when at least two warm-up sweeps are requested.
-    ``adapt_mechanisms=True`` (or ``"online"``) learns guides and local slice
+    ``adaptation="online"`` learns guides and local slice
     choices through warm-up and retained sampling. ``"warmup"`` freezes learning
-    before retention; False keeps the original sampler. Online learning uses
+    before retention. Online learning uses
     history-dependent windows: each fixed transition has the declared target,
     but this does not establish generic adaptive-chain convergence.
     """
@@ -564,18 +553,10 @@ def sample_mcmc(
             or value < minimum
         ):
             raise ValueError(f"{name} must be an integer >= {minimum}")
-    if adapt_mechanisms is True:
-        adaptation = "online"
-    elif adapt_mechanisms is False:
-        adaptation = None
-    elif isinstance(adapt_mechanisms, str) and adapt_mechanisms in ("warmup", "online"):
-        adaptation = adapt_mechanisms
-    else:
-        raise ValueError("adapt_mechanisms must be False, True, 'warmup', or 'online'")
+    if adaptation not in ("warmup", "online"):
+        raise ValueError("adaptation must be 'warmup' or 'online'")
     online = adaptation == "online"
     compiled = compile_factor_graph(model)
-    if refresh_guide and adapt_mechanisms:
-        raise ValueError("choose adapt_mechanisms or the fixed midpoint refresh")
     path = None if checkpoint is None else Path(checkpoint)
     if path is not None and not (compiled.model.target_id or checkpoint_target_id):
         raise ValueError(
@@ -586,7 +567,7 @@ def sample_mcmc(
     if not resume and path is not None and path.exists():
         raise FileExistsError("checkpoint already exists; pass resume=True")
     settings = dict(
-        engine="collapsed-student-v1",
+        adaptation=adaptation,
         chains=chains,
         warmup=warmup,
         seed=seed,
@@ -594,11 +575,6 @@ def sample_mcmc(
         store_predictors=store_predictors,
         checkpoint_target_id=checkpoint_target_id,
     )
-    if refresh_guide:
-        settings["refresh_guide"] = True
-    if adaptation:
-        settings["adapt_mechanisms"] = adaptation
-        settings["mechanism_version"] = 6
     fingerprint = compiled.fingerprint(settings)
     scorer = FactorGraphScorer(compiled)
     start = perf_counter()
@@ -705,7 +681,7 @@ def sample_mcmc(
                     if "components" in guide_record
                     else QuadraticGuide.from_record(guide_record)
                 )
-            mechanism_record = stored.get("mechanisms")
+            mechanism_record = stored["mechanisms"]
             if mechanism_record is not None:
                 guidance = GuideController.from_record(
                     compiled, guide, chains, mechanism_record["guidance"]
@@ -763,10 +739,10 @@ def sample_mcmc(
                 fixed_scales=scales_fixed,
                 term_scales=scales_term,
                 quadratic_guide=None if guide is None else guide.to_record(),
-                **({"mechanisms": {
+                mechanisms=None if guidance is None else {
                     "guidance": guidance.to_record(),
                     "local": local_controller.to_record(),
-                }} if guidance is not None else {}),
+                },
                 discovery=discovery,
                 scale_history=tuple(scale_history),
                 scale_probabilities=scale_probabilities,
@@ -843,17 +819,13 @@ def sample_mcmc(
                 compiled, scorer, state, executor, components=min(4, len(rngs))
             )
             save_checkpoint("warmup")
-        if adaptation and guidance is None:
+        if guidance is None:
             guidance = GuideController(compiled, guide, chains, seed=seed)
             local_controller = LocalController(compiled, chains, seed)
-        if guidance is not None and (warmup_completed < warmup or online):
+        if warmup_completed < warmup or online:
             scorer.proposal_observer = guidance.observe
         for warmup_index in range(warmup_completed, warmup):
-            if refresh_guide and warmup >= 2 and warmup_index == warmup // 2:
-                guide = fit_quadratic(
-                    compiled, scorer, state, executor, components=min(4, len(rngs))
-                )
-            methods = None if local_controller is None else local_controller.methods()
+            methods = local_controller.methods()
             before_rows = scorer.cost.factor_rows
             state, stats = _graph_transition(
                 compiled,
@@ -868,21 +840,20 @@ def sample_mcmc(
                 sweep=warmup_index,
                 executor=executor,
                 local_methods=methods,
-                observe_level=None if local_controller is None else local_controller.observe_level,
+                observe_level=local_controller.observe_level,
             )
             _adapt_proposal_scales(
                 stats, scales_fixed, scales_term, (warmup_index + 1.0) ** -0.6,
                 local_controller, methods,
             )
             warmup_completed = warmup_index + 1
-            if local_controller is not None:
-                local_controller.observe_sweep(state, scorer.cost.factor_rows - before_rows)
-                final_window = warmup_completed == warmup and not online
-                if local_controller.sweeps >= local_controller.window or final_window:
-                    local_controller.update(warmup_completed, final=final_window, stage="warmup")
-                    guide = guidance.update(
-                        compiled, scorer, state, executor, warmup_completed, stage="warmup"
-                    )
+            local_controller.observe_sweep(state, scorer.cost.factor_rows - before_rows)
+            final_window = warmup_completed == warmup and not online
+            if local_controller.sweeps >= local_controller.window or final_window:
+                local_controller.update(warmup_completed, final=final_window, stage="warmup")
+                guide = guidance.update(
+                    compiled, scorer, state, executor, warmup_completed, stage="warmup"
+                )
             if compiled.terms and warmup >= 6 and chains >= 2:
                 _append_scale_history(compiled, state, scale_history)
                 if warmup_completed == warmup:
@@ -891,14 +862,12 @@ def sample_mcmc(
                         scale_history.clear()
             if warmup_completed % checkpoint_every == 0 or warmup_completed == warmup:
                 save_checkpoint("warmup")
-        if local_controller is not None:
-            if not online:
-                local_controller.update(warmup_completed, final=True, stage="warmup")
-            local_controller.begin_production()
         if not online:
+            local_controller.update(warmup_completed, final=True, stage="warmup")
             scorer.proposal_observer = None
+        local_controller.begin_production()
         while retained_count < iterations:
-            methods = None if local_controller is None else local_controller.methods()
+            methods = local_controller.methods()
             before_rows = scorer.cost.factor_rows
             state, stats = _graph_transition(
                 compiled,
@@ -914,7 +883,7 @@ def sample_mcmc(
                 sweep=warmup + retained_count,
                 executor=executor,
                 local_methods=methods,
-                observe_level=None if local_controller is None else local_controller.observe_level,
+                observe_level=local_controller.observe_level,
                 adapt_tuning=online,
             )
             if online:
@@ -981,9 +950,8 @@ def sample_mcmc(
         _unary_model=model if isinstance(model, HuangWandModel) else None,
         transport_diagnostics=transport_tuning,
         discovery_diagnostics=discovery_report(discovery),
-        mechanism_diagnostics={} if guidance is None else {
+        mechanism_diagnostics={
             "mode": adaptation,
-            "version": 6,
             "guidance": guidance.diagnostics(),
             "local": local_controller.diagnostics(),
         },

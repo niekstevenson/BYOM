@@ -16,3 +16,5 @@ S3method(print, byom_model)
 S3method(print, byom_fit)
 S3method(print, byom_prior)
 export(new_individuals)
+
+importFrom(RcppParallel,RcppParallelLibs)

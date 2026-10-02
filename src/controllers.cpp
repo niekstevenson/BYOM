@@ -2,12 +2,14 @@
 #include <boost/math/distributions/normal.hpp>
 #include <boost/math/distributions/students_t.hpp>
 #include <byom/guides.hpp>
+#include <byom/parallel.hpp>
 
 namespace byom {
 namespace {
 constexpr double eps = std::numeric_limits<double>::epsilon();
 constexpr double inf = std::numeric_limits<double>::infinity();
-double minimize(const std::function<double(double)> &f, double lo, double hi) {
+template<class Function>
+double minimize(const Function &f, double lo, double hi) {
   const double r = (std::sqrt(5.) - 1) / 2;
   double a = hi - r * (hi - lo), b = lo + r * (hi - lo), fa = f(a), fb = f(b);
   for (int i = 0; i < 120 && hi - lo > 1e-8; ++i) {
@@ -27,7 +29,8 @@ double minimize(const std::function<double(double)> &f, double lo, double hi) {
   }
   return fa < fb ? a : b;
 }
-double root(const std::function<double(double)> &f, double lo, double hi) {
+template<class Function>
+double root(const Function &f, double lo, double hi) {
   double a = f(lo), b = f(hi);
   if (a == 0)
     return lo;
@@ -92,11 +95,12 @@ VariancePrior variance_prior(const Mat &counts, const Mat &m2) {
     };
     const double log_scale =
         lower == upper ? std::log(lower) : root(score, std::log(lower), std::log(upper));
-    const double scale = std::exp(log_scale), half = prior_df / 2;
+    const double scale = std::exp(log_scale), half = prior_df / 2,
+                 log_half = std::log(half), gamma_half = std::lgamma(half);
     double log_density = 0;
     for (size_t i = 0; i < degrees.size(); ++i)
-      log_density += std::lgamma(half + degrees[i] / 2) - std::lgamma(half) -
-                     degrees[i] / 2 * (std::log(half) + log_scale) -
+      log_density += std::lgamma(half + degrees[i] / 2) - gamma_half -
+                     degrees[i] / 2 * (log_half + log_scale) -
                      (half + degrees[i] / 2) * std::log1p(scatter[i] / (prior_df * scale));
     return std::make_pair(-log_density, VariancePrior{true, prior_df, scale * pool});
   };
@@ -287,7 +291,7 @@ RewardUncertainty dynamic_uncertainty(const std::vector<RewardObservation> &obse
 LocalController::LocalController(const Model &model, int n, unsigned long long seed)
     : rng(seed + 73183), chains(n) {
   for (const auto &term : model.terms) {
-    const int levels = term.levels(), arms = term.dimension() + 1;
+    const int levels = term.levels(), arms = term.dimension() + 2;
     LocalTermRecord r;
     r.methods.assign(levels, 0);
     r.visits = r.scores = r.current_scores = r.uncertainty = r.probabilities =
@@ -430,10 +434,13 @@ void LocalController::score_window(LocalTermRecord &r) {
   }
   r.reward_observations.push_back({double(completed_windows), r.methods, rewards});
 }
-Mat LocalController::allocation(LocalTermRecord &r) {
+Mat LocalController::allocation(LocalTermRecord &r, int cores) {
   const int levels = r.probabilities.rows(), arms = r.probabilities.cols();
+  Mat exploration = Mat::Constant(levels, arms, 1. / (3. * (arms - 2)));
+  exploration.col(0).setConstant(1. / 3.);
+  exploration.col(arms - 1).setConstant(1. / 3.);
   if (r.reward_observations.empty())
-    return Mat::Constant(levels, arms, 1. / arms);
+    return exploration;
   const RewardUncertainty fit =
       dynamic_uncertainty(r.reward_observations, levels, arms, completed_windows);
   r.visits = fit.counts;
@@ -446,35 +453,57 @@ Mat LocalController::allocation(LocalTermRecord &r) {
   r.uncertainty = fit.scale;
   r.variance_prior = fit.prior;
   Mat probabilities = Mat::Zero(levels, arms);
-  boost::math::normal normal_distribution;
-  for (int replicate = 0; replicate < 256; ++replicate)
-    for (int l = 0; l < levels; ++l) {
-      Vec simulated(arms);
-      for (int a = 0; a < arms; ++a) {
-        double z = normal(rng);
+  // Generate in the original order; deterministic transforms can then run in parallel.
+  Mat normals(arms + 1, 256 * levels), ties(arms, 256 * levels);
+  for (int draw = 0; draw < normals.cols(); ++draw) {
+    for (int a = 0; a < normals.rows(); ++a) normals(a, draw) = normal(rng);
+    for (int a = 0; a < arms; ++a) ties(a, draw) = uniform(rng);
+  }
+  parallel_for(cores, levels, [&](int l) {
+    boost::math::normal normal_distribution;
+    Vec counts = Vec::Zero(arms), simulated(arms);
+    for (int replicate = 0; replicate < 256; ++replicate) {
+      const int draw = replicate * levels + l;
+      int next = 0;
+      auto draw_reward = [&](int a) {
+        double z = normals(next++, draw);
         if (std::isfinite(fit.degrees(l, a))) {
           double p = std::clamp(boost::math::cdf(normal_distribution, z), eps, 1 - eps);
           z = boost::math::quantile(boost::math::students_t(fit.degrees(l, a)), p);
         }
-        simulated[a] = fit.location(l, a) + fit.scale(l, a) * z;
+        return fit.location(l, a) + fit.scale(l, a) * z;
+      };
+      int slice = 1;
+      double slice_best = -std::numeric_limits<double>::infinity();
+      for (int a = 1; a < arms - 1; ++a) {
+        double value = draw_reward(a);
+        if (value > slice_best) {
+          slice_best = value;
+          slice = a;
+        }
       }
+      // Redraw the chosen slice reward to avoid favoring its larger family.
+      simulated.setConstant(-std::numeric_limits<double>::infinity());
+      for (int a : {0, slice, arms - 1}) simulated[a] = draw_reward(a);
       const double best = simulated.maxCoeff();
       int winner = 0;
       double best_tie = -1;
       for (int a = 0; a < arms; ++a) {
-        double random_tie = uniform(rng);
+        const double random_tie = ties(a, draw);
         if (simulated[a] == best && random_tie > best_tie) {
           winner = a;
           best_tie = random_tie;
         }
       }
-      ++probabilities(l, winner);
+      ++counts[winner];
     }
+    probabilities.row(l) = counts.transpose();
+  });
   probabilities /= 256.;
   const double explore = 1. / (1 + completed_windows);
-  return (1 - explore) * probabilities + Mat::Constant(levels, arms, explore / arms);
+  return (1 - explore) * probabilities + explore * exploration;
 }
-bool LocalController::update(bool final, const std::string &current_stage) {
+bool LocalController::update(bool final, const std::string &current_stage, int cores) {
   if (frozen)
     return false;
   stage = current_stage;
@@ -488,7 +517,7 @@ bool LocalController::update(bool final, const std::string &current_stage) {
   for (auto &r : terms) {
     if (sweeps >= 32)
       score_window(r);
-    r.probabilities = allocation(r);
+    r.probabilities = allocation(r, cores);
     if (!final)
       draw_methods(r);
     r.rows.setZero();

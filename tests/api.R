@@ -5,8 +5,21 @@ stopifnot(identical(unname(plan$matrix[, 2]), c(1, -1, 1, -1)))
 logical_data <- data.frame(flag = c(TRUE, FALSE, TRUE))
 logical_design <- design_matrix(~ 0 + flag, logical_data)
 stopifnot(ncol(logical_design$matrix) == 2L,
-          identical(unname(logical_design$matrix[, 1]), c(1, 0, 1)),
-          identical(unname(logical_design$matrix[, 2]), c(0, 1, 0)))
+          identical(unname(logical_design$matrix[, 1]), c(0, 1, 0)),
+          identical(unname(logical_design$matrix[, 2]), c(1, 0, 1)))
+cells <- expand.grid(A = factor(c("a", "b")), B = factor(c("low", "high")))
+cells$x <- seq_len(nrow(cells))
+shift <- 2
+for (formula in list(parameter ~ 0 + A:B, parameter ~ I((x + shift)^2) + log(x),
+                     parameter ~ A * B)) {
+  coding <- list(A = contr.sum(2))
+  if (!"A" %in% all.vars(formula)) coding <- NULL
+  expected <- stats::model.matrix(stats::delete.response(stats::terms(formula)),
+                                  cells, contrasts.arg = coding)
+  actual <- design_matrix(formula, cells, coding)
+  stopifnot(identical(actual$names, colnames(expected)),
+            identical(as.numeric(actual$matrix), as.numeric(expected)))
+}
 zero_model <- byom_model(location ~ 0 + (1 | group),
                          data.frame(group = c(-0, 0, -0)), normal_likelihood(1:3))
 stopifnot(length(zero_model$graph$random[[1]]$level_names) == 1L)

@@ -33,7 +33,24 @@ struct Guide {
                       const std::vector<int> &factors, const Mat &predictors) const;
   template <class A> void serialize(A &a) { a(components); }
 };
-Guide fit_quadratic(Scorer &, const State &, int components = 4);
+// Fixed-block curvature is constant between guide refreshes, across all chains.
+class FixedGuide {
+  struct Chart {
+    Mat cholesky;
+    std::vector<Mat> weighted;
+    std::vector<Vec> gradient;
+  };
+  const FixedBlock* block_;
+  const Guide* guide_;
+  Vec prior_linear_;
+  std::vector<Chart> charts_;
+public:
+  FixedGuide(const FixedBlock&, const Guide&);
+  Candidate candidate(RNG&, const Vec&, double scale, const Mat& predictors) const;
+};
+Guide fit_quadratic(Scorer &, const State &, int components = 4,
+                    const std::string &stage = "construction",
+                    const std::vector<int> &selected = {});
 
 struct RegressionFit {
   double ridge_penalty = 0, effective_parameters = 0, gcv = 0;
@@ -91,7 +108,7 @@ public:
   GuideController(const Guide &, unsigned long long seed);
   void observe(int factor, const Mat &old_predictors, const Mat &new_predictors,
                const Vec &old_logs, const Vec &new_logs);
-  const Guide &update(int sweep, const std::string &stage);
+  const Guide &update(int sweep, const std::string &stage, int cores = 1);
   template <class A> void serialize(A &a) {
     a(guide, rng, updates, last_sweep, history, events);
   }
@@ -147,7 +164,7 @@ public:
   void observe_level(int term, int level, int dimension, long long rows);
   Vec scale_gain(int term) const;
   void observe_sweep(const Model &, const State &, double total_rows);
-  bool update(bool final = false, const std::string &stage = "warmup");
+  bool update(bool final = false, const std::string &stage = "warmup", int cores = 1);
   template <class A> void serialize(A &a) {
     a(rng, chains, completed_windows, sweeps, window, previous_rows, frozen,
       stage, terms);
@@ -156,7 +173,7 @@ public:
 private:
   void draw_methods(LocalTermRecord &);
   void score_window(LocalTermRecord &);
-  Mat allocation(LocalTermRecord &);
+  Mat allocation(LocalTermRecord &, int cores);
 };
 
 struct StudentReference {
@@ -179,7 +196,7 @@ struct PopulationSweep {
   long long reference_fits = 0;
   std::map<std::string, std::vector<int>> brackets;
 };
-PopulationSweep population_sweep(const Model &, Scorer &, State &, std::vector<RNG> &);
+PopulationSweep population_sweep(const Model &, Scorer &, State &, std::vector<RNG> &, int cores = 1);
 struct PopulationReduction {
   State state;
   std::vector<RNG> rngs;
