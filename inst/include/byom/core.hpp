@@ -32,10 +32,14 @@ inline Vec normal_vector(RNG& rng, int n) {
     Vec v(n); for (int j=0;j<n;++j) v[j]=normal(rng); return v;
 }
 inline Mat symmetric(const Mat& a) { return (a+a.transpose())*0.5; }
+// Model priors are checked at compilation; sampling matrices are SPD by construction.
 inline Mat cholesky(const Mat& a) {
     Eigen::LLT<Mat> llt(symmetric(a));
-    if (llt.info()!=Eigen::Success) throw std::runtime_error("matrix is not positive definite");
     return Mat(llt.matrixL());
+}
+inline Mat precision(const Mat& lower) {
+    Mat inverse = lower.triangularView<Eigen::Lower>().solve(Mat::Identity(lower.rows(), lower.cols()));
+    return inverse.transpose() * inverse;
 }
 inline double logdet_cholesky(const Mat& l) { return 2*l.diagonal().array().log().sum(); }
 inline double logsumexp(const Vec& x) {

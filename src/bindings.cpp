@@ -494,7 +494,10 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         stop("seed must be a nonnegative exactly represented integer");
     o.seed = uint64_t(seed);
     o.online = option<bool>(options, "online", true);
-    o.collapse_covariance = option<bool>(options, "collapse_covariance", true);
+    o.collapsed_every = integer_option("collapsed_every", o.collapsed_every);
+    o.hierarchy_sweeps = integer_option("hierarchy_sweeps", o.hierarchy_sweeps);
+    o.transport_every = integer_option("transport_every", o.transport_every);
+    o.transport_acceptance = option<double>(options, "transport_acceptance", o.transport_acceptance);
     o.store_predictors = option<bool>(options, "store_predictors", false);
     o.resume = option<bool>(options, "resume", false);
     o.checkpoint = option<std::string>(options, "checkpoint", "");

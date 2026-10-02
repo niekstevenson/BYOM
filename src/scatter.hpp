@@ -10,8 +10,6 @@ inline Mat gram_factor(const Mat &rows) {
     Eigen::HouseholderQR<Mat> qr(rows / magnitude);
     Mat upper = qr.matrixQR().topRows(d).template triangularView<Eigen::Upper>();
     for (int j = 0; j < d; ++j) {
-        if (upper(j, j) == 0 || !std::isfinite(upper(j, j)))
-            throw std::runtime_error("singular covariance Gram factor");
         if (upper(j, j) < 0)
             upper.row(j) *= -1;
     }

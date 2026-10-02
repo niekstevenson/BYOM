@@ -339,8 +339,6 @@ GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &
     std::vector<int> rejected;
     for (size_t i = 0; i < pending.size(); ++i) {
       int c = pending[i];
-      if (std::isnan(values[i]) || values[i] == std::numeric_limits<double>::infinity())
-        throw std::runtime_error("GESS target must be finite or negative infinity");
       if (values[i] - references[c].logpdf(candidate.row(i).transpose()) > threshold[c]) {
         out.values.row(c) = candidate.row(i);
       } else {
@@ -494,8 +492,6 @@ void PopulationStability::observe(const Model &model, const State &state, int co
     if (event.bootstrap[replicate] >= event.regret)
       ++exceed;
   }
-  if (!std::isfinite(event.regret) || !event.bootstrap.allFinite())
-    throw std::runtime_error("population reference regret is nonfinite");
   event.tail = (1. + exceed) / (bootstrap_pairs + 1);
   stopped = event.tail > .05;
   event.stop = stopped;

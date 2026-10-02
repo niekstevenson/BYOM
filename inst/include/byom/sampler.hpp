@@ -6,8 +6,10 @@
 namespace byom {
 struct SamplerOptions {
     int iterations=1000,chains=4,warmup=1000,population_sweeps=-1,checkpoint_every=1000,cores=1;
+    int collapsed_every=32,hierarchy_sweeps=4,transport_every=2;
+    double transport_acceptance=0.65;
     uint64_t seed=20260812;
-    bool online=true,store_predictors=false,resume=false,collapse_covariance=true;
+    bool online=true,store_predictors=false,resume=false;
     std::string checkpoint;
 };
 struct Movement {

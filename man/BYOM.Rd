@@ -27,17 +27,20 @@ sample_mcmc(model, iterations, chains = 4L, warmup = 1000L,
   adaptation = c("online", "warmup"), store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
-  local_update = c("collapsed", "conditional"))
+  collapsed_every = 32L, hierarchy_sweeps = 4L,
+  transport_every = 2L, transport_acceptance = 0.65)
 diagnostics(x)
 }
 \arguments{
-\item{local_update}{Local prior used during a random-term sweep. The default
-\code{"collapsed"} integrates population covariance out and updates levels
-sequentially. \code{"conditional"} holds covariance fixed, updates levels in
-parallel for native likelihoods, then redraws covariance. It also adds a collapsed
-sweep every 32 iterations and four likelihood-free hierarchy updates each iteration.
-The two choices target
-the same posterior with fixed tuning but can have different mixing efficiency.}
+\item{collapsed_every}{Positive integer interval between complete collapsed
+random-effect refreshes. Ordinary sweeps update levels conditionally in parallel.}
+\item{hierarchy_sweeps}{Nonnegative number of likelihood-free population/effect/
+covariance Gibbs sweeps per iteration.}
+\item{transport_every}{Positive integer interval between Hamiltonian covariance/
+effect transports. Scalar transports still run every iteration.}
+\item{transport_acceptance}{Target acceptance probability, strictly between zero
+and one, for Hamiltonian step-size adaptation. Higher targets generally lead to
+smaller steps. Adaptation follows the selected \code{adaptation} policy.}
 \item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
 \item{data}{A data frame, one row per likelihood factor. For byom_graph this is
 aligned reporting metadata required for formula queries, optional otherwise;

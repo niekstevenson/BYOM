@@ -23,16 +23,7 @@ Vec k_normal(RNG &rng, int n) {
         x[i] = dist(rng);
     return x;
 }
-Mat chol(const Mat &x) {
-    Eigen::LLT<Mat> fit(0.5 * (x + x.transpose()));
-    if (fit.info() != Eigen::Success)
-        throw std::runtime_error("positive definite factorization failed");
-    return fit.matrixL();
-}
-Mat precision(const Mat &L) {
-    Mat inv = L.triangularView<Eigen::Lower>().solve(Mat::Identity(L.rows(), L.cols()));
-    return inv.transpose() * inv;
-}
+
 } // namespace
 
 Mat unpack_covariance(const Vec &packed, int d) {
@@ -160,7 +151,7 @@ Mat predictor_row(const State &state, int chain, const std::vector<int> &factors
     return out;
 }
 Vec gaussian_draw(RNG &rng, const Mat &precision_matrix, const Vec &natural) {
-    Mat L = chol(precision_matrix);
+    Mat L = cholesky(precision_matrix);
     const int d = natural.size();
     Vec mean = L.transpose().triangularView<Eigen::Upper>().solve(
         L.triangularView<Eigen::Lower>().solve(natural));
@@ -281,9 +272,7 @@ KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::
     stats.accepted = Mat::Zero(C, 1);
     stats.squared_jump = Mat::Zero(C, 1);
     for (int c = 0; c < C; ++c) {
-        if (std::isnan(ratio[c]))
-            throw std::runtime_error("fixed endpoint correction is NaN");
-        if (std::log(uniform(rngs[c])) >= std::min(0., ratio[c]))
+        if (!(std::log(uniform(rngs[c])) < std::min(ratio[c], 0.)))
             continue;
         stats.accepted(c, 0) = 1;
         Vec delta = b.prior_cholesky.triangularView<Eigen::Lower>().solve(
@@ -488,8 +477,6 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 Vec x = endpoints.row(r).transpose();
                 double residual = logs.row(r).sum() + priors[c].log_density(x) -
                                   student_reference(x, conditionals[c]);
-                if (std::isnan(residual))
-                    throw std::runtime_error("slice correction is NaN");
                 if (residual > threshold[c]) {
                     candidate.row(c) = endpoints.row(r);
                     for (int j = 0; j < F; ++j) {
@@ -521,9 +508,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
         }
     }
     for (int c = 0; c < C; ++c) {
-        if (!slice_dim && std::isnan(ratio[c]))
-            throw std::runtime_error("local endpoint correction is NaN");
-        if (!slice_dim && std::log(uniform(rngs[c])) >= std::min(0., ratio[c]))
+        if (!slice_dim && !(std::log(uniform(rngs[c])) < std::min(ratio[c], 0.)))
             continue;
         stats.accepted(c, g) = 1;
         values[c].row(g) = candidate.row(c);

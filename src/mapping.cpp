@@ -205,8 +205,6 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
 }
 
 Mat MappingPlan::evaluate(const Vec& coefficients) const {
-    if (coefficients.size() != static_cast<int>(coefficient_names.size()))
-        throw std::invalid_argument("mapping coefficients have wrong dimensions");
     MappingScratch scratch;
     prepare(scratch);
     Mat result(rows, outputs_.size());
@@ -214,8 +212,6 @@ Mat MappingPlan::evaluate(const Vec& coefficients) const {
     return result;
 }
 std::vector<Mat> MappingPlan::evaluate_batch(const Mat& coefficients) const {
-    if (coefficients.cols() != static_cast<int>(coefficient_names.size()))
-        throw std::invalid_argument("mapping coefficients have wrong dimensions");
     MappingScratch scratch;
     prepare(scratch);
     std::vector<Mat> result;

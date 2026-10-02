@@ -23,8 +23,7 @@ and online adaptation. The run writes a checkpoint, diagnostics/cost JSON and a
 separate parity record. Passing only the fixture runs the likelihood comparison.
 Appending `--summarize` regenerates diagnostics from the saved checkpoint without
 sampling or likelihood evaluation. It leaves the separate parity record intact.
-The optional fixture exporter `prepare.py` needs the original development
-benchmark environment; it is not used by the native executable.
+The committed fixtures are self-contained and need no Python environment.
 
 ## Target and provenance
 
@@ -49,7 +48,7 @@ incidence, and common drift shift. No simulated true parameter or posterior draw
 is used to initialize any run.
 
 Fixtures originate from `benchmarks/ddm.py`, `benchmarks/lnr.py` and
-`benchmarks/ddm_crossed.py` in the original development repository. `prepare.py`
+`benchmarks/ddm_crossed.py` in the original development repository. The original exporter
 records the source paths and the immutable crossed-data path. Reference values
 are used exclusively for likelihood parity, never as guides or initialization.
 The HDDM distribution's license and author attribution are retained in

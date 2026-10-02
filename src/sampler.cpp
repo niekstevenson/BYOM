@@ -11,8 +11,9 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-7"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
-      o.seed, o.online, o.store_predictors, o.collapse_covariance);
+    a(std::string("BYOM-8"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
+      o.seed, o.online, o.store_predictors, o.collapsed_every, o.hierarchy_sweeps,
+      o.transport_every, o.transport_acceptance);
     a(m.linear_offset);
     for (const auto &f : m.factors)
         a(f.name, f.evaluator, f.data_index, f.observations);
@@ -86,7 +87,7 @@ void scale_probabilities(const Model &m, SamplerRun &run) {
     }
 }
 void transport_record(TransportTuning &t, const KernelStats &s, const std::string &stage,
-                      bool adapt, bool hamiltonian) {
+                      bool adapt, bool hamiltonian, double target_acceptance) {
     auto key = [&](const std::string &x) {
         return stage + "_" + (hamiltonian ? "hamiltonian_" : "scalar_") + x;
     };
@@ -112,7 +113,7 @@ void transport_record(TransportTuning &t, const KernelStats &s, const std::strin
             }
         if (adapt)
             t.step_size = std::clamp(t.step_size * std::exp(std::pow(double(t.updates), -0.6) *
-                                                            (s.accepted.mean() - 0.65)),
+                                                            (s.accepted.mean() - target_acceptance)),
                                      1e-5, 0.5);
     }
 }
@@ -166,7 +167,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                       const SamplerRun& tuning, const std::vector<std::vector<int>>& methods,
                       int index, const std::string& stage,
                       const std::vector<TransportGeometry>& geometry,
-                      const std::vector<FixedGuide>& fixed_geometry, int cores, LevelExecutor* levels) {
+                      const std::vector<FixedGuide>& fixed_geometry, const SamplerOptions& o,
+                      const std::vector<bool>& associated, LevelExecutor& levels) {
     SweepStats out;
     out.fixed.resize(m.fixed.size());
     out.terms.resize(m.terms.size());
@@ -175,9 +177,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     out.scalar.resize(m.terms.size());
     for (const auto& t : m.terms) out.level_rows.emplace_back(t.levels(), 0);
     const auto before = scorer.cost.factor_rows;
-    centered_updates(m, state, rngs, cores);
-    std::vector<bool> associated(m.fixed.size(), false);
-    for (const auto& a : m.associations) associated[a.fixed] = true;
+    centered_updates(m, state, rngs, o.cores);
     const int due = m.fixed.empty() ? -1 : index % m.fixed.size();
     int phase = 0;
     for (size_t i = 0; i < m.fixed.size(); ++i)
@@ -190,37 +190,35 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     };
     for (size_t i = 0; i < m.terms.size(); ++i) {
         scorer.proposal_order = {phase++, 0, 0};
-        out.terms[i] = levels ? levels->update(state, rngs, i, tuning.term_scales[i],
-            methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe)
-            : collapsed_update(m, scorer, state, rngs, i, tuning.term_scales[i],
+        out.terms[i] = levels.update(state, rngs, i, tuning.term_scales[i],
             methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe);
         // Occasionally update effects with covariance integrated out.
-        if (levels && (index + 1) % 32 == 0) {
+        if ((index + 1) % o.collapsed_every == 0) {
             scorer.proposal_order = {phase++, 0, 0};
             out.refresh[i] = collapsed_update(m, scorer, state, rngs, i, tuning.term_scales[i],
                 methods[i], tuning.guidance.guide, tuning.independent_guide, stage);
         }
     }
     // Recenter population/effects and refresh covariance without changing predictors.
-    if (levels) gibbs_sweeps(m, state, rngs, 4, false, 1);
-    if (!m.shifts.empty()) gibbs_sweeps(m, state, rngs, 8, true, cores);
+    gibbs_sweeps(m, state, rngs, o.hierarchy_sweeps, false, 1);
+    if (!m.shifts.empty()) gibbs_sweeps(m, state, rngs, 8, true, o.cores);
     for (size_t i = 0; i < m.terms.size(); ++i) {
-        if (index % 2 == 0) {
+        if (index % o.transport_every == 0) {
             scorer.proposal_order = {phase++, 0, 0};
             out.hamiltonian[i] = hamiltonian_transport(m, scorer, state, rngs, i,
-                tuning.guidance.guide, geometry[i], tuning.transport[i].step_size, stage, cores);
+                tuning.guidance.guide, geometry[i], tuning.transport[i].step_size, stage, o.cores);
         }
         scorer.proposal_order = {phase++, 0, 0};
         Vec p = stage == "warmup" ? Vec::Constant(m.terms[i].dimension(), 1. / m.terms[i].dimension())
                                   : tuning.scale_probabilities[i];
-        out.scalar[i] = scalar_transport(m, scorer, state, rngs, i, geometry[i], p, stage, cores);
+        out.scalar[i] = scalar_transport(m, scorer, state, rngs, i, geometry[i], p, stage, o.cores);
     }
     out.rows = scorer.cost.factor_rows - before;
     return out;
 }
 void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
                    const std::vector<std::vector<int>>& methods, int index,
-                   const std::string& stage, bool adapt) {
+                   const std::string& stage, bool adapt, const SamplerOptions& o) {
     for (size_t i = 0; i < m.fixed.size(); ++i) {
         if (!stats.fixed[i].accepted.size()) continue;
         if (adapt) run.fixed_scales[i] = adapted(run.fixed_scales[i], stats.fixed[i].accepted.mean(),
@@ -239,8 +237,9 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
         if (stage == "production") record(run.term_movement[m.terms[i].name], stats.terms[i]);
         if (stage == "production" && stats.refresh[i].accepted.size())
             record(run.term_movement[m.terms[i].name + ":refresh"], stats.refresh[i]);
-        if (index % 2 == 0) transport_record(run.transport[i], stats.hamiltonian[i], stage, adapt, true);
-        transport_record(run.transport[i], stats.scalar[i], stage, false, false);
+        if (index % o.transport_every == 0)
+            transport_record(run.transport[i], stats.hamiltonian[i], stage, adapt, true, o.transport_acceptance);
+        transport_record(run.transport[i], stats.scalar[i], stage, false, false, o.transport_acceptance);
     }
     if (adapt) run.local.observe_sweep(m, run.state, stats.rows);
 }
@@ -259,9 +258,9 @@ struct ChainExecutor {
         std::vector<RNG> rngs{1};
         SweepStats stats;
         ProposalTape proposals;
-        std::unique_ptr<LevelExecutor> levels;
+        LevelExecutor levels;
         Chain(const Model& m, const std::vector<Likelihood>& callbacks, int cores, int first)
-            : scorer(m, callbacks, cores, first) {
+            : scorer(m, callbacks, cores, first), levels(scorer, 1, cores) {
             state.fixed.resize(1, m.fixed_dimension); state.effects.resize(1, m.effect_dimension);
             state.covariance.resize(1, m.covariance_dimension); state.loglik.resize(1, m.factor_count());
             state.predictors.assign(m.factor_count(), Mat(1, m.response_count()));
@@ -271,14 +270,14 @@ struct ChainExecutor {
     Scorer& shared;
     int cores, slots, per_chain;
     std::vector<std::unique_ptr<Chain>> chains;
-    ChainExecutor(const Model& m, Scorer& scorer, int count, int threads, bool collapse_covariance)
-        : model(m), shared(scorer), cores(threads), slots(std::min(count, threads)),
-          per_chain(threads) {
+    const SamplerOptions& options;
+    const std::vector<bool>& associated;
+    ChainExecutor(const Model& m, Scorer& scorer, const SamplerOptions& o, const std::vector<bool>& associated)
+        : model(m), shared(scorer), cores(o.cores), slots(std::min(o.chains, o.cores)),
+          per_chain(o.cores), options(o), associated(associated) {
         // Each chain may borrow the full shared thread pool; only scratch is reserved.
-        for (int c=0; c<count; ++c) {
+        for (int c=0; c<o.chains; ++c) {
             chains.emplace_back(new Chain(m, shared.evaluators, per_chain, (c % slots) * per_chain));
-            if (!collapse_covariance)
-                chains.back()->levels.reset(new LevelExecutor(chains.back()->scorer, 1, per_chain));
         }
     }
     void charge() {
@@ -298,7 +297,7 @@ struct ChainExecutor {
                         chain.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
                     }) : ProposalObserver{};
                     chain.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods,
-                                             index, stage, geometry, fixed_geometry, per_chain, chain.levels.get());
+                                             index, stage, geometry, fixed_geometry, options, associated, chain.levels);
                 }
             });
         } catch (...) { charge(); throw; }
@@ -431,8 +430,11 @@ SamplerRun load_checkpoint(const std::string &path) {
 SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                        const Progress &progress) {
     if (o.chains < 1 || o.iterations < 1 || o.warmup < 0 || o.population_sweeps < -1 ||
-        o.checkpoint_every < 1 || o.cores < 1)
+        o.checkpoint_every < 1 || o.cores < 1 || o.collapsed_every < 1 ||
+        o.hierarchy_sweeps < 0 || o.transport_every < 1)
         throw std::invalid_argument("invalid sampler counts");
+    if (!(o.transport_acceptance > 0 && o.transport_acceptance < 1))
+        throw std::invalid_argument("transport_acceptance must be between zero and one");
     if (!o.checkpoint.empty() && m.target_id.empty())
         throw std::invalid_argument("checkpointing requires target_id");
     if (o.resume && o.checkpoint.empty())
@@ -574,17 +576,17 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             scorer.observer = [&](int f, const Mat &x, const Mat &y, const Vec &a, const Vec &b) {
                 run.guidance.observe(f, x, y, a, b);
             };
+        std::vector<bool> associated(m.fixed.size(), false);
+        for (const auto& a : m.associations) associated[a.fixed] = true;
         std::unique_ptr<ChainExecutor> executor;
-        if (native_chains)
-            executor.reset(new ChainExecutor(m, scorer, o.chains, o.cores, o.collapse_covariance));
         std::unique_ptr<LevelExecutor> levels;
-        if (!executor && !o.collapse_covariance)
-            levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
+        if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated));
+        else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
         auto advance = [&](int index, const std::string& stage, bool adapt) {
             auto methods = run.local.methods();
             auto stats = executor ? executor->advance(run,methods,index,stage,geometry,fixed_geometry)
-                : transition(m,scorer,run.state,run.rngs,run,methods,index,stage,geometry,fixed_geometry,o.cores,levels.get());
-            observe_sweep(m,run,stats,methods,index,stage,adapt);
+                : transition(m,scorer,run.state,run.rngs,run,methods,index,stage,geometry,fixed_geometry,o,associated,*levels);
+            observe_sweep(m,run,stats,methods,index,stage,adapt,o);
         };
         while (run.warmup_completed < o.warmup) {
             notify("warmup", run.warmup_completed);

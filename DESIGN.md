@@ -1,9 +1,8 @@
 # Retained algorithm
 
 The active implementation is BYOM's native C++ core under `src/`, with public
-headers under `inst/include/byom/`. The Python files are the numerical port
-reference. The port preserves the target and transition composition below;
-RNG streams and floating-point trajectories differ across implementations.
+headers under `inst/include/byom/`. R prepares model declarations and calls this
+single implementation.
 
 For each factor f, the predictor is the sum of fixed-design and random-effect
 contributions. The target is the product of the supplied factor likelihoods,
@@ -65,16 +64,15 @@ posterior draws. Only the subsequent MCMC is retained.
    cyclically. The latter is an additional mixing move, not a requirement for
    the target. Score only factors incident to the updated block.
 3. For each random term, draw its auxiliary variables conditional on the old
-   covariance. By default, update levels sequentially with covariance integrated
-   out. With `local_update="conditional"`, hold covariance and update levels
-   independently. Redraw covariance after either sweep. The conditional path adds
-   a full collapsed sweep every 32 iterations, followed each iteration by four
-   population/effect/covariance Gibbs sweeps that preserve predictors. Apply
-   certified invariant shifts without querying the likelihood.
-4. For each term, supplement these moves with one scalar scale/effect transport
-   every sweep and a covariance/effect Hamiltonian transport every second sweep.
-   Both use quadratic guidance and exact endpoint corrections. The Hamiltonian
-   step transports covariance and effects together.
+   covariance, hold covariance while updating levels independently, then redraw
+   covariance. Every `collapsed_every` iterations (default 32), also update all
+   levels with covariance integrated out and restore covariance afterward.
+   Perform `hierarchy_sweeps` predictor-preserving Gibbs sweeps (default 4).
+   Apply certified invariant shifts without querying the likelihood.
+4. For each term, use one scalar scale/effect transport every sweep and one
+   covariance/effect Hamiltonian transport every `transport_every` sweeps
+   (default 2). Both use quadratic guidance and exact endpoint corrections.
+   Hamiltonian step size adapts toward `transport_acceptance` (default 0.65).
 
 The controller learns factorwise guide regressions and local Student/slice
 choices from paid proposals and trajectories. Global transport cadence remains
@@ -141,20 +139,20 @@ still use the current predictors. This changes neither the proposal nor its corr
 
 ## Correctness and accounting
 
-The conditional alternative uses
+The local sweep uses
 \(p(b_g\mid\Sigma,\mathrm{rest})\propto L_g(b_g)N(b_g;0,\Sigma)\).
 Each level's guide combines likelihood curvature with \(\Sigma^{-1}\); MH, slice
 and multiple-candidate weights all use the Gaussian conditional prior. The
 auxiliary update, product of local conditional kernels, and covariance update
 form an ordinary Gibbs composition. Collapsing is retained during population
-construction in both modes. An additional collapsed sweep every 32 iterations
+construction. An additional collapsed sweep every `collapsed_every` iterations
 temporarily integrates covariance out, updates effects sequentially, then restores
-covariance before any subsequent move. Four centered hierarchy Gibbs sweeps each
+covariance before any subsequent move. `hierarchy_sweeps` centered hierarchy Gibbs sweeps each
 iteration preserve predictors and need no likelihood calls. These are compositions
 of existing invariant kernels, not simultaneous collapsed proposals using stale
 scatter matrices. The cadences are empirical defaults, not optimality claims.
 Global transports and adaptation are unchanged. Extra collapsed movement is
-reported separately under `term:refresh`; its paid rows enter the controller's
+reported separately under `<term>:refresh`; its paid rows enter the controller's
 shared overhead, while each selected mechanism retains its direct row charge.
 
 Compiled membership assigns at most one level of a term to each factor, so
@@ -164,7 +162,11 @@ covariance precision is computed once per chain and term. A chain seeds each
 level's temporary RNG in model order. Paid proposals are replayed in deterministic
 level/bracket/factor/chain order after the workers join. Execution order therefore
 does not change draws or adaptation. Ordinary callbacks use the same conditional
-kernel on the calling thread. Structural setup is done once, before sampling.
+kernel on the calling thread. Structural setup is done once, before sampling. Input dimensions, model identities,
+prior validity and callback shape are checked at setup or resume. Mapping and
+matrix kernels trust those compiled contracts. During sampling, bounds and density
+comparisons decide acceptance; nonrepresentable transport endpoints are rejected
+once, before calling the likelihood.
 
 Every true query goes through `Scorer`. Costs include rejected
 brackets, construction probes, warm-up, retained endpoints and resume checks.
@@ -181,8 +183,7 @@ likelihood cache. The verification rows are charged.
 
 The focused tests cover proposal reversibility, Huang–Wand and transport
 mathematics, level-specific identities, graph compilation, cost/cache integrity,
-standalone imports and continuation through all phases. Frozen successful runs
-provide an independent numerical parity reference for the cleanup.
+continuation through all phases and native likelihood fixtures.
 
 ## Parameter draws and population moments
 

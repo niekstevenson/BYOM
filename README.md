@@ -41,14 +41,24 @@ adaptation information once per sweep, in deterministic proposal order. Construc
 and guide fitting use the same total worker limit. Serial/R callbacks remain on the
 calling thread. No separate parallelism options are needed.
 
-`local_update = "conditional"` holds population covariance fixed while updating
-participants in parallel, then redraws covariance. For crossed models, levels
-within each term run together; terms update in sequence. It supplements these
-sweeps with a collapsed sweep every 32 iterations and four likelihood-free
-population/effect/covariance updates per iteration to reduce conditioning dependence.
-The default, `local_update = "collapsed"`, integrates covariance
-out and updates levels sequentially. Both use the same likelihood-corrected
-proposals and controller. See [BENCHMARKS.md](BENCHMARKS.md) for the measured trade-off.
+The sampler holds population covariance fixed during parallel level updates,
+then redraws covariance. Crossed terms update in sequence. Periodic collapsed
+sweeps integrate covariance out, and extra hierarchy updates preserve predictors
+without evaluating the likelihood.
+
+Four direct arguments control the useful cost/mixing trade-offs:
+
+| Argument | Default | Effect |
+|---|---:|---|
+| `collapsed_every` | `32L` | Iterations between complete collapsed refreshes. |
+| `hierarchy_sweeps` | `4L` | Likelihood-free population/effect/covariance sweeps per iteration. |
+| `transport_every` | `2L` | Iterations between joint Hamiltonian covariance/effect transports. |
+| `transport_acceptance` | `0.65` | Acceptance target for the adapted Hamiltonian step size; higher targets generally give smaller steps. |
+
+Cadences must be positive integers; hierarchy sweeps may be zero. The acceptance
+target must lie strictly between zero and one. Local proposal scales and mechanism
+choices continue to adapt automatically. `adaptation = "warmup"` freezes tuning
+after warm-up. See [BENCHMARKS.md](BENCHMARKS.md) for the evidence behind the defaults.
 
 ## Native model and design construction
 
@@ -64,7 +74,7 @@ Parameter and covariate identifiers may contain dots, including names for future
 trend parameters such as `rate.alpha`.
 
 For multiple likelihood parameters, pass named formulas. Separate response
-formulas define separate random terms, as in the Python reference. To declare a
+formulas define separate random terms. To declare a
 joint covariance across response parameters, use `byom_graph()` with an explicit
 multichannel random-effect design. That API also accepts correlated fixed priors
 and factors with different providers. Explicit `associations` and `shifts` use
@@ -294,7 +304,5 @@ library and native example do not link R.
 
 [DESIGN.md](DESIGN.md) describes the retained mathematics;
 [CONTROLLER.md](CONTROLLER.md) describes adaptation assumptions;
-[BENCHMARKS.md](BENCHMARKS.md) separates historical Python results from native-port
-evidence. Existing Python files remain unchanged as the numerical port reference;
-the active package is BYOM's C++ implementation. No Python compatibility wrapper
-is introduced.
+[BENCHMARKS.md](BENCHMARKS.md) records native benchmark evidence. BYOM has one
+implementation: the C++ core, exposed through R and native headers.

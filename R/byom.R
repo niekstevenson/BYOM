@@ -96,23 +96,23 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 1000L,
                         adaptation = c("online", "warmup"), store_predictors = FALSE,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
-                        local_update = c("collapsed", "conditional")) {
+                        collapsed_every = 32L, hierarchy_sweeps = 4L,
+                        transport_every = 2L, transport_acceptance = 0.65) {
   adaptation <- match.arg(adaptation)
-  local_update <- match.arg(local_update)
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   invisible(lapply(model$likelihoods, .check_provider))
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
                        list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
                             seed = seed, population_sweeps = if (is.null(population_sweeps)) -1L else population_sweeps,
                             online = adaptation == "online", store_predictors = store_predictors,
-                            collapse_covariance = local_update == "collapsed",
+                            collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
+                            transport_every = transport_every, transport_acceptance = transport_acceptance,
                             checkpoint = if (is.null(checkpoint)) "" else checkpoint,
                             checkpoint_every = checkpoint_every, resume = resume,
                             progress = progress))
   result$model <- model$graph
   result$reporting_graph <- model$reporting_graph
   result$adaptation <- adaptation
-  result$local_update <- local_update
   class(result) <- "byom_fit"
   result
 }

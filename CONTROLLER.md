@@ -61,7 +61,8 @@ The batched transition draws eight independent candidates from a Student-t
 mixture and resamples them together with the incumbent using exact target/proposal
 weights. The mixture includes its component determinants. Conditional on the
 other levels and the Huang–Wand auxiliaries, its distribution is independent of
-the incumbent. Covariance is restored after the collapsed level scan.
+the incumbent. Ordinary sweeps condition on covariance; periodic collapsed
+refreshes integrate it out. Each sweep restores covariance before transport.
 
 Only factors touched by selected independence updates receive fresh quadratic
 charts at window boundaries. These charts belong to a separate guide; the

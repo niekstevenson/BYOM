@@ -46,12 +46,21 @@ m <- byom_model(location ~ 1 + x + (1 | group) + (1 | item), cross_data,
                 normal_likelihood(y, .5), target_id = "R-api-test")
 checkpoint <- tempfile(fileext = ".byom")
 a <- sample_mcmc(m, 20, chains = 4, warmup = 8, seed = 201, population_sweeps = 0,
-                 store_predictors = TRUE, checkpoint = checkpoint, progress = FALSE)
+                 store_predictors = TRUE, checkpoint = checkpoint, progress = FALSE,
+                 collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
 b <- sample_mcmc(m, 30, chains = 4, warmup = 8, seed = 201, population_sweeps = 0,
-                 store_predictors = TRUE, checkpoint = checkpoint, resume = TRUE, progress = FALSE)
+                 store_predictors = TRUE, checkpoint = checkpoint, resume = TRUE, progress = FALSE,
+                 collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
 full <- sample_mcmc(m, 30, chains = 4, warmup = 8, seed = 201, population_sweeps = 0,
-                    store_predictors = TRUE, progress = FALSE)
+                    store_predictors = TRUE, progress = FALSE,
+                    collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
 stopifnot(identical(b$draws, full$draws), b$cost$factor_rows - full$cost$factor_rows == 16)
+stopifnot(all(vapply(full$transport_diagnostics, function(x)
+  identical(x$counts[["production_hamiltonian_updates"]], 10), logical(1))))
+for (term in names(full$transport_diagnostics)) {
+  attempted <- full$term_acceptance[[paste0(term, ":refresh")]]$attempted
+  stopifnot(length(attempted) > 0, all(attempted == 16))
+}
 for (f in seq_along(y)) {
   expected <- dnorm(y[f], mean = b$draws$predictors[, , f, 1], sd = .5, log = TRUE)
   stopifnot(max(abs(b$draws$log_likelihood[, , f] - expected)) < 1e-12)

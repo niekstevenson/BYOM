@@ -289,10 +289,13 @@ void analytic_posterior() {
             "Gaussian posterior variance discrepancy");
     check_cache(m, run.state);
 }
-void checkpoint_continuation(bool collapsed) {
+void checkpoint_continuation() {
     Model m = gaussian_model(true);
     SamplerOptions o;
-    o.collapse_covariance = collapsed;
+    o.collapsed_every = 7;
+    o.hierarchy_sweeps = 2;
+    o.transport_every = 3;
+    o.transport_acceptance = .8;
     o.population_sweeps = 2;
     o.warmup = 70;
     o.iterations = 70;
@@ -354,10 +357,13 @@ void checkpoint_continuation(bool collapsed) {
     auto frozen = sample_mcmc(m, frozen_scorer, o);
     check_cache(m, frozen.state);
 }
-void failed_transition_checkpoint(bool collapsed) {
+void failed_transition_checkpoint() {
     Model m = gaussian_model(true);
     SamplerOptions o;
-    o.collapse_covariance = collapsed;
+    o.collapsed_every = 7;
+    o.hierarchy_sweeps = 2;
+    o.transport_every = 3;
+    o.transport_acceptance = .8;
     o.population_sweeps = 0;
     o.warmup = 3;
     o.iterations = 3;
@@ -419,10 +425,8 @@ int main() {
         transition_and_cost();
         parallel_panel();
         analytic_posterior();
-        for (bool collapsed : {true, false}) {
-            checkpoint_continuation(collapsed);
-            failed_transition_checkpoint(collapsed);
-        }
+        checkpoint_continuation();
+        failed_transition_checkpoint();
         std::cout << "sampler mathematical boundaries, caches, costs and continuation passed\n";
         return 0;
     } catch (const std::exception &e) {
