@@ -24,6 +24,7 @@ GaussianConditional conditional(const Mat &natural, const std::vector<Mat> &curv
     Mat P = precision(factor);
     GaussianConditional out;
     out.mean.resize(natural.rows(), natural.cols());
+    out.precision_chol.reserve(natural.rows());
     for (int g = 0; g < natural.rows(); ++g) {
         Mat L = cholesky(P + curvature[g]);
         Vec n = natural.row(g).transpose();
@@ -51,13 +52,13 @@ Mat conditioned_effects(const Mat &current, const GaussianConditional &old,
 }
 struct ScalarReference {
     Mat q, v, y;
+    std::vector<bool> varying;
     double log_calibration, log_prior_scale, prior_power;
-    double operator()(double log_scale) const {
+    double value(double log_scale, Vec& w, Vec& direction, Vec& residual) const {
         double value = log_scale - prior_power * logadd(0., 2 * log_scale - log_prior_scale),
                lr = log_scale - log_calibration;
-        Vec w(q.cols()), direction(q.cols()), residual(q.cols());
         for (int g = 0; g < q.rows(); ++g) {
-            bool changing = (v.row(g).array() != 0).any();
+            const bool changing = varying[g];
             double shift = changing ? std::max(0., lr) : 0.;
             w = q.row(g).transpose() * std::exp(-shift) +
                     v.row(g).transpose() * std::exp(changing ? lr - shift : 0.);
@@ -96,6 +97,7 @@ ScalarReference scalar_reference(const TransportGeometry &geometry, const Mat &o
     out.q.resize(G, d);
     out.v.resize(G, d);
     out.y.resize(G, d);
+    out.varying.resize(G);
     for (int g = 0; g < G; ++g) {
         const Mat &noise = geometry.noise[g];
         Mat product = noise.transpose() * without, projected = product * perpendicular,
@@ -106,6 +108,7 @@ ScalarReference scalar_reference(const TransportGeometry &geometry, const Mat &o
                            .transpose();
         out.y.row(g) =
             base.triangularView<Eigen::Lower>().solve(observation.row(g).transpose()).transpose();
+        out.varying[g] = (out.v.row(g).array() != 0).any();
     }
     Vec inverse_column = correlation.triangularView<Eigen::Lower>().solve(basis);
     out.log_calibration = std::log(calibration);
@@ -117,9 +120,10 @@ ScalarReference scalar_reference(const TransportGeometry &geometry, const Mat &o
 std::pair<double, std::uint64_t> slice_scale(RNG &rng, double current,
                                              const ScalarReference &reference) {
     std::uint64_t evaluations = 0;
+    Vec w(reference.q.cols()), direction(reference.q.cols()), residual(reference.q.cols());
     auto value = [&](double x) {
         ++evaluations;
-        double y = reference(x);
+        double y = reference.value(x, w, direction, residual);
         return y;
     };
     double start = value(current);

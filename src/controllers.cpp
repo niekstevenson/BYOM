@@ -188,17 +188,20 @@ Filter filter(const std::vector<RewardObservation> &observations, int levels, in
   return out;
 }
 double innovation_loss(const Filter &x, const VariancePrior &prior) {
+  const bool gaussian = std::isinf(prior.degrees);
+  const double log_scale = std::log(prior.scale), half = prior.degrees / 2,
+               gamma_half = gaussian ? 0 : std::lgamma(half),
+               log_half = gaussian ? 0 : std::log(half), rate = prior.degrees * prior.scale;
   double loss = 0;
   for (int i = 0; i < x.count.size(); ++i)
     if (x.count.data()[i] > 1) {
       double df = x.count.data()[i] - 1, scatter = x.scatter.data()[i];
-      if (std::isinf(prior.degrees))
-        loss += .5 * (df * std::log(prior.scale) + scatter / prior.scale);
+      if (gaussian)
+        loss += .5 * (df * log_scale + scatter / prior.scale);
       else {
-        const double half = prior.degrees / 2;
-        loss -= std::lgamma(half + df / 2) - std::lgamma(half) -
-                df / 2 * (std::log(half) + std::log(prior.scale)) -
-                (half + df / 2) * std::log1p(scatter / (prior.degrees * prior.scale));
+        loss -= std::lgamma(half + df / 2) - gamma_half -
+                df / 2 * (log_half + log_scale) -
+                (half + df / 2) * std::log1p(scatter / rate);
       }
       loss += .5 * x.logdet.data()[i];
     }

@@ -57,14 +57,16 @@ void student_geometry() {
         Mat P = (L * L.transpose()).inverse(), Q = P + D.transpose() * H * D;
         Vec expected =
             Q.inverse() * (P * mean + D.transpose() * (gradient - H * (complement - anchor)));
-        Guide guide{{QuadraticGuide{{anchor}, {gradient}, {H}}}};
+        Guide guide{{QuadraticGuide{{Vec::Zero(2), anchor}, {Vec::Zero(2), gradient},
+                                   {Mat::Zero(2, 2), H}}}};
+        const std::vector<Mat> designs{Mat::Zero(2, d), D};
         Mat eta(1, 2);
         eta.row(0) = (D * x + complement).transpose();
-        Conditional q = guide.conditional(x, P, mean, {D}, {0}, eta);
+        Conditional q = guide.conditional(x, P, mean, designs, {1}, eta);
         require((q.mean - expected).norm() < 1e-12, "Student conditional mean differs");
         require((q.precision_chol * q.precision_chol.transpose() - Q).norm() < 1e-11,
                 "Student precision factor orientation differs");
-        Candidate candidate = guide.candidate(rng, x, .8, P, mean, {D}, {0}, eta);
+        Candidate candidate = guide.candidate(rng, x, .8, P, mean, designs, {1}, eta);
         auto radius = [&](const Vec &value) {
             Vec residual = value - expected;
             return residual.dot(Q * residual);
@@ -74,7 +76,7 @@ void student_geometry() {
         require(std::abs(ratio - candidate.log_correction) < 1e-12,
                 "Student reversible-reference correction differs");
         eta.row(0) = (D * candidate.value + complement).transpose();
-        Conditional reverse = guide.conditional(candidate.value, P, mean, {D}, {0}, eta);
+        Conditional reverse = guide.conditional(candidate.value, P, mean, designs, {1}, eta);
         require((q.mean - reverse.mean).norm() < 1e-12,
                 "guide changes under its own block proposal");
     }

@@ -98,12 +98,19 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                          const std::string& kernel, const std::string& stage) {
     const int F = factors.size(), P = model.response_count();
     Mat result(state.chains(), F);
-    std::vector<std::vector<int>> selected(F);
-    std::vector<Mat> rows(F);
-    std::vector<Vec> values(F);
-    std::vector<Cost> used(F);
-    std::vector<int> native;
+    panel_.selected.resize(F);
+    panel_.rows.resize(F);
+    panel_.values.resize(F);
+    panel_.used.resize(F);
+    auto& selected = panel_.selected;
+    auto& rows = panel_.rows;
+    auto& values = panel_.values;
+    auto& used = panel_.used;
+    auto& native = panel_.native;
+    native.clear();
     for (int j = 0; j < F; ++j) {
+        selected[j].clear();
+        used[j] = {};
         const int f = factors[j];
         result.col(j) = state.loglik.col(f);
         for (int c : chains)
@@ -169,6 +176,13 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
 }
 Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs,
                     const std::string &kernel, const std::string &stage) {
+    if (new_rows.rows() == 1) {
+        if ((new_rows.row(0).array() == old_rows.row(0).array()).all())
+            return old_logs;
+        Vec result = score(f, new_rows, kernel, stage);
+        if (observer) observer(f, old_rows, new_rows, old_logs, result);
+        return result;
+    }
     std::vector<int> selected;
     for (int i = 0; i < new_rows.rows(); ++i)
         if ((new_rows.row(i).array() != old_rows.row(i).array()).any())

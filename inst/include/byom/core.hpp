@@ -34,8 +34,10 @@ inline Vec normal_vector(RNG& rng, int n) {
 inline Mat symmetric(const Mat& a) { return (a+a.transpose())*0.5; }
 // Model priors are checked at compilation; sampling matrices are SPD by construction.
 inline Mat cholesky(const Mat& a) {
-    Eigen::LLT<Mat> llt(symmetric(a));
-    return Mat(llt.matrixL());
+    Mat lower = symmetric(a);
+    Eigen::LLT<Eigen::Ref<Mat>> llt(lower);
+    lower.triangularView<Eigen::StrictlyUpper>().setZero();
+    return lower;
 }
 inline Mat precision(const Mat& lower) {
     Mat inverse = lower.triangularView<Eigen::Lower>().solve(Mat::Identity(lower.rows(), lower.cols()));

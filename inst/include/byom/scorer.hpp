@@ -25,6 +25,13 @@ public:
     Mat initial_panel(const std::vector<Mat>& predictors,const std::string& kernel,
                       const std::string& stage);
 private:
+    struct PanelScratch {
+        std::vector<std::vector<int>> selected;
+        std::vector<Mat> rows;
+        std::vector<Vec> values;
+        std::vector<Cost> used;
+        std::vector<int> native;
+    } panel_;
     int cores_ = 1, worker_offset_ = -1;
     void charge(int factor, const Cost& used, const std::string& kernel,
                 const std::string& stage);

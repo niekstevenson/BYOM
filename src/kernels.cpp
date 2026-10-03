@@ -138,12 +138,6 @@ void set_term_values(State &state, const RandomTerm &term, int chain, const Mat 
         state.effects.row(chain).segment(term.effect_offset + g * term.dimension(),
                                          term.dimension()) = values.row(g);
 }
-std::vector<Mat> selected_design(const std::vector<Mat> &design, const std::vector<int> &factors) {
-    std::vector<Mat> out;
-    for (int f : factors)
-        out.push_back(design[f]);
-    return out;
-}
 Mat predictor_row(const State &state, int chain, const std::vector<int> &factors, int p) {
     Mat out(factors.size(), p);
     for (int j = 0; j < int(factors.size()); ++j)
@@ -158,8 +152,9 @@ Vec gaussian_draw(RNG &rng, const Mat &precision_matrix, const Vec &natural) {
     Vec out = mean + L.transpose().triangularView<Eigen::Upper>().solve(k_normal(rng, d));
     return out;
 }
-double student_reference(const Vec &x, const Conditional &q) {
-    Vec white = q.precision_chol.transpose() * (x - q.mean);
+double student_reference(const Vec &x, const Conditional &q, Vec &delta, Vec &white) {
+    delta = x - q.mean;
+    white.noalias() = q.precision_chol.transpose() * delta;
     double radius = white.squaredNorm();
     return -.5 * (5 + x.size()) * std::log1p(radius / 5.);
 }
@@ -311,7 +306,6 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
     if (!methods.empty() && methods[g] == d + 1) {
         constexpr int K = 8;
         const auto &factors = t.level_factors[g];
-        const auto designs = selected_design(t.design, factors);
         const int F = factors.size(), P = model.response_count();
         const auto level_rows = scorer.cost.factor_rows;
         Mat current(C, d), candidates(C * K, d), weights(C, K + 1);
@@ -321,16 +315,18 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
             const Mat &prior_precision = priors[c].precision;
             Mat eta = predictor_row(state, c, factors, P);
             std::vector<Conditional> references;
+            references.reserve(independent.components.size());
             for (const auto &chart : independent.components)
                 references.push_back(chart.conditional(x, prior_precision, Vec::Zero(d),
-                                                       designs, factors, eta));
+                                                       t.design, factors, eta));
             Vec normalizers(references.size()), density(references.size());
             for (int j = 0; j < int(references.size()); ++j)
                 normalizers[j] = references[j].precision_chol.diagonal().array().log().sum();
             const double log_components = std::log(double(references.size()));
+            Vec delta(d), white(d);
             auto log_proposal = [&](const Vec &value) {
                 for (int j = 0; j < int(references.size()); ++j)
-                    density[j] = student_reference(value, references[j]) + normalizers[j];
+                    density[j] = student_reference(value, references[j], delta, white) + normalizers[j];
                 return logsumexp(density) - log_components;
             };
             weights(c, 0) = priors[c].log_density(x) - log_proposal(x);
@@ -389,13 +385,13 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
         return;
     }
     const auto &factors = t.level_factors[g];
-    auto designs = selected_design(t.design, factors);
     const int F = factors.size(),
               slice_dim = methods.empty() ? 0 : methods[g];
     auto level_rows = scorer.cost.factor_rows;
     Mat current(C, d), candidate(C, d);
     Vec ratio(C);
     std::vector<Conditional> conditionals;
+    conditionals.reserve(C);
     for (int c = 0; c < C; ++c) {
         current.row(c) = values[c].row(g);
         Vec x = current.row(c).transpose();
@@ -403,10 +399,10 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
         Mat eta = predictor_row(state, c, factors, model.response_count());
         if (slice_dim) {
             conditionals.push_back(
-                guide.conditional(x, prior_precision, Vec::Zero(d), designs, factors, eta));
+                guide.conditional(x, prior_precision, Vec::Zero(d), t.design, factors, eta));
         } else {
             Candidate prop = guide.candidate(rngs[c], x, scales[g], prior_precision,
-                                             Vec::Zero(d), designs, factors, eta);
+                                             Vec::Zero(d), t.design, factors, eta);
             candidate.row(c) = prop.value.transpose();
             ratio[c] = prop.log_correction + priors[c].log_density(prop.value) -
                        priors[c].log_density(x);
@@ -415,6 +411,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
     std::vector<Mat> proposed(F);
     Mat proposed_logs(C, F);
     if (slice_dim) {
+        Vec reference_delta(d), reference_white(d);
         Mat centered = Mat::Zero(C, d), directions = Mat::Zero(C, d);
         Vec angles(C), lower(C), upper(C), threshold(C);
         std::vector<int> pending(C);
@@ -435,7 +432,8 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
             for (int f : factors)
                 ll += state.loglik(c, f);
             threshold[c] = ll + priors[c].log_density(x) -
-                           student_reference(x, conditionals[c]) + std::log(uniform(rngs[c]));
+                           student_reference(x, conditionals[c], reference_delta, reference_white) +
+                           std::log(uniform(rngs[c]));
             angles[c] = 2 * pi * uniform(rngs[c]);
             lower[c] = angles[c] - 2 * pi;
             upper[c] = angles[c];
@@ -476,7 +474,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 int c = pending[r];
                 Vec x = endpoints.row(r).transpose();
                 double residual = logs.row(r).sum() + priors[c].log_density(x) -
-                                  student_reference(x, conditionals[c]);
+                                  student_reference(x, conditionals[c], reference_delta, reference_white);
                 if (residual > threshold[c]) {
                     candidate.row(c) = endpoints.row(r);
                     for (int j = 0; j < F; ++j) {
@@ -579,6 +577,8 @@ struct LevelExecutor::Impl {
     int cores;
     std::vector<std::unique_ptr<Scorer>> workers;
     std::vector<std::vector<RNG>> rngs;
+    std::vector<std::vector<uint64_t>> seeds;
+    std::vector<std::vector<int>> order;
     std::vector<ProposalTape> proposals;
     std::vector<uint64_t> rows;
     Impl(Scorer& scorer, int chains, int threads) : shared(scorer), cores(threads) {
@@ -587,12 +587,23 @@ struct LevelExecutor::Impl {
             [](const auto& p) { return bool(p.evaluate_worker); });
         if (!native) cores = 1;
         int levels = 0;
-        for (const auto& t : m.terms) levels = std::max(levels, t.levels());
+        for (const auto& t : m.terms) {
+            levels = std::max(levels, t.levels());
+            order.emplace_back(t.levels());
+            std::iota(order.back().begin(), order.back().end(), 0);
+            std::vector<uint64_t> observations(t.levels(), 0);
+            for (int g = 0; g < t.levels(); ++g)
+                for (int f : t.level_factors[g]) observations[g] += m.factors[f].observations;
+            std::stable_sort(order.back().begin(), order.back().end(), [&](int a, int b) {
+                return observations[a] > observations[b];
+            });
+        }
         cores = std::min(cores, std::max(1, levels));
         for (int w = 0; w < cores; ++w)
             workers.emplace_back(new Scorer(m, shared.evaluators, 1,
                 native ? std::max(0, shared.worker_offset()) + w : -1));
         rngs.assign(levels, std::vector<RNG>(chains));
+        seeds.assign(levels, std::vector<uint64_t>(chains));
         proposals.resize(levels);
         rows.resize(levels);
     }
@@ -623,7 +634,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
         aux.push_back(hw_auxiliary(rngs[c], factors.back(), t.df, t.scale));
         priors.push_back({factors.back(), precision(factors.back()), 0});
         // Seeds are consumed in model order, independent of execution order.
-        for (int g = 0; g < G; ++g) work.rngs[g][c].seed(rngs[c]());
+        for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
     }
     KernelStats stats;
     stats.accepted = Mat::Zero(C, G);
@@ -632,8 +643,10 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
     try {
         parallel_for(work.cores, work.cores, [&](int w) {
             auto& local = *work.workers[w];
-            for (int g = next.fetch_add(1, std::memory_order_relaxed); g < G;
-                 g = next.fetch_add(1, std::memory_order_relaxed)) {
+            for (int task = next.fetch_add(1, std::memory_order_relaxed); task < G;
+                 task = next.fetch_add(1, std::memory_order_relaxed)) {
+                const int g = work.order[term][task];
+                for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
                 auto& tape = work.proposals[g];
                 tape.keys.clear(); tape.values.clear();
                 local.proposal_order = scorer.proposal_order;

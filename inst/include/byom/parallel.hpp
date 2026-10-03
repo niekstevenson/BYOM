@@ -1,6 +1,7 @@
 #pragma once
 #include <tbb/parallel_for.h>
 #include <algorithm>
+#include <atomic>
 
 namespace byom {
 template<class Function> void parallel_for(int cores, int count, const Function &function) {
@@ -9,11 +10,14 @@ template<class Function> void parallel_for(int cores, int count, const Function 
             function(i);
         return;
     }
-    const int chunks = std::min(cores, count);
-    tbb::parallel_for(0, chunks, [&](int chunk) {
-        const int begin = count * chunk / chunks;
-        const int end = count * (chunk + 1) / chunks;
-        for (int i = begin; i < end; ++i)
+    if (count <= cores) {
+        tbb::parallel_for(0, count, function);
+        return;
+    }
+    std::atomic<int> next{0};
+    tbb::parallel_for(0, cores, [&](int) {
+        for (int i = next.fetch_add(1, std::memory_order_relaxed); i < count;
+             i = next.fetch_add(1, std::memory_order_relaxed))
             function(i);
     });
 }

@@ -420,14 +420,13 @@ PopulationReduction reduce_population(const Model &model, const State &state,
                      const std::vector<Mat> &design, const std::vector<int> &factors) {
     if (factors.empty())
       return;
-    const auto selected_design = select_designs(design, factors);
     for (int c = 0; c < population; ++c) {
       Mat eta(factors.size(), model.response_count());
       for (size_t j = 0; j < factors.size(); ++j)
         eta.row(j) = state.predictors[factors[j]].row(c);
       const Vec value = current.row(c).transpose();
       Conditional ref =
-          guide.conditional(value, precision[c], prior, selected_design, factors, eta);
+          guide.conditional(value, precision[c], prior, design, factors, eta);
       const double radius =
           (ref.precision_chol.transpose() * (value - ref.mean)).squaredNorm() / current.cols();
       maximum[c] = std::isfinite(radius) ? std::max(maximum[c], radius)

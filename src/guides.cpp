@@ -42,7 +42,7 @@ Candidate reference_candidate(RNG &rng, const Vec &current, double scale, const 
   white = q.precision_chol.transpose() * (value - q.mean);
   const double correction = .5 * (5 + current.size()) *
                             (std::log1p(white.squaredNorm() / 5) - std::log1p(old_radius / 5));
-  return {value, correction};
+  return {std::move(value), correction};
 }
 Vec component_logs(const Vec &x, const std::vector<Conditional> &refs) {
   Vec out(refs.size());
@@ -60,6 +60,7 @@ Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int coun
   if (count == 1 || uniform(rng) < .8)
     return reference_candidate(rng, current, scale, reference(0));
   std::vector<Conditional> refs;
+  refs.reserve(count);
   for (int i = 0; i < count; ++i)
     refs.push_back(reference(i));
   const double old_log = logsumexp(component_logs(current, refs));
@@ -69,17 +70,18 @@ Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int coun
       selected.mean + selected.precision_chol.transpose().triangularView<Eigen::Upper>().solve(
                           normal_vector(rng, current.size())) /
                           std::sqrt(mixing);
-  return {value, old_log - logsumexp(component_logs(value, refs))};
+  const double correction = old_log - logsumexp(component_logs(value, refs));
+  return {std::move(value), correction};
 }
 std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart, int factor,
                                                     const std::deque<PaidPair> &pairs) {
   const int n = pairs.size(), p = chart.anchors[factor].size(), q = p + p * (p + 1) / 2;
   Mat design(n, q);
-  Vec residual(n), row_scale(n);
+  Vec residual(n), row_scale(n), direction(p), midpoint(p);
   for (int i = 0; i < n; ++i) {
     const auto &x = pairs[i];
-    Vec direction = x.new_value - x.old_value,
-        midpoint = .5 * (x.new_value + x.old_value) - chart.anchors[factor];
+    direction = x.new_value - x.old_value;
+    midpoint = .5 * (x.new_value + x.old_value) - chart.anchors[factor];
     design.row(i).head(p) = direction.transpose();
     int k = p;
     for (int a = 0; a < p; ++a)
@@ -89,7 +91,7 @@ std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart,
     const double difference = x.new_log - x.old_log;
     row_scale[i] = 1 / (1 + std::abs(difference));
     residual[i] = row_scale[i] *
-                  (difference - chart.difference(factor, x.old_value, x.new_value));
+        (difference - direction.dot(chart.gradients[factor] - chart.precisions[factor] * midpoint));
     design.row(i) *= row_scale[i];
   }
   Vec scales = design.array().square().colwise().mean().sqrt();
@@ -290,7 +292,7 @@ Conditional QuadraticGuide::conditional(const Vec &current, const Mat &prior_pre
   Vec linear = prior_precision * prior_mean;
   for (size_t j = 0; j < factors.size(); ++j) {
     const int f = factors[j];
-    const Mat &d = designs[j];
+    const Mat &d = designs[f];
     Mat weighted = d.transpose() * precisions[f];
     precision.noalias() += weighted * d;
     const Vec other = predictors.row(j).transpose() - d * current - anchors[f];
@@ -299,7 +301,7 @@ Conditional QuadraticGuide::conditional(const Vec &current, const Mat &prior_pre
   Mat chol = cholesky(precision);
   Vec mean = chol.transpose().triangularView<Eigen::Upper>().solve(
       chol.triangularView<Eigen::Lower>().solve(linear));
-  return {mean, chol};
+  return {std::move(mean), std::move(chol)};
 }
 Conditional Guide::conditional(const Vec &current, const Mat &precision, const Vec &mean,
                                const std::vector<Mat> &design, const std::vector<int> &factors,
