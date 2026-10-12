@@ -5,6 +5,7 @@
 
 using namespace Rcpp;
 using namespace byom_r;
+SEXP cpp_draws(Rcpp::List, Rcpp::List, std::string, std::string, SEXP);
 namespace {
 std::vector<std::string> names(SEXP value) {
     SEXP raw = Rf_getAttrib(value, R_NamesSymbol);
@@ -81,7 +82,8 @@ Rcpp::List cpp_parameter_designs(Rcpp::List designs, Rcpp::CharacterVector outpu
 // [[Rcpp::export]]
 Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string group,
                                  Rcpp::List mean_designs, Rcpp::List prior,
-                                 Rcpp::NumericVector constants, Rcpp::List blocks,
+                                 Rcpp::NumericVector constants, Rcpp::List covariance_blocks,
+                                 Rcpp::List likelihood_blocks,
                                  Rcpp::IntegerVector observations, Rcpp::List options,
                                  std::string target_id) {
     auto declared = parameter_designs(designs);
@@ -112,20 +114,54 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
         p.scale = vector(as<NumericVector>(prior["scale"]));
         p.scale_names = names(prior["scale"]);
     }
-    std::vector<std::pair<std::string, std::vector<std::string>>> partition;
-    auto block_names = names(blocks);
-    if (block_names.size() != size_t(blocks.size()))
-        stop("blocks must be a named list");
-    for (int j = 0; j < blocks.size(); ++j)
-        partition.push_back({block_names[j], as<std::vector<std::string>>(blocks[j])});
+    auto partition = [](const List& blocks, const char* argument) {
+        std::vector<std::pair<std::string, std::vector<std::string>>> result;
+        auto block_names = names(blocks);
+        if (block_names.size() != size_t(blocks.size()))
+            stop(std::string(argument) + " must be a named list");
+        for (int j = 0; j < blocks.size(); ++j)
+            result.push_back({block_names[j], as<std::vector<std::string>>(blocks[j])});
+        return result;
+    };
     byom::CoefficientConstants fixed{names(constants), vector(constants)};
     auto model =
         byom::compile_coefficient_model(declared, data_frame(data), group, mean, p, fixed,
-                                        partition, as<std::vector<int>>(observations), target_id);
+                                        partition(covariance_blocks, "covariance_blocks"),
+                                        as<std::vector<int>>(observations), target_id,
+                                        partition(likelihood_blocks, "likelihood_blocks"));
     parameter_options(model.reporting, options);
     return List::create(
         _["graph"] = model_list(model.sampling), _["reporting_graph"] = model_list(model.reporting),
         _["observation_groups"] = IntegerVector(model.membership.data(),
                                                 model.membership.data() + model.membership.size()) +
                                   1);
+}
+
+// [[Rcpp::export]]
+SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
+    auto source = model_value(graph);
+    if (source.factors.front().columns.empty())
+        return cpp_draws(graph, draws, "individual", "linear", R_NilValue);
+    auto groups = byom::grouping_index(source.design_data, source.grouping_variables);
+    const int G = groups.names.size(), K = source.response_count();
+    auto model = source;
+    model.factors.clear();
+    model.fixed[0].design.assign(G, byom::Mat::Zero(K, model.fixed[0].dimension()));
+    for (auto& term : model.terms) {
+        term.design.assign(G, byom::Mat::Zero(K, term.dimension()));
+        term.membership = byom::IVec::LinSpaced(G, 0, G - 1);
+    }
+    model.design_data.rows = G;
+    auto& identities = model.design_data.columns.begin()->second;
+    identities.values = groups.names;
+    identities.missing.clear();
+    for (int g = 0; g < G; ++g) model.factors.push_back({groups.names[g], 0, g, 1});
+    for (int f = 0; f < source.factor_count(); ++f) {
+        const int g = groups.values[f];
+        model.fixed[0].design[g] += source.fixed[0].design[f];
+        for (int t = 0; t < int(model.terms.size()); ++t)
+            model.terms[t].design[g] += source.terms[t].design[f];
+    }
+    model.compile();
+    return cpp_draws(model_list(model), draws, "individual", "linear", R_NilValue);
 }

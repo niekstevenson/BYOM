@@ -29,7 +29,7 @@ struct CoefficientConstants {
 };
 struct CoefficientModels {
     Model sampling, reporting;
-    // Maps original observation rows to the sampling graph's factors.
+    // Maps original observation rows to grouping levels.
     IVec membership;
 };
 
@@ -37,8 +37,9 @@ CoefficientModels compile_coefficient_model(
     const std::vector<ParameterDesign> &designs, const DataFrame &data, const std::string &group,
     const std::vector<MeanDesign> &mean_designs = {}, const CoefficientPrior &prior = {},
     const CoefficientConstants &constants = {},
-    const std::vector<std::pair<std::string, std::vector<std::string>>> &blocks = {},
-    const std::vector<int> &observation_count = {}, const std::string &target_id = "");
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &covariance_blocks = {},
+    const std::vector<int> &observation_count = {}, const std::string &target_id = "",
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks = {});
 
 // Compile the same named observation mapping used by the reporting graph.
 MappingPlan coefficient_mapping(const std::vector<std::string> &coefficients,

@@ -12,6 +12,7 @@ struct Factor {
     int evaluator = 0;
     int data_index = 0;
     int observations = 1;
+    std::vector<int> columns; // Native callback inputs; empty means all predictor channels.
 };
 
 struct FixedBlock {
@@ -25,6 +26,13 @@ struct FixedBlock {
     int dimension() const { return static_cast<int>(coefficient_names.size()); }
 };
 
+struct LocalBlock {
+    std::vector<int> columns, other;
+    std::vector<Mat> design; // Empty for a full block: reuse RandomTerm::design.
+    std::vector<std::vector<int>> level_factors;
+    int dimension() const { return static_cast<int>(columns.size()); }
+};
+
 struct RandomTerm {
     std::string name;
     std::vector<std::string> level_names, coefficient_names;
@@ -36,7 +44,10 @@ struct RandomTerm {
     int effect_offset = 0, covariance_offset = 0;
     std::vector<std::vector<int>> level_factors;
     std::vector<int> affected;
+    std::vector<LocalBlock> local_blocks;
+    int local_size = 0;
     int dimension() const { return static_cast<int>(coefficient_names.size()); }
+    int local_dimension() const { return local_size; }
     int levels() const { return static_cast<int>(level_names.size()); }
     int covariance_dimension() const { return dimension() * (dimension() + 1) / 2; }
 };

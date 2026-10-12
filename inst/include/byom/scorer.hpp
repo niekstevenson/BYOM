@@ -27,12 +27,14 @@ public:
 private:
     struct PanelScratch {
         std::vector<std::vector<int>> selected;
-        std::vector<Mat> rows;
+        std::vector<Mat> rows, inputs;
         std::vector<Vec> values;
         std::vector<Cost> used;
         std::vector<int> native;
     } panel_;
+    Mat input_;
     int cores_ = 1, worker_offset_ = -1;
+    const Mat& likelihood_rows(int factor, const Mat& rows, Mat& input) const;
     void charge(int factor, const Cost& used, const std::string& kernel,
                 const std::string& stage);
 };

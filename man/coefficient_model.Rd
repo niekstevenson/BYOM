@@ -3,7 +3,8 @@
 \title{Compile a hierarchy of observation-model coefficients}
 \usage{
 coefficient_model(designs, data, group, likelihood = NULL,
-  mean_designs = NULL, prior = list(), blocks = NULL,
+  mean_designs = NULL, prior = list(), covariance_blocks = NULL,
+  likelihood_blocks = NULL,
   constants = numeric(), links = character(), offset = 0, multiplier = 1,
   target_id = "", observation_count = NULL)
 }
@@ -22,15 +23,24 @@ identify distinct population coefficients. Omitted coefficients use an intercept
 population coefficients, Huang--Wand \code{df}, and \code{scale} for sampled
 coefficients. Names align coordinates. Defaults are zero mean, covariance
 \eqn{100I}, two degrees of freedom, and unit scale.}
-\item{blocks}{Optional named partition of sampled coefficient names into
+\item{covariance_blocks}{Optional named partition of sampled coefficient names into
 independent Huang--Wand covariance blocks. The default is one full block.}
+\item{likelihood_blocks}{Optional named list of disjoint likelihood blocks, each
+with \code{coefficients} (sampled coefficient names) and \code{likelihood}
+(a native BYOM provider). The blocks must partition the sampled coefficients.
+Each provider receives only its declared coefficients, in declaration order,
+and a zero-based group index. Blocks retain the full population covariance and
+are updated conditionally in sequence within each group. Supply either
+\code{likelihood} or \code{likelihood_blocks}.}
 \item{constants}{Named coefficient values excluded from the sampling state.
 Infinite values are allowed only for constant-only observation parameter rows.}
 \item{links, offset, multiplier}{Parameter transformations, applied after the
 observation design: \code{offset + multiplier * link(value)}.}
 \item{target_id}{Identifier for checkpoint target checks.}
-\item{observation_count}{One positive integer or one per group. Defaults to the
-number of observation rows belonging to each group.}
+\item{observation_count}{One positive integer or one per group, applied to each
+likelihood block. A named list matching \code{likelihood_blocks} supplies separate
+counts per block. Defaults to the number of observation rows belonging to each
+group. These counts record likelihood cost; providers own their task data.}
 }
 \description{Compiles group coefficients as a Gaussian mixed model and retains a
 second design graph for the same draws on observation parameters. Population
@@ -38,3 +48,14 @@ reporting uses the existing analytic Gaussian moment engine.}
 \value{A \code{byom_model} accepted by \code{sample_mcmc} and \code{sample_prior}.}
 \seealso{\code{\link{parameter_designs}}, \code{\link{draws}},
 \code{\link{coefficient_draws}}}
+\examples{
+data <- data.frame(participant = c("p1", "p2"))
+model <- coefficient_model(
+  designs = list(a = matrix(1, 2, 1, dimnames = list(NULL, "a")),
+                 b = matrix(1, 2, 1, dimnames = list(NULL, "b"))),
+  data = data, group = "participant",
+  likelihood_blocks = list(
+    task_a = list(coefficients = "a", likelihood = normal_likelihood(c(0, 1))),
+    task_b = list(coefficients = "b", likelihood = normal_likelihood(c(1, 2)))))
+# One joint 2-by-2 population covariance; two likelihood factors per participant.
+}

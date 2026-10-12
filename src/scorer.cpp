@@ -35,11 +35,20 @@ void Scorer::charge(int f, const Cost& used, const std::string& kernel, const st
     evaluator_cost[std::to_string(model.factors[f].evaluator)] += used;
 }
 
+const Mat& Scorer::likelihood_rows(int f, const Mat& rows, Mat& input) const {
+    const auto& columns = model.factors[f].columns;
+    if (columns.empty()) return rows;
+    input.resize(rows.rows(), columns.size());
+    for (int j = 0; j < int(columns.size()); ++j) input.col(j) = rows.col(columns[j]);
+    return input;
+}
+
 Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::string &stage) {
     if (rows.rows() == 0)
         return Vec(0);
     const auto &factor = model.factors[f];
     const auto &evaluator = evaluators[factor.evaluator];
+    const Mat& input = likelihood_rows(f, rows, input_);
     if (worker_offset_ >= 0 && cores_ > 1 && rows.rows() > 1) {
         const int count = std::min(cores_, int(rows.rows()));
         Vec result(rows.rows());
@@ -60,7 +69,7 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
                 const auto start = std::chrono::steady_clock::now();
                 try {
                     result.segment(begin, end - begin) = evaluator.evaluate_worker(
-                        factor.data_index, rows.middleRows(begin, end - begin), worker_offset_ + worker);
+                        factor.data_index, input.middleRows(begin, end - begin), worker_offset_ + worker);
                 } catch (...) {
                     used.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     throw;
@@ -84,8 +93,8 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
     };
     Vec result;
     try {
-        result = worker_offset_ >= 0 ? evaluator.evaluate_worker(factor.data_index, rows, worker_offset_)
-                                    : evaluator(factor.data_index, rows);
+        result = worker_offset_ >= 0 ? evaluator.evaluate_worker(factor.data_index, input, worker_offset_)
+                                    : evaluator(factor.data_index, input);
     } catch (...) {
         charge();
         throw;
@@ -100,6 +109,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
     Mat result(state.chains(), F);
     panel_.selected.resize(F);
     panel_.rows.resize(F);
+    panel_.inputs.resize(F);
     panel_.values.resize(F);
     panel_.used.resize(F);
     auto& selected = panel_.selected;
@@ -137,6 +147,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                  task < int(native.size()); task = next.fetch_add(1, std::memory_order_relaxed)) {
                 const int j = native[task];
                 const auto& factor = model.factors[factors[j]];
+                const Mat& input = likelihood_rows(factors[j], rows[j], panel_.inputs[j]);
                 auto& count = used[j];
                 count.factor_rows = rows[j].rows();
                 count.observation_rows = count.factor_rows * factor.observations;
@@ -144,7 +155,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                 count.same_factor_grouped_rows = rows[j].rows() > 1 ? rows[j].rows() : 0;
                 const auto start = std::chrono::steady_clock::now();
                 try {
-                    values[j] = evaluators[factor.evaluator].evaluate_worker(factor.data_index, rows[j], std::max(0, worker_offset_) + worker);
+                    values[j] = evaluators[factor.evaluator].evaluate_worker(factor.data_index, input, std::max(0, worker_offset_) + worker);
                 } catch (...) {
                     count.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     throw;

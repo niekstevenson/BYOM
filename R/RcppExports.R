@@ -21,12 +21,28 @@ cpp_sample <- function(graph, likelihoods, options) {
     .Call(`_BYOM_cpp_sample`, graph, likelihoods, options)
 }
 
+cpp_bridge <- function(graph, providers, draws, cores, repetitions, seed) {
+    .Call(`_BYOM_cpp_bridge`, graph, providers, draws, cores, repetitions, seed)
+}
+
 cpp_parameter_designs <- function(designs, outputs) {
     .Call(`_BYOM_cpp_parameter_designs`, designs, outputs)
 }
 
-cpp_coefficient_model <- function(designs, data, group, mean_designs, prior, constants, blocks, observations, options, target_id) {
-    .Call(`_BYOM_cpp_coefficient_model`, designs, data, group, mean_designs, prior, constants, blocks, observations, options, target_id)
+cpp_coefficient_model <- function(designs, data, group, mean_designs, prior, constants, covariance_blocks, likelihood_blocks, observations, options, target_id) {
+    .Call(`_BYOM_cpp_coefficient_model`, designs, data, group, mean_designs, prior, constants, covariance_blocks, likelihood_blocks, observations, options, target_id)
+}
+
+cpp_coefficient_draws <- function(graph, draws) {
+    .Call(`_BYOM_cpp_coefficient_draws`, graph, draws)
+}
+
+cpp_hypothesis_design <- function(graph, formula) {
+    .Call(`_BYOM_cpp_hypothesis_design`, graph, formula)
+}
+
+cpp_hypothesis_normal <- function(graph, draws, weights, offset, H0) {
+    .Call(`_BYOM_cpp_hypothesis_normal`, graph, draws, weights, offset, H0)
 }
 
 cpp_prior <- function(graph, iterations, seed, effects) {

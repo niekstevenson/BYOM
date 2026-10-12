@@ -9,9 +9,11 @@ Description: Native likelihood-corrected Monte Carlo sampling for additive Gauss
     proposal guides and staged parameter mapping for custom compiled models.
     Maps joint prior and posterior draws and computes analytic population
     parameter moments under Gaussian identity, exponential and probit links.
+    Estimates marginal likelihoods with native parallel Warp-III bridge sampling.
+    Tests scalar population-mean hypotheses using Savage-Dickey density ratios.
 License: GPL-3
 Encoding: UTF-8
-Imports: Rcpp, RcppParallel, stats
+Imports: Rcpp, RcppParallel, stats, logspline
 LinkingTo: Rcpp, RcppEigen, BH, RcppParallel
 SystemRequirements: C++17
 NeedsCompilation: yes

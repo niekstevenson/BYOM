@@ -1,5 +1,331 @@
 # Benchmark evidence
 
+## Conditional transport geometry, 2026-10-03
+
+**The original identity-metric transport is restored.** Conditional curvature was
+implemented and tested, but no tested version earned replacement. The earlier
+marginal metric is also removed. This decision weighs substantial, repeated LBA
+losses and LNR losses against the DDM gains; it is not a per-model hard cutoff.
+Active sampler code and tests match `ecceabe`. Experimental code remains in the
+[compact evidence artifact](build/conditional-metric-20261003/evidence.rds).
+
+The transported variables are packed covariance coordinates and random effects.
+The held quantities are the other model blocks and each effect's standardized
+residual under the Gaussian guide conditional. Consequently, the relevant
+surrogate is the analytically collapsed Gaussian guide plus the full
+Huang–Wand prior and coordinate Jacobian, not the covariance conditional with raw
+participant effects fixed. Its analytic gradient supplies a Hessian by central
+finite differences, without new black-box likelihood queries.
+
+The first implementation evaluates this Hessian at a rolling covariance reference
+held between adaptation windows. Its negative eigenvalues are regularized with
+inverse [SoftAbs](https://arxiv.org/abs/1212.4693), then normalized to unit average
+variance. Other blocks are held throughout a trajectory, so this metric is the
+same for the reverse transition. Three-step HMC and the existing true-likelihood
+endpoint correction remain. This borrows SoftAbs regularization, not its full
+Riemannian HMC algorithm or derivative requirements.
+
+| Model | Original → conditional minimum ESS | Conditional maximum Rhat | Likelihood rows | Change in minimum ESS/row |
+|---|---:|---:|---:|---:|
+| LBA | 98.87 → 64.91 | 1.0687 | 3,458,892 | −35.5% |
+| DDM25 | 541.55 → 802.12 | 1.0085 | 2,216,819 | +47.6% |
+| LNR | 217.66 → 156.02 | 1.0255 | 2,268,787 | −28.8% |
+| Crossed DDM | 777.16 → 602.01 | 1.0079 | 6,281,801 | −22.8% |
+
+Further tuning tested a regularization floor proportional to RMS Hessian
+curvature, a bounded curvature-scaled shift of the reference, and stronger
+regularization. The shifted reference uses the held complement only, preserving
+forward/reverse agreement. An unconstrained search for a surrogate mode is not
+justified: semidefinite guide curvature with a nonzero linear term in its null
+space can make the collapsed guide unbounded as covariance grows.
+
+Finally, a state-dependent Langevin proposal computes the metric at the current
+and proposed positions. Both Gaussian proposal densities, including determinants,
+enter MH; the same exact likelihood correction remains. This permits local
+curvature without a shared reference. It does not assume that omitting metric
+derivatives gives an invariant diffusion: correctness comes from the explicit
+proposal ratio, consistent with the distinctions in
+[Xifara et al.](https://arxiv.org/abs/1309.2983). Every variant uses the same number
+of expensive endpoint evaluations per valid transition as before; its changed
+trajectory can change subsequent adaptation and total likelihood cost.
+
+| LBA variant | Total rows | Minimum ESS | Maximum Rhat | Rows/same-site callback |
+|---|---:|---:|---:|---:|
+| Original identity metric, historical | 3,400,679 | 98.87 | 1.0411 | 1.771 |
+| Conditional HMC, unit SoftAbs | 3,458,892 | 64.91 | 1.0687 | 1.805 |
+| Conditional HMC, 0.1 × RMS floor | 3,253,196 | 47.14 | 1.0694 | 1.657 |
+| Same, bounded reference shift | 3,328,659 | 52.18 | 1.0663 | 1.739 |
+| Conditional HMC, RMS floor | 3,436,804 | 55.18 | 1.0577 | 1.749 |
+| State-dependent Langevin, RMS floor | 3,361,316 | 49.47 | 1.0852 | 1.763 |
+| Same, acceptance target 0.574 | 3,271,179 | 27.90 | 1.1009 | 1.682 |
+| State-dependent Langevin, 0.1 × RMS floor | 3,449,819 | 45.12 | 1.0730 | 1.755 |
+
+The 0.1 × RMS HMC variant also gave LNR ESS 184.00, Rhat 1.0163 and
+2,295,618 rows, still below the original ESS/row. Later variants were tested on
+LBA only; no claim about their DDM or crossed performance follows.
+
+A saved-state probe found substantial reference/current curvature differences.
+Unit SoftAbs gave reference metric condition numbers 278–499; relative
+regularization reduced them to 36–40. The bounded reference shift barely reduced
+the discrepancy. This probe examines one terminal state per chain and spends no
+likelihood rows; it is not a causal explanation for whole-run ESS. Conditional
+HMC surrogate acceptance was 99.96–99.99%, but corrected acceptance was
+65.31–68.71%, with no production numerical-invalid proposals. Thus surrogate
+integration error was small while likelihood-guide mismatch remained. Local
+curvature describes the guide's conditional geometry, not necessarily the true
+posterior's. That distinction is not repaired by exact endpoint correction.
+
+All 11 fits (seven LBA, four fixture fits) started from scratch and ran sequentially:
+four chains, 1,000 warm-up plus 4,000 retained iterations, eight cores,
+single-threaded BLAS, online adaptation; seeds 927 and 20260924 respectively.
+The unchanged compressed Forstmann target and fixture data were used. Historical
+original/marginal runs supplied summaries only, never starts or proposals.
+Fresh cost: **36,622,890 likelihood rows**, comprising 13,874,274 before retention
+and 22,748,616 in production; 23,648,136 callbacks, 1.549 rows/callback,
+38.80% of rows in batches larger than one. Family diagnostics, per-run/stage
+counts, batching, callback seconds, wall times and exact source patches are in
+the artifact. These single-seed experiments do not establish average performance
+or rule out other conditional covariance estimators.
+
+Focused native probes passed for gradients, forward/reverse proposal densities,
+fixed-kernel stationarity, cache consistency, cost accounting and continuation.
+The state-dependent proposal includes its reverse metric rather than freezing a
+current-state metric and silently using the wrong reverse density. No new
+convergence guarantee is claimed for continued history-dependent adaptation.
+Restoring the original sampler does not solve its remaining LBA mixing weakness.
+
+## Geometry and mechanism selection follow-up, 2026-10-03
+
+**Historical candidate: a learned dense metric for global covariance HMC.**
+It was initially retained, then removed after the conditional-geometry study
+above. The original local controller remains. The results below describe that
+candidate, not the current default.
+
+At existing adaptation windows, estimate covariance S of each term's packed
+covariance coordinates using the last 512 iterations across all chains. Shrink
+S toward its diagonal with weight `q / (N + q)`, where q is its dimension and N
+the number of stored states. Normalize trace to q, regularize at machine
+precision, and store its Cholesky factor L. HMC uses white momentum v, position
+increments `step * L * v`, forces `L' * gradient`, and kinetic energy `v'v/2`.
+The existing exact endpoint correction remains. One shared covariance history
+also supplies scalar-coordinate allocation; storage does not grow with the
+number of participant/item levels for fixed covariance dimensions.
+
+| Model | Baseline → metric minimum bulk ESS | Metric maximum Rhat | Total likelihood rows | Change in minimum ESS/row |
+|---|---:|---:|---:|---:|
+| LBA | 98.87 → 83.10 | 1.0422 | 3,583,991 | −20.3% |
+| DDM25 | 541.55 → 781.13 | 1.0050 | 2,202,035 | +44.7% |
+| LNR | 217.66 → 211.11 | 1.0140 | 2,251,419 | −2.9% |
+| Crossed DDM | 777.16 → 966.08 | 1.0049 | 6,267,771 | +24.1% |
+
+The initial retention decision weighed DDM and crossed gains against LBA's
+regression too favorably. The family results matter too:
+LBA scale ESS/row falls 27.5%, LNR fixed-effect ESS/row falls 26.5%, and DDM
+fixed-effect ESS/row falls 8.2%. All crossed families improve. LBA still fails
+the development ESS >100 criterion. These single-seed comparisons do not prove
+an average improvement across future models.
+
+| Metric run | Before retention / production rows | Rows per same-site callback | Rows in batches >1 | Wall seconds |
+|---|---:|---:|---:|---:|
+| LBA | 1,276,896 / 2,307,095 | 1.840 | 50.13% | 12.243 |
+| DDM25 | 721,418 / 1,480,617 | 1.196 | 17.84% | 8.508 |
+| LNR | 1,089,095 / 1,162,324 | 1.470 | 34.96% | 14.694 |
+| Crossed DDM | 2,193,509 / 4,074,262 | 1.233 | 20.66% | 6.463 |
+
+The metric changes trajectories and therefore later adaptation and evaluation
+counts, despite adding no query to any individual transition. LBA's corrected
+HMC acceptance is 67.00%, versus 99.98% under the surrogate. That gap remains.
+The learning uses ordinary pooled covariance, not independent effective samples;
+conditional transport geometry can differ from this marginal estimate.
+
+### Controller experiments
+
+The most developed alternative learns a slow linear combination of quadratic
+predictor features from a lagged generalized eigenproblem. It holds that
+direction within a window, interleaves methods, and attributes movement directly
+to local updates. Chain log rewards are averaged once per visited method/window.
+It also averages over the already-paid MH acceptance or independence-selection
+coin, reducing reward noise without additional queries. Independence guides are
+refreshed for every level with nonzero allocation, with those rows charged.
+
+The first slow-direction version gave LBA ESS 49.76. Stronger covariance shrinkage
+gave 27.42. Same-window interleaving gave 22.74; 32.3% of independence chain/window
+scores had zero movement. Refreshing every eligible independence guide reduced
+that to 7.3% and raised ESS to 62.38, but cost 4.298 million rows. Averaging over
+the final proposal-selection coin raised ESS to 116.00 at 4.503 million rows.
+Finally, learning the slow direction at lag `min(64, history_length/4)` within
+512 iterations gave the strongest LBA result:
+
+| Model | Alternative minimum ESS | Maximum Rhat | Total rows | Change in minimum ESS/row |
+|---|---:|---:|---:|---:|
+| LBA | 160.37 | 1.0279 | 4,140,188 | +33.2% |
+| DDM25 | 480.43 | 1.0097 | 2,864,770 | −31.6% |
+| LNR | 95.50 | 1.0468 | 3,551,420 | −72.2% |
+| Crossed DDM | 503.02 | 1.0105 | 7,348,034 | −44.9% |
+
+The earlier lag-1 expected-gain controller was also tested on all three fixtures;
+none improved minimum ESS/row. The broad transfer losses outweigh the LBA gain,
+so the replacement is removed. This does not rule out a materially different
+long-run reward: the feature space still omits some crossed variance-allocation
+directions, and expected one-step movement remains a proxy even along a slow
+mode. No combined metric-plus-controller efficiency run was performed.
+
+### Guide experiments and limits
+
+Paid proposal pairs trained Gaussian radial-basis residuals, with GCV ridge
+selection and analytic surrogate gradients. Local residual HMC, a quadratic-only
+control, and a finer 20-step integrator gave LBA minimum ESS 82.84, 42.64 and
+33.15 respectively. State-dependent chart selection, including its selection
+ratio in MH, gave 44.18. All are removed.
+
+For global transport, a linear missing-force regression gave ESS 66.92 and did
+not materially reduce residual squared error. A nonlinear residual differentiated
+through the Gaussian effect transport gave ESS 45.16; its mean absolute
+likelihood-correction error increased from 0.353 to 0.465. Prospective calibration
+of that residual on the following window reduced its fitted strength but still
+gave ESS 24.74 (uncorrected/corrected residual errors 0.417/0.426). Clipping large
+quadratic-regression responses to ±20 gave ESS 32.89. Clipping was tested here;
+a censored-regression likelihood was not. Every candidate retained its true
+likelihood correction, and every construction/adaptation query was charged.
+These results reject these implementations and settings, not nonlinear guides
+as a class.
+
+The metric follows standard [regularized HMC geometry learning](https://mc-stan.org/docs/reference-manual/mcmc.html).
+Stan uses exact target gradients and warm-up adaptation; BYOM uses analytic
+surrogate gradients with a true likelihood endpoint correction and optional
+continued adaptation. [Linear-preconditioning analysis](https://www.jmlr.org/papers/volume26/23-1633/23-1633.pdf)
+requires geometric assumptions and does not guarantee ESS/row gains here.
+[Kernel HMC](https://arxiv.org/abs/1506.02564) supplies the fixed-surrogate
+correction principle for learned value-based forces. The
+[variational slow-mode principle](https://arxiv.org/abs/1211.7103) motivates the
+controller feature direction; it does not prove our reward maximizes posterior ESS.
+
+All 24 fits (15 LBA, nine fixture fits) ran sequentially from scratch: four
+chains, 1,000 warm-up plus 4,000 retained iterations, eight cores, one seed per
+model, and single-threaded BLAS. LBA uses seed 927 and the same compressed
+Forstmann target below; fixtures use 20260924. Historical baselines supplied
+comparison summaries only. Total fresh cost is **93,939,475 likelihood rows**:
+33,390,732 before retention and 60,548,743 in production, across 53,375,590
+callbacks (1.760 rows/callback, 46.72% in batches larger than one).
+
+The [compact evidence](build/geometry-selection-20261003/evidence.rds) contains all
+runs, family diagnostics, stage costs, source patches, runners, literature notes
+and probe logs. Fixed-metric gradient/energy, stationary-target, cache, row-cost
+and checkpoint-continuation probes passed. The final shared-history consolidation
+uses the same covariance estimator and scalar projections as the paid metric
+runs; it has separate numerical and continuation probes rather than another
+expensive benchmark. Fixed-guide/fixed-metric correction preserves the target;
+convergence under continued history-dependent adaptation remains unproved.
+Experimental source paths, temporary libraries and binaries were removed.
+
+## Sampler mechanics audit, 2026-10-03
+
+Baseline commit `ecceabe` was made before this initial investigation. No algorithmic
+replacement was retained at its conclusion: the best LBA candidate did not improve
+the combined evidence from DDM25, LNR and crossed DDM. Its experimental code and
+extra tests were removed. The later metric experiments above ultimately return
+to that baseline.
+
+All 18 fits were sequential and from scratch, with four chains, 1,000 warm-up
+and 4,000 retained iterations per chain, eight cores and single-threaded BLAS.
+LBA uses seed 927 and the same compressed Forstmann target described below;
+the native fixtures use seed 20260924. No additional seeds were run.
+The table reports whole-fit likelihood rows, minimum rank bulk ESS and maximum
+rank Rhat over the declared diagnostic families. These are exploratory
+whole-sampler comparisons: changed proposals also change guide learning,
+controller allocation and random paths.
+
+| LBA experiment | Rows, millions | Minimum ESS | Maximum Rhat | ESS / million rows |
+|---|---:|---:|---:|---:|
+| Baseline | 3.401 | 98.87 | 1.0411 | 29.07 |
+| Independent multiple-try MH, 8 candidates (MTM8) | 3.465 | 119.55 | 1.0447 | 34.50 |
+| Same batch, 8 sequential independent MH steps | 3.600 | 44.63 | 1.0808 | 12.40 |
+| Sequential MH, covariance HMC effectively disabled | 3.121 | 29.26 | 1.1019 | 9.38 |
+| Multiple-try MH, 4 candidates | 3.164 | 46.18 | 1.0884 | 14.60 |
+| Baseline without independence updates | 2.775 | 18.06 | 1.1666 | 6.51 |
+| MTM8 without direct mean MH | 3.133 | 42.66 | 1.0962 | 13.62 |
+| MTM8 with joint mean/effect transport | 3.560 | 64.23 | 1.0513 | 18.04 |
+| MTM8 with auxiliary covariance transport, 1 substep | 3.424 | 35.18 | 1.0904 | 10.28 |
+| Same, 4 substeps | 3.605 | 91.20 | 1.0455 | 25.30 |
+| MTM8 with one partial inverse-Wishart step | 3.562 | 41.92 | 1.0863 | 11.77 |
+| MTM8 with mixture-aware elliptical slice | 3.326 | 59.40 | 1.0463 | 17.86 |
+| Same slice, 4 multiple-try candidates | 3.073 | 35.49 | 1.1010 | 11.55 |
+| MTM8 with harmonic feature reward and longer lag | 3.436 | 84.62 | 1.0494 | 24.63 |
+| MTM8 with preconditioned straight-line slice | 3.909 | 63.56 | 1.0573 | 16.26 |
+
+MTM8 improves LBA's minimum ESS/row by 18.6% and minimum tail ESS from 62.70
+to 110.21. However, scale-family minimum ESS falls from 526.14 to 276.94 and
+median bulk ESS from 411.87 to 375.44. Mean rows per same-site callback rise
+from 1.771 to 1.847; the fraction of rows in batches larger than one rises
+from 47.74% to 50.36%. Its transfer results are:
+
+| Fixture | Baseline → MTM8 minimum ESS | MTM8 maximum Rhat | Change in minimum ESS/row |
+|---|---:|---:|---:|
+| DDM25 | 541.55 → 502.40 | 1.0111 | −7.0% |
+| LNR | 217.66 → 144.41 | 1.0361 | −33.3% |
+| Crossed DDM | 777.16 → 614.12 | 1.0128 | −21.2% |
+
+The decision to keep the baseline uses this combined evidence, not an automatic
+cutoff. These observations do not rule out other candidate counts, guides or
+transport constructions.
+
+The audit identified three substantive issues:
+
+- **Cost alone does not identify disposable mechanisms.** Independence updates
+  consume 50.7% of production local-update rows, plus guide refreshes. Removing
+  them saves 18.4% of total rows but damages mixing badly. Direct mean MH costs
+  14.1% of production rows and makes tiny prior-standardized jumps, yet removing
+  it from MTM8 also harms mixing. The joint transport makes 68.7 times larger
+  mean jumps at similar acceptance, without improving ESS.
+- **Global transport is limited by guide mismatch.** Baseline covariance HMC
+  has 99.97% proxy acceptance, 65.08% corrected acceptance and mean absolute
+  integration-energy defect 0.000494. More accurate integration cannot remove
+  that discrepancy. Full auxiliary covariance moves accept 4/8,000 or 0/8,000
+  production proposals for one or four substeps. A reversible single-coordinate
+  reverse-Bartlett refresh raises acceptance to 61.96%, but still loses ESS.
+- **The controller reward remains an imperfect objective.** It uses the 20th
+  percentile of predictor-feature movement at lags 1, 4 and 16, rather than
+  long-run ESS or population-covariance exploration. Mixture-aware slice becomes
+  slightly cheaper per update and attracts more allocation, while ESS falls.
+  Replacing the quantile with an all-feature harmonic mean and adding a
+  half-window lag does not fix this on the tested LBA run. This is evidence
+  against that specific reward change, not proof that allocation caused the loss.
+
+The alternatives retain exact fixed-kernel corrections. Independent MTM selects
+among new proposals and accepts using the forward/reverse weight-sum ratio,
+reusing the other candidates without extra evaluations. A finite-state balance
+probe, including duplicate and zero-density candidates, and native stationarity,
+cache and row-count probes cover that boundary. The
+[MTM analysis](https://link.springer.com/article/10.1007/s11222-023-10241-3)
+uses density values and studies fixed-kernel convergence rates; its advantage
+for repeated independent MH at equal query cost is not a guarantee for our
+adaptive composition. Recent
+[adaptive iSIR work](https://arxiv.org/html/2512.00220v3)
+optimizes cost times asymptotic variance under its proposal/cost assumptions;
+parallel speedups do not establish likelihood-row efficiency here.
+
+Auxiliary covariance proposals use Gaussian pseudo-observations, a reversible
+conditional covariance update and residual-preserving transport, following the
+[surrogate-data construction](https://proceedings.neurips.cc/paper_files/paper/2010/file/4d5b995358e7798bc7e9d9db83c612a5-Paper.pdf).
+Only the final true likelihood is evaluated; extra auxiliary substeps use free
+Gaussian algebra. Mixture slice samples a chart conditional on the incumbent
+and corrects against the complete mixture density. Straight-line slice uses
+a state-independent, guide-preconditioned direction and
+[randomized bounded stepping out](https://arxiv.org/abs/physics/0009028),
+charging every endpoint and shrinkage evaluation. None of these fixed-kernel
+arguments proves convergence under continued adaptation.
+
+The [compact artifact](build/mechanics-20261003/evidence.rds) retains all 18 runs,
+family diagnostics, stage and callback costs, exact source patches, scripts,
+literature notes and native probe outputs. Total expensive-fit cost is
+**61,278,822 likelihood rows**: 22,728,654 before retention and 38,550,168 in
+production. Analytic native probes are recorded separately. One workflow lapse
+is recorded explicitly: a paid mean-transport run started after its initial
+moment probe failed. The failure was subsequently traced to roundoff in an
+exactly preserved feature; adding an absolute floating-point tolerance made
+the same binary pass. It was not a passing pre-run check. Temporary binaries,
+installations and duplicate experiment files were removed.
+
 ## Native scheduling and allocation optimization, 2026-10-03
 
 Same LBA target, seed 927, four chains, 1,000 warm-up and 4,000 retained
@@ -218,3 +544,467 @@ for fixed tuning; it does not license simultaneous collapsed updates using stale
 scatter. Recent [conditional-conductance results](https://arxiv.org/abs/2403.09416)
 explain scaling under model assumptions, not a universal LBA guarantee. Their
 query cost depends on the constituent kernels; our likelihood counts are measured.
+
+## Initial Warp-III bridge audit (2026-10-06)
+
+This initial audit preceded the automatic representation selection recorded below.
+Its implementation fits Gaussian likelihood quadratics from the first
+half of each chain's cached factor likelihoods, constructs sparse conditional
+Gaussian coordinates, fits coordinatewise Yeo–Johnson powers, and finally
+applies affine Warp-III. The second half supplies posterior bridge evaluations.
+The transformations include exact Jacobians; likelihoods and normalized
+Gaussian/Huang–Wand priors are evaluated without surrogate substitution.
+Fitting adds no likelihood rows. Reflected posterior evaluations are reused
+across repetitions. Structural validation occurs at setup. The only R warning
+is standard bridge-equation numerical nonconvergence; there is no custom
+accuracy cutoff or overlap warning.
+
+### Correctness
+
+Native tests cover independent analytic Gaussian evidence, a +1200 log-density
+constant, odd chain lengths, mixed native/caller-only scheduling, exact likelihood
+accounting, normalized univariate/bivariate Huang–Wand identities, sparse crossed
+conditional Jacobians against dense Gaussian algebra, power-map Jacobians, and
+exclusion of held-out draws from fitting. Two audit findings were corrected:
+log addition could mask a NaN when the other endpoint had zero density, and
+constant infinite predictor offsets contaminated guide fitting. The latter are
+handled only in guide construction; actual likelihood mapping retains those
+fixed limits. Both cases have focused regression coverage. The R API also covers
+restoring providers after serialization.
+
+An independent hierarchical Gaussian reference integrates fixed/random effects
+analytically and the remaining half-t population scale by one-dimensional
+quadrature. Reference log evidence is -17.8541367248; the final transformed bridge
+gives -17.8533604317 with conditional MCSE 0.00080055 (difference 0.97 MCSE).
+The initial affine-only implementation gave -17.8549580919, MCSE 0.00237347.
+Four chains used 1000 warmup and 3000 retained iterations, seed 62831; minimum
+parameter ESS 10608 and maximum Rhat 1.00016. Each fresh fit paid 1,581,714
+sampling rows; each bridge call paid 432,000 rows. Serial and eight-core estimates
+were identical.
+
+A separate normalized-density implementation in R checked 64 posterior and 64
+prior states for each real DDM25/LNR model (8- and 13-dimensional covariance
+blocks). Maximum absolute log-density discrepancies were 1.43e-11 and 6.42e-12.
+Independent R root solving and `bridgesampling` 1.2.1 reproduced the native bridge
+equation within 1.14e-13 on identical log-ratio arrays. This checks density and
+solver calculations, not the accuracy of an evidence estimate with poor overlap.
+
+### Geometry and parallel execution
+
+Fresh DDM25/LNR fits use seed 20260924; LBA uses the EMC2 Forstmann example and
+seed 927. All use four chains, 1000 warmup plus 4000 retained iterations, and eight
+sampler cores. Each bridge below uses seed 20261006, one repetition, 8000 fitting
+draws and 8000 posterior/proposal evaluation draws. One- and eight-core calls
+run sequentially on the same posterior arrays and give identical estimates.
+
+| Model | Joint dimension | Initial affine proposal ESS | Final proposal ESS | Final overlap | 1 core (s) | 8 cores (s) | Added factor rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DDM25 | 244 | 1.30 | 1797.89 | 0.297985 | 9.503 | 1.313 | 600,000 |
+| LNR | 351 | 1.42 | 43.21 | 0.006280 | 13.070 | 1.894 | 456,000 |
+| LBA | 225 | 2.60 | 1.30 | 5.87e-9 | 7.364 | 1.028 | 456,000 |
+
+Speedups including fitting are 7.24x, 6.90x and 7.16x. All rows are grouped;
+mean same-factor batch size is 250, with 2400/1824/1824 physical callbacks.
+Eight-core fitting/evaluation times are 0.197/1.109, 0.608/1.275 and 0.183/0.834
+seconds. Sampling costs are 2,208,571/2,254,355/3,400,679 rows, with minimum
+parameter ESS and maximum Rhat 541.55/1.00995, 217.66/1.01789 and 111.45/1.03755.
+Stage costs and full diagnostics are retained in the evidence archive.
+
+Two independent proposal repetitions on shared posterior draws gave final
+DDM log evidence 669.5167/669.5106 (MCSE 0.0297/0.0296), LNR 8371.528/8371.748
+(MCSE 0.202/0.192), and LBA 8161.961/8162.093 (MCSE 0.877/0.930). These are
+single-seed geometry comparisons, not independent evidence references. LBA
+remains unusable: numerical convergence and a small repetition spread do not
+repair proposal weight collapse. LNR improves substantially but has much less
+bridge overlap than DDM.
+
+### Targeted alternatives and the remaining LBA failure
+
+Removing affine OAS shrinkage gave DDM/LNR proposal ESS 2.35/1.23. Prior
+noncentering with exact Jacobians gave 1.02/1.00. Neither resolved the problem.
+A conditional map using final sampler guides improved overlap, but used
+held-out sampling history; it was replaced by first-half-only regression.
+That honest conditional map gave proposal ESS about 1277/37 before the retained
+power transformations raised it to 1798/43. These experiments used cached values
+for fitting and paid for every additional true target evaluation.
+
+On LBA, the conditional-plus-power Gaussian proposal's median likelihood-minus-
+quadratic residual is 332 log units below the held-out posterior median. Its
+standard deviation rises from 4.75 to 7293, and several participants reach their
+provider's complete likelihood floor. Population and Gaussian coefficient
+components shift by only about 7 and 12 median log units. This identifies local
+nonlinear/support mismatch as the dominant measured problem. Training-versus-
+held-out Gaussian density also shows fitting optimism. Increasing correlation
+shrinkage to 0.25, 0.5 and 1.0 worsened overlap (roughly 1e-13 through 1e-42),
+so none of these changes is retained. Each two-repetition variant paid 760,000
+factor rows on the same LBA fit.
+
+The recent [stochastic Warp-U work](https://doi.org/10.1080/01621459.2026.2691322)
+motivated a two-component full Gaussian-mixture proposal, fitted by EM and OAS
+on training draws in the retained transformed coordinates. An ordinary mixture
+bridge isolated proposal quality before adding component-wise stochastic bridge
+estimation. Using 24,000 proposal draws matched Warp-III's 456,000 factor-row
+budget. Proposal ESS was 1.05 and overlap 7.64e-8; the residual median remained
+262 log units below posterior draws. Total time was 2.76 seconds including 1.34
+seconds of mixture fitting. This narrow test does not rule out richer or local
+transports, or stochastic Warp-U with a well-matched mixture. It gives no reason
+to retain this global two-component implementation.
+
+The [2026 bridge diagnostics analysis](https://arxiv.org/html/2508.14487v3)
+informs the actual bridge-contribution mean ESS and conditional MCSE. Its
+score-matching proposal requires gradients that BYOM's value-only interface
+does not supply. The retained exact conditional/power transformations and their
+primary references are described in [DESIGN.md](DESIGN.md).
+
+EMC2's old bridge was inspected rather than imported. Its second-split indexing
+repeats the first split, covariance projection/flooring changes the target, and
+exponentiating densities before taking logs loses numerical range. BYOM adds
+no target projection or density floor. A provider's own likelihood floor remains
+part of its supplied target.
+
+Configurations, exact experimental sources, source/library hashes, per-stage
+sampling and bridge costs, diagnostics and logs are stored in
+`build/warp-20261006/evidence.rds`. Costs distinguish fresh sampling runs from
+postprocessing reused posterior draws. Temporary libraries, experimental code,
+compiled objects and caches are removed after archiving; none is a production
+alternative.
+
+## LBA bridge geometry and automatic representation (2026-10-06)
+
+The preceding conditional Gaussian bridge failed primarily on LBA's curved
+drift/threshold relationships. Of 38,912 diagnostic factor proposals, 239 hit
+the complete likelihood floor; all had exp(t0) below the provider's 0.05 bound.
+Only 9.9% of joint proposals hit a complete floor. Resetting t0 alone removed
+those floors but worsened the median joint likelihood by 341 log units.
+Training-only conditional quadratics explain 78–90% of held-out residual
+variance in the worst local directions. Deterministically repairing one
+coordinate per participant recovered a median 286.6 joint log-likelihood units,
+versus 217 for linear repairs. These repairs identify curvature; they are not
+posterior proposals, and their diagnostic target selection used held-out data.
+
+### Targeted experiments
+
+One LBA fit (seed 927, four chains, 1000 warmup plus 4000 retained iterations)
+was reused throughout. Each row below used two proposal repetitions and paid
+760,000 factor likelihood rows. Fitting the maps used no new likelihood values.
+
+| Representation | Proposal ESS, two repetitions | Conditional MCSE |
+|---|---:|---:|
+| Independent predictor coordinates; prior whitening only in the nullspace | 1.00 / 1.02 | Collapsed weights |
+| Independent component sign symmetrization | 2.67 / 1.80 | Collapsed weights |
+| One invertible quadratic shear per factor | 14.03 / 11.27 | 0.362 / 0.379 |
+| Two triangular shear stages | 25.56 / 22.75 | 0.279 / 0.292 |
+| Complete triangular shear sequence | 36.05 / 41.69 | 0.225 / 0.215 |
+| Complete shears plus exact covariance integration | 160.39 / 154.90 | 0.131 / 0.133 |
+
+Shears preserve residual variation and have unit Jacobian. Their order and
+identity/linear/quadratic degree are selected using blocked folds inside the
+fitting half. Analytic integration replaces each d(d+1)/2-dimensional covariance
+by d exact conditional Huang–Wand auxiliary draws; all prior constants and
+Jacobians are retained. This estimates the same evidence.
+
+The consolidated collapsed map, with a user-seeded auxiliary stream and bounded
+predictor selection, gave LBA ESS 129.54 and LNR ESS 125.90, but DDM25 fell from
+1797.89 to 43.54. A conditional nullspace correction improved these to 227.18,
+264.49 and 63.05 respectively. Thus this correction helps the race models but
+does not replace DDM's full likelihood/hierarchy conditioning. Only the two
+representations supported by these comparisons remain active.
+
+### Automatic selection and final timings
+
+The default fits the original conditional map and the collapsed/nullspace/shear
+map on each chain's first quarter. The second quarter scores mean log joint density minus normalized Gaussian
+log-proposal density: log Z plus forward KL. Because
+both representations have the same Z, the scores are comparable. The winner
+is refitted on the whole first half; the final half is reserved for the bridge.
+No model labels, accuracy cutoffs or extra likelihood evaluations select it.
+The score measures density fit, not guaranteed optimal bridge variance.
+
+| Model | Conditional score | Collapsed score | Selected |
+|---|---:|---:|---|
+| DDM25 | 674.178 | 712.801 | Conditional |
+| LNR | 8393.411 | 8391.591 | Collapsed |
+| LBA | 8205.786 | 8184.608 | Collapsed |
+
+DDM and LBA agree across all four chain validation windows. Three LNR windows
+favor the collapsed map and one favors the conditional map; the pooled choice
+is supported by the measured bridge improvement, not a unanimity rule.
+
+Each final production kernel was timed once, sequentially, with eight cores,
+one repetition and seed 20261006. It uses 8000 fitting and 8000 held-out/proposal
+draws. Time includes selection, refitting and all bridge evaluations; compilation
+and posterior sampling are excluded.
+
+| Model | Bridge dimension | Seconds | Fit/select (s) | Evaluate (s) | Proposal ESS, old → new | Log-evidence MCSE | Added factor rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DDM25 | 244 | 1.609 | 0.483 | 1.111 | 1797.89 → 1797.89 | 0.02970 | 600,000 |
+| LNR | 273 | 4.567 | 3.264 | 1.285 | 43.21 → 264.49 | 0.09514 | 456,000 |
+| LBA | 189 | 1.922 | 0.764 | 1.138 | 1.30 → 227.18 | 0.11676 | 456,000 |
+
+Final log evidence is 669.5166847, 8371.7681700 and 8165.2554049 respectively.
+Overlaps are 0.297985, 0.047957 and 0.059760. Every model averages 250 rows per
+same-factor callback, with 100% of rows grouped. Physical callbacks are
+2400/1824/1824; observation-row counts are 120,000,000/379,632,000/106,392,000.
+These bridge ESS values are not parameter ESS. No MCMC mechanism changed.
+Sampler hashes and parameter diagnostics match the preceding audit.
+
+Posterior fits used DDM/LNR seed 20260924 and LBA seed 927. Initial timed fits
+took 9.523/16.088/14.080 seconds. DDM and LNR were later repeated once to retain
+their native state for further comparisons (8.799/16.062 seconds); all these
+sampling costs are included below. Final bridge calls reused those states.
+
+### Correctness, setup scaling and accounting
+
+Independent normalized Gaussian/IW/IG identities validate both prior densities,
+including the packed covariance and log-auxiliary Jacobians. Full-coordinate
+finite differences validate the predictor, conditional nullspace and shear maps;
+changing held-out rows does not change fitted maps. The final known-evidence
+test gives 1.19970/1.20003 versus exact 1.2, MCSE 0.00161/0.00162. Analytic
+Gaussian evidence, odd splits, additive constants, serial/parallel reproducibility
+and actual callback counting also pass. These tests validate the implementation;
+the real-model evidence values have no independent exact reference.
+
+Naive wide sparse QR on a synthetic 100-by-100 crossed design with nine channels
+took 86.09 seconds and 3.90 GB peak process memory. Bounded streaming selection
+followed by QR of selected rows took 1.775 seconds and 290 MB, with the same
+1791-dimensional predictor span and roundtrip error 3.5e-14. This measures setup
+only; the final affine covariance still requires quadratic storage.
+
+The renewed real-likelihood investigation paid 21,889,475 factor rows:
+12,326,531 for five posterior fits, 466,944 for diagnostic interventions,
+4,560,000 for the six two-repetition LBA variants, and 4,536,000 for the three
+sets of one-repetition DDM/LNR/LBA comparisons. Cached validation scoring and
+setup probes cost zero likelihood rows. Separate constant-likelihood oracle
+probes and native checks are recorded separately in the archive.
+
+Exact sources, configuration, seeds, source/library hashes, stage costs,
+diagnostics and logs are stored in `build/warp-lba-20261006/evidence.rds`.
+The previous audit remains in `build/warp-20261006/evidence.rds`. Temporary
+libraries, objects, posterior contexts and experimental paths are removed;
+the public API remains `bridge_sampling(fit, cores = 8)`.
+
+## Bridge implementation profile (2026-10-06)
+
+This follow-up changes computation, not the bridge target, polynomial candidates,
+folds, representation score, proposal count or likelihood budget. The same
+posterior draws were regenerated once per model using the preceding settings;
+DDM/LNR hashes match `8c7c3aebd18c5142` / `970347d2548117df`, and LBA again pays
+3,400,679 sampling rows. Subsequent bridge comparisons reuse those fits.
+
+Stage timers and native stack sampling identified repeated tall polynomial QR
+fits as the main overhead: LNR spent 2.87 seconds in shear fitting alone.
+Each factor's complete polynomial feature matrix is now QR-compressed once per
+training fold. Candidate predictor/response subsets and validation residuals
+use the compact factors; no Gram matrices or normal equations are introduced.
+Numerically dependent polynomial columns use Eigen's standard rank-revealing QR
+rather than the previous solver's effectively zero-pivot cutoff. Independent
+full-rank, rank-deficient, underdetermined and one-row probes agree with tall
+rank-revealing regressions within 6e-14 relative validation error. This deliberately
+fixes unstable fits to numerical null directions in the previous implementation.
+
+Additional measured changes average coefficients before the linear anchor map,
+share the model-only predictor basis between selection and refitting, reconstruct
+coefficients from the existing nullspace basis instead of repeating sparse QR,
+traverse power transformations in column order, and pre-permute the conditional
+precision pattern once. Fixed row blocks preserve the matrix-product arithmetic
+across core counts. No runtime profiling hooks or additional density checks remain.
+
+Three paired before/after comparisons alternate execution order, run sequentially
+on eight cores, and use bridge seed 20261006. Median seconds include selection,
+refitting and evaluation but exclude posterior generation and compilation:
+
+| Model | Total before → after | Selection before → after | Refit before → after | Evaluation before → after | Time reduction |
+|---|---:|---:|---:|---:|---:|
+| DDM25 | 1.616 → 1.429 | 0.295 → 0.156 | 0.204 → 0.184 | 1.106 → 1.082 | 11.6% |
+| LNR | 4.823 → 1.802 | 1.330 → 0.405 | 2.180 → 0.211 | 1.287 → 1.177 | 62.6% |
+| LBA | 1.813 → 1.139 | 0.351 → 0.158 | 0.531 → 0.107 | 0.908 → 0.862 | 37.2% |
+
+Component medians need not sum exactly to the median total. Solver time is about
+0.006 seconds. Selection is now 10.9%, 22.5% and 13.9% of the respective totals.
+All transformation fitting, including selection, is 0.340/0.616/0.265 seconds.
+Shear fitting falls from 0.109/2.871/0.573 to 0.009/0.131/0.035 seconds.
+The DDM conditional encoding stage falls from 0.066 to 0.051 seconds; LNR/LBA
+predictor encoding approximately halves.
+
+The final separate detailed profile spends 0.933/0.930/0.662 seconds in likelihood
+mapping and evaluation, and 0.080/0.148/0.090 seconds decoding conditional
+coordinates. Power and shear decoding together take at most 0.023 seconds.
+The main remaining fitting cost is the conditional guide's weighted regression,
+particularly LNR's 0.177-second audition. The native evaluator already uses
+reusable scratch and dynamically scheduled same-factor batches; its scheduling
+was not changed without evidence of a bottleneck.
+
+One-core calls take 9.723/11.498/6.926 seconds, versus the eight-core medians
+1.429/1.802/1.139 (6.80x/6.38x/6.08x). Eight-core process CPU time averages
+7.32/6.89/6.93 cores over these calls, including scheduling overhead. Serial and
+parallel log evidence, ESS and MCSE are bit-identical. Relative to the initial
+implementation, log-evidence differences are 0/3.7e-8/1.2e-8; proposal ESS remains
+1797.892/264.492/227.179 and MCSE 0.02970/0.09514/0.11676. Choices remain
+conditional/collapsed/collapsed. Each call still pays 600,000/456,000/456,000
+factor rows, 2400/1824/1824 physical callbacks, mean batch 250, all rows grouped.
+
+The two focused native bridge tests pass, covering exact-evidence/density,
+inverse/Jacobian, held-out separation, parallel reproducibility and accounting
+boundaries. The fixed-block change resolves a test failure caused by
+core-dependent floating-point product grouping, not held-out training leakage.
+This investigation pays 28,095,605 real-model factor rows: 7,863,605 for posterior
+fits; 3,600,000 for a native DDM profile; 7,560,000 for five three-model comparison
+sets; and 9,072,000 for the three paired timing rounds. Cached fitting profiles
+pay zero rows; separate mathematical probes/tests are recorded separately.
+Sources, profiles, configurations, results and installation details are retained
+in `build/bridge-profile-20261006/evidence.rds`; temporary builds are removed.
+
+
+## Likelihood blocks: focused correctness check (2026-10-06)
+
+`tests/native/likelihood_blocks.cpp` uses two task factors per participant with
+one correlated Huang--Wand covariance. Independent Gaussian posterior starts
+(seed 81233) and hierarchical posterior starts by prior rejection (seed 71445)
+exercise conditional/collapsed qPCN, slice, independence and population discovery.
+Across 4,096 starts, the largest tested moment change is 2.22074 estimated
+standard errors; the transitions use 365,328 likelihood rows (excluding the
+analytic/rejection construction of independent test starts). Own-factor call
+counts, sequential task commits and predictor/likelihood caches agree.
+Serial/eight-core callbacks and bridge evaluation preserve selected column order.
+Guide construction uses 28 rows for task widths 2, 1 and 3, matching
+`2 * (2^2 + 1^2 + 3^2)` and the analytic gradients/precisions.
+
+`tests/api.R` additionally checks prior and reporting parity, the shared
+covariance, and exact uninterrupted/resumed draws. Its two-chain, 40-draw task
+fit (seed 203, 24 warm-up iterations, no population construction) uses 2,992
+factor rows and 2,956 physical callbacks. The bridge smoke call adds 720 rows.
+These are correctness probes, not an ESS or speed comparison. Existing native
+sampler and coefficient-model tests also pass. Temporary build products were
+removed after installation; the tests retain their full configuration.
+
+
+## Likelihood-block stationarity audit (2026-10-06)
+
+The preceding 2.22074-SE maximum was the change in log population variance for
+coefficient 2 during population discovery. Its paired mean change was 0.0493352
+and its estimated SE was 0.0222156. That SE treated all members of a single
+interacting ensemble as independent before/after pairs; this is not justified
+across both alternating halves. The local-kernel pairs are independent and their
+largest discrepancy remains 2.08202 SE across 69 comparisons.
+
+The permanent test now runs 64 independent discovery ensembles of 64 members
+and estimates uncertainty between ensemble-average changes. It uses the same
+4,096 independent posterior starts, without resampling until a test passes.
+The largest discovery discrepancy is 2.65136 SE across 13 moment comparisons
+(approximate two-sided t/Bonferroni p=0.132); total transition rows are 366,316.
+This corrects test uncertainty, not the sampling transition. No production
+sampler code was changed by this audit.
+
+An additional native probe covers five coefficients in noncontiguous blocks of
+sizes 2 and 3; correlated task likelihoods; two guide charts; fixed contributions
+and offsets; and one participant without an informative second-task factor.
+It tests qPCN, slice dimensions 1–3 and independence from 8,192 exact conditional
+Gaussian posterior starts, plus 4,096 independent Huang--Wand posterior starts
+by prior rejection. Maximum paired changes are 3.15099 SE over 300 Gaussian
+moment comparisons and 3.29270 over 375 collapsed comparisons. A conservative
+675-comparison t/Bonferroni p is approximately 0.675; no assumption of independent
+comparisons is made. The worst collapsed change is 0.0204443 (SE 0.00620899,
+posterior feature SD 0.420738). Serial/parallel Gaussian results match bitwise;
+cache reconstruction, own-factor row accounting, and missing-factor isolation
+pass. This probe pays 1,376,519 transition rows, 288,156 rejection/setup rows and
+49,152 Gaussian initialization rows: 1,713,827 total.
+
+Independent R algebra verifies full-versus-conditional Student density ratios
+in 42 cases (maximum difference 1.42e-14) and qPCN forward/reverse corrections
+in 120 cases (1.73e-14). These algebra checks do not execute the C++ functions;
+the native posterior-start probes exercise the production implementation.
+Uneven/reordered block reporting matches the unpartitioned model exactly for
+all selections/scales. Existing transition/covariance, coefficient-model and
+R API checks also pass. Finite moment tests support the tested transitions;
+they do not establish correctness for every model or adaptive schedule.
+
+The uncertainty correction follows the need to calibrate Monte Carlo tests
+against their actual sampling scheme (Gandy and Scott, 2020,
+https://arxiv.org/abs/2001.06465). Current calibration literature also emphasizes
+that tested quantities determine sensitivity (Modrak et al., 2025,
+https://doi.org/10.1214/23-BA1404). Neither source's exact test is claimed here:
+these are approximate studentized mean tests with conservative multiplicity
+control, supplemented by exact algebra and cache checks. Compact sources,
+configuration and results: `build/likelihood-block-audit-20261006/evidence.tar.gz`.
+
+## Population-mean hypotheses (2026-10-06)
+
+`Rscript tests/hypothesis.R` tests the Savage--Dickey postprocessor independently
+of sampler convergence. With 20,000 known Gaussian posterior draws, BF01 is
+1.38881 (analytic 1.38881); a regular nonlinear contrast gives 1.45370;
+a correlated contrast gives 1.45964 (analytic 1.45420); a natural-scale mean gives
+1.41301; and a formula-marginalized contrast gives 0.77858 (analytic 0.79425).
+Gaussian posterior fixtures use deterministic quantiles or seeds 44/46; simulated
+prior ordinates use seed 20261006. These checks exercise density estimation,
+mapping and prior dependence, not posterior exploration on DDM/LNR/LBA.
+
+Native conditional Gaussian log ordinates agree with independent dense R algebra
+to 4.4e-16 for common and varying participant maps. With 10,000 independent
+Huang--Wand prior draws (seed 45), the no-data BF01 is 1.02104 with MCSE 0.01856
+(1.13 standard errors from one). Control-flow, scaling, singular-null and large
+offset regressions pass. Existing R API sampling/continuation checks also pass.
+Hypothesis calculations consume zero likelihood rows/callbacks; same-site batch
+size is inapplicable. The largest density-estimation error in these fixtures is
+4.67%; they do not establish accuracy for arbitrary functions or sparse tails.
+
+## BYOM versus EMC2 joint_move, 2026-10-12
+
+Six sequential fresh runs used eight cores, four chains and single-threaded BLAS.
+BYOM used the current working tree based on `ecceabe`, 1,000 warm-up and 4,000
+retained iterations per chain with its default online adaptation. EMC2 used
+`joint_move` at `d0b6cf0b`, four concurrent chains with two cores each and 1,000
+retained iterations per chain. Its requested stages were 50 preburn, 450 burn,
+500 adapt and 1,000 sample, with 100-iteration windows and min_unique 150.
+The resulting EMC2 objects contain 600 adapt-tagged draws. All work was charged.
+Seeds were 20260924 for DDM25/LNR and 927 for LBA. No starts or proposals were reused.
+
+DDM25 and LNR use the existing compiled fixture likelihood on both samplers,
+preserving DDM's floor and LNR's 1% contamination. A temporary EMC2 likelihood
+adapter connects these callbacks to its unchanged native sampler. Both LBA runs
+use joint_move's compiled LikelihoodContext, including its mapping, on the same
+19 participants, 15,818 Forstmann trials, 1/60-second RT rounding and 4,433
+compressed trials. This compares samplers using a shared evaluator; it does not
+time the older EMC2-BYOM mapping implementation. Gaussian/Huang--Wand priors
+match in every case. Crossed DDM is excluded because EMC2 lacks that hierarchy.
+
+Timing includes initialization, construction, warm-up and production, excluding
+compilation, model setup, parity and diagnostics. Counts include finite
+differences, rejected proposals, incumbent reevaluations and joint moves.
+ESS is posterior 1.7.0 rank bulk ESS; Rhat is rank-normalized split/folded Rhat.
+The common coordinate families are population means, SDs, correlations and
+complete participant coefficients, with 244/351/225 coordinates for DDM25/LNR/LBA.
+
+| Model | Sampler | Seconds | Likelihood rows | Min ESS | Median ESS | Max Rhat | Min ESS/second | Min ESS/million rows |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| DDM25 | BYOM | 8.510 | 2,208,571 | 541.548 | 4,444.999 | 1.009945 | 63.637 | 245.203 |
+| DDM25 | EMC2 joint_move | 41.074 | 20,997,980 | 123.824 | 959.975 | 1.039852 | 3.015 | 5.897 |
+| LNR | BYOM | 14.788 | 2,254,355 | 217.662 | 2,441.437 | 1.022623 | 14.719 | 96.552 |
+| LNR | EMC2 joint_move | 54.191 | 22,908,369 | 20.491 | 747.462 | 1.159346 | 0.378 | 0.894 |
+| LBA | BYOM | 22.423 | 3,257,617 | 38.359 | 266.389 | 1.076291 | 1.711 | 11.775 |
+| LBA | EMC2 joint_move | 47.301 | 21,275,080 | 31.632 | 370.347 | 1.088889 | 0.669 | 1.487 |
+
+BYOM's minimum ESS/second is 21.1, 38.9 and 2.56 times EMC2's; minimum ESS/row
+is 41.6, 107.9 and 7.92 times higher. DDM25 passes the declared thresholds for
+both methods; LNR passes for BYOM only; LBA passes for neither. LNR's weakest
+coordinate for both is the population SD of t0_Eaccuracy. LBA's weakest
+coordinates are participant B for na1t (BYOM) and zk1t (EMC2). LBA correlation
+ESS is higher for EMC2 (204.8 versus 134.4), although BYOM's ESS/second remains
+higher in that family (5.99 versus 4.33).
+
+| Model/sampler | Pre-production rows | Production rows | Callbacks | Rows/callback | Grouped rows | Summed callback seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 BYOM | 724,640 | 1,483,931 | 1,853,116 | 1.192 | 17.51% | 28.326 |
+| DDM25 EMC2 | 16,428,980 | 4,569,000 | 2,771,026 | 7.578 | 87.81% | 268.122 |
+| LNR BYOM | 1,088,246 | 1,166,109 | 1,538,644 | 1.465 | 34.74% | 27.780 |
+| LNR EMC2 | 16,331,369 | 6,577,000 | 3,321,732 | 6.897 | 86.20% | 356.033 |
+| LBA BYOM | 1,223,225 | 2,034,392 | 1,905,976 | 1.709 | 45.42% | 47.951 |
+| LBA EMC2 | 13,666,080 | 7,609,000 | 2,348,996 | 9.057 | 89.71% | 317.082 |
+
+Sampling paid 72,901,972 participant likelihood rows. Fixture checks paid another
+2,712 rows, including the setup probe; these are outside the sampling table.
+EMC2 counters run only in a temporary build. No production sampler code changed.
+The [evidence artifact](build/joint-move-20261012/evidence.rds) retains scripts,
+instrumentation, source snapshots/hashes, logs, stage costs and every coordinate's
+diagnostics. Flat results are in [summary.csv](build/joint-move-20261012/summary.csv),
+[families.csv](build/joint-move-20261012/families.csv) and
+[coordinates.csv](build/joint-move-20261012/coordinates.csv).

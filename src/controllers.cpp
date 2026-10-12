@@ -294,7 +294,7 @@ RewardUncertainty dynamic_uncertainty(const std::vector<RewardObservation> &obse
 LocalController::LocalController(const Model &model, int n, unsigned long long seed)
     : rng(seed + 73183), chains(n) {
   for (const auto &term : model.terms) {
-    const int levels = term.levels(), arms = term.dimension() + 2;
+    const int levels = term.levels(), arms = term.local_dimension() + 2;
     LocalTermRecord r;
     r.methods.assign(levels, 0);
     r.visits = r.scores = r.current_scores = r.uncertainty = r.probabilities =

@@ -62,7 +62,7 @@ rule as links: natural parameter = offset + multiplier times link(eta).}
 \item{contrasts}{Named list of factor contrast matrices. For \code{design_matrix},
 contrast functions or their names are also accepted, as in \code{stats::model.matrix}.}
 \item{response_names}{Names of the complete predictor vector consumed by each callback.}
-\item{factors}{List of declarations with name, evaluator, data_index and observation_count. R indices are one-based.}
+\item{factors}{List of declarations with name, evaluator, data_index and observation_count. Optional columns selects predictor channels passed to the provider, in declaration order; omitted or empty passes all channels. R indices are one-based.}
 \item{fixed}{List of blocks with name, coefficient_names, design, prior_mean and prior_covariance. Each design is a list of predictor-by-coefficient matrices, one per factor.}
 \item{random}{List of terms with name, coefficient_names, level_names, membership,
 design, df and scale. Membership is one-based, with NA for absent incidence.

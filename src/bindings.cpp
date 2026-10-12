@@ -192,9 +192,12 @@ List model_list(const Model &m) {
     List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
     for (size_t i = 0; i < m.factors.size(); ++i) {
         const auto &f = m.factors[i];
+        IntegerVector columns(f.columns.size());
+        for (int j = 0; j < columns.size(); ++j) columns[j] = f.columns[j] + 1;
         factors[i] = List::create(_["name"] = f.name, _["evaluator"] = f.evaluator + 1,
                                   _["data_index"] = f.data_index + 1,
-                                  _["observation_count"] = f.observations);
+                                  _["observation_count"] = f.observations,
+                                  _["columns"] = columns);
     }
     for (size_t i = 0; i < m.fixed.size(); ++i) {
         const auto &b = m.fixed[i];
@@ -246,8 +249,11 @@ Model model_value(const List &x) {
     m.target_id = option<std::string>(x, "target_id", "");
     for (SEXP item : List(x["factors"])) {
         List f(item);
+        auto columns = option<std::vector<int>>(f, "columns", {});
+        for (int& column : columns) --column;
         m.factors.push_back({as<std::string>(f["name"]), option<int>(f, "evaluator", 1) - 1,
-                             as<int>(f["data_index"]) - 1, option<int>(f, "observation_count", 1)});
+                             as<int>(f["data_index"]) - 1, option<int>(f, "observation_count", 1),
+                             std::move(columns)});
     }
     for (SEXP item : List(x["fixed"])) {
         List x(item);
@@ -318,6 +324,25 @@ List cost_list(const CostMap &values) {
     for (const auto &x : values)
         out[x.first] = cost_list(x.second);
     return out;
+}
+std::vector<Likelihood> likelihood_values(const Model& model, const List& pointers) {
+    std::vector<Likelihood> providers;
+    for (SEXP x : pointers) {
+        if (TYPEOF(x) != EXTPTRSXP || R_ExternalPtrTag(x) != Rf_install(likelihood_pointer_tag))
+            stop("native likelihood pointer must carry the BYOM::Likelihood type tag");
+        XPtr<Likelihood> p(x);
+        if (!p) stop("native likelihood pointer is null; reconstruct the provider");
+        providers.push_back(*p);
+    }
+    for (const auto& f : model.factors) {
+        if (f.evaluator < 0 || f.evaluator >= int(providers.size()))
+            stop("factor requires a likelihood provider");
+        if (const auto* normal = providers[f.evaluator].evaluate.target<NormalLikelihood>())
+            if (f.data_index >= normal->y.size() ||
+                (f.columns.empty() ? model.response_count() : int(f.columns.size())) != 1)
+                stop("normal likelihood requires one location parameter and a valid data index");
+    }
+    return providers;
 }
 NumericVector draw_array(const std::vector<Mat> &trace,
                          const std::vector<std::string> &names = {}) {
@@ -436,7 +461,9 @@ SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector
     if (y.size() == 0 || sd.size() != y.size() || !y.allFinite() || !sd.allFinite() ||
         (sd.array() <= 0).any())
         stop("normal likelihood requires finite observations and positive scales");
-    auto callback = new byom::Likelihood{NormalLikelihood{std::move(y), std::move(sd)}, {}};
+    NormalLikelihood prepared{std::move(y), std::move(sd)};
+    auto callback = new byom::Likelihood{prepared, {},
+        [prepared](int index, const byom::Mat& rows, int) { return prepared(index, rows); }};
     return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
 }
 // [[Rcpp::export]]
@@ -460,21 +487,7 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
 // [[Rcpp::export]]
 Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
     auto model = model_value(graph);
-    std::vector<byom::Likelihood> providers;
-    for (SEXP x : likelihoods) {
-        if (TYPEOF(x) != EXTPTRSXP ||
-            R_ExternalPtrTag(x) != Rf_install(byom::likelihood_pointer_tag))
-            stop("native likelihood pointer must carry the BYOM::Likelihood type tag");
-        Rcpp::XPtr<byom::Likelihood> p(x);
-        if (!p)
-            stop("native likelihood pointer is null; reconstruct the provider");
-        providers.push_back(*p);
-    }
-    byom::Scorer scorer(model, std::move(providers));
-    for (const auto &f : model.factors)
-        if (const auto* normal = scorer.evaluators[f.evaluator].evaluate.target<NormalLikelihood>())
-            if (f.data_index >= normal->y.size() || model.response_count() != 1)
-                stop("normal likelihood requires one location parameter and a valid data index");
+    byom::Scorer scorer(model, likelihood_values(model, likelihoods));
     byom::SamplerOptions o;
     auto integer_option = [&](const char *name, int fallback) {
         double x = option<double>(options, name, fallback);

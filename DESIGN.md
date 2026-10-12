@@ -272,6 +272,126 @@ under the same seed. Queries retain one result per prior/posterior draw;
 heavy-tailed covariance priors do not guarantee finite averages of exponential
 population moments across those draws.
 
+## Warp-III marginal likelihood
+
+`bridge_sampling()` takes complete joint coefficient/effect/covariance draws.
+It fits two representations on each chain's first quarter and selects using its
+second quarter. For a normalized proposal g and unnormalized target q, the
+validation score is
+
+\[
+E_{q/Z}[\log q-\log g]=\log Z+\mathrm{KL}(q/Z\,\|\,g).
+\]
+
+Both representations have the same normalizer Z, including when covariance
+matrices are integrated out. The lower score wins; there are no model labels,
+ESS cutoffs or extra likelihood queries. The winner is refitted on the full
+first half, leaving the final half for bridge estimation. This score measures
+density fit, not the exact variance of the resulting bridge estimator.
+
+The conditional representation fits factor likelihood quadratics to cached
+values, combines their precision with the Gaussian coefficient priors, and
+uses a sparse Cholesky map conditional on covariance coordinates. This retains
+joint likelihood/hierarchy conditioning when it predicts validation draws well.
+Its fitted guide is only a change of coordinates; the true likelihood and
+normalized Gaussian/Huang--Wand prior determine the target.
+
+The collapsed representation uses the following construction.
+For each Huang--Wand term, it draws the auxiliary scales conditional on the
+saved covariance, then integrates out that covariance exactly. With d random
+coefficients, G levels, v = ν + d − 1 and Ψ = 2ν diag(1/a), the resulting density is
+
+\[
+p(B\mid a)=\pi^{-Gd/2}
+\frac{\Gamma_d((v+G)/2)}{\Gamma_d(v/2)}
+\frac{|\Psi|^{v/2}}{|\Psi+B^\top B|^{(v+G)/2}}.
+\]
+
+The independent inverse-gamma priors on a and the Jacobian for log a complete
+the normalized density. This replaces d(d+1)/2 covariance coordinates by d
+auxiliary coordinates. The evidence and cached likelihoods are unchanged.
+The user seed controls both augmentation and proposal generation in separate
+streams. Repetitions share the augmentation and the fitted map.
+
+The first half of each chain fits the entire transformation; the other half
+supplies posterior bridge evaluations. A bounded-memory selector chooses
+independent rows of the factor predictor design. Sparse QR constructs an
+invertible basis containing those predictors and all complementary coefficient
+directions, including unobserved and crossed effects. The triangular factor
+supplies its exact constant Jacobian.
+
+Write the coefficients as x = x_ref(η) + N h, with h spanning directions
+invisible to the likelihood. A frozen fitting-half mean h0 defines
+B0 = B(x_ref(η) + N h0). For each term,
+
+\[
+W=(\nu+d-1+G)(\Psi+B_0^\top B_0)^{-1}
+  =E[\Sigma^{-1}\mid B_0,a].
+\]
+
+Combining W with the fixed Gaussian prior gives a positive Gaussian conditional
+precision P and mean m for h. The map z = chol(P)ᵀ(h − m) adds inverse
+log-Jacobian −log|chol(P)|. Its metric depends on η and a, never the current h,
+so the complete map remains triangular and exactly invertible. W approximates
+conditional curvature; it never replaces the collapsed target density.
+
+Within each factor's selected predictor coordinates, triangular polynomial
+shifts subtract fitted conditional means. Two contiguous folds within each
+chain's fitting half select identity, linear or quadratic predictions and the
+elimination order. Removing each selected target from subsequent parent sets
+makes the map invertible by reversing the shifts, with unit Jacobian. This
+straightens curved relationships without deleting residual variation. Each fold's
+full polynomial feature matrix is QR-compressed once; column subsets retain the
+same least-squares predictions and residual norms without forming normal
+equations. Rank-revealing QR excludes numerically dependent columns. The immutable
+predictor basis is shared between selection and final fitting; inverse mapping
+reuses the already computed reference and nullspace basis. It is a
+small sample-fitted triangular transport, following the structural principle of
+[Spantini, Bigoni and Marzouk](https://jmlr.org/papers/v19/17-747.html);
+it does not assume likelihood derivatives or replace the target likelihood.
+
+Coordinatewise [Yeo--Johnson powers](https://doi.org/10.1093/biomet/87.4.954)
+then reduce marginal skewness. Powers are fitted by Gaussian profile likelihood
+on the training draws and restricted to [0, 2], making each map a bijection of
+the real line. All maps include their exact Jacobians. Fitting adds no likelihood
+evaluations.
+
+Finally, a mean m and factor L describe the transformed training draws.
+[Oracle-approximating shrinkage](https://arxiv.org/abs/0907.4698) regularizes the
+empirical correlation matrix before Cholesky factorization. This approximation
+changes the proposal, not the target. The Gaussian fixed-effect and collapsed Huang--Wand densities retain all
+normalizing constants and coordinate Jacobians.
+
+Let q include the inverse Jacobians of the predictor and power maps. The
+final symmetrized density is
+
+\[
+q_W(z)=\frac{|L|}{2}\{q(m+Lz)+q(m-Lz)\}.
+\]
+
+Its integral equals the original evidence. An optimal bridge against the
+standard normal is solved by safeguarded Newton iteration in log space. Both
+bridge contributions are even, so posterior draws need no randomized signs.
+Cached original likelihoods are reused; reflected posterior evaluations are
+also shared across repetitions. Each repetition generates independent Gaussian
+proposals and evaluates both signs. A shared worker pool batches candidates
+within each factor; non-worker providers remain on the calling thread. All
+new likelihood rows and callbacks are counted separately from sampling.
+
+The conditional log-evidence MCSE combines independent proposal variance and
+posterior bridge-contribution variance corrected by its mean ESS, then applies
+the log-normal variance conversion. It assumes adequately sampled posterior
+draws and overlap; solver convergence alone establishes neither. Repetition
+spread omits the uncertainty shared through posterior draws and the fitted warp.
+Dense warp fitting costs O(n_fit d^2 + d^3) work and O(d^2) covariance storage;
+shrinkage cannot remove poor overlap caused by high dimension or multimodality.
+Every likelihood normalization constant matters, even when MCMC could omit it.
+
+The transformation follows [Meng and Schilling (2002)](https://doi.org/10.1198/106186002457).
+The bridge-contribution mean ESS and log-scale uncertainty follow
+[Micaletto and Vehtari (2026)](https://arxiv.org/html/2508.14487v3).
+Their gradient-based proposal is not used: BYOM requires only likelihood values.
+
 ## Primary foundations
 
 [Huang and Wand (2013)](https://www.matt-p-wand.net/publicns/Huang13.pdf) supplies the covariance

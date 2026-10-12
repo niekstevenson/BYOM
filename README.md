@@ -91,10 +91,19 @@ the retained observation design for both prior and posterior parameters.
 
 Named `mean_designs` add population regressions; omitted coefficients keep an
 intercept. `prior` specifies the Gaussian mean/covariance and Huang--Wand df/scale.
-`blocks` partitions coefficient names into independent covariance blocks. Named
+`covariance_blocks` partitions coefficient names into independent covariance blocks. Named
 `constants` contribute fixed linear offsets and are excluded from sampling;
 constant-only log-zero parameters are represented exactly. `parameter_designs()`
 flattens affine compositions of linear parameter designs before transformations.
+
+For multiple tasks, pass `likelihood_blocks = list(task_a = list(coefficients =
+c("a_v", "a_t0"), likelihood = provider_a), task_b = list(coefficients =
+c("b_v", "b_t0"), likelihood = provider_b))` instead of `likelihood`.
+The disjoint blocks partition the sampled coefficients; each provider receives
+only its block, in the declared order. Local updates evaluate only the affected
+likelihood and condition on the other task coefficients. Population covariance
+remains joint unless explicitly partitioned with `covariance_blocks`.
+Global hierarchy proposals can still affect multiple tasks.
 
 Provider packages include `<byom/mapping_api.hpp>` and call the installed
 `R_GetCCallable` interface. They share BYOM's compiled mapping implementation;
@@ -192,6 +201,21 @@ R: an external pointer is not a serializable model implementation. Native
 checkpoints use format version 3 and the current platform; earlier
 checkpoints cannot be resumed. There is no migration layer.
 
+## Marginal likelihood
+
+```r
+evidence <- bridge_sampling(fit, cores = 8, repetitions = 2)
+print(evidence)
+```
+
+Warp-III uses the first half of each chain to choose between conditional Gaussian
+coordinates and analytic covariance integration with invertible curvature
+corrections. Selection uses held-out density fit and no new likelihood calls.
+It reports log evidence, conditional MCSE, overlap, the selected representation and
+added likelihood cost. Repetitions reuse posterior evaluations and vary Gaussian
+proposals; their spread is not the full uncertainty. For older or serialized
+fits, pass `model = model` with the original model and recreated native providers.
+
 ## Prior and posterior draws
 
 `draws()` uses the same interface for prior and posterior results. Declare
@@ -286,6 +310,30 @@ seed. Heavy-tailed HW scales can make exponential moments overflow and their
 prior/posterior averages divergent. Use the returned per-draw distribution;
 finite posterior averages are not guaranteed.
 
+## Population-mean hypotheses
+
+`hypothesis()` tests a scalar equality using the fitted posterior and its declared
+prior, with no new likelihood evaluations:
+
+```r
+hypothesis(fit, parameter = "mean:drift", H0 = 0)
+hypothesis(fit, fun = function(p) p["mean:drift_A"] - p["mean:drift_B"])
+hypothesis(fit, parameter = "drift", H0 = 1, scale = "natural", formula = ~ 1)
+```
+
+Use your model's coefficient names; mapped names are `parameter[row]`, or just
+`parameter` when one condition row remains. The same `draws()` mapping applies
+to prior and posterior. `BF01` favors the equality; `BF10` favors the unrestricted
+model. The null inherits the fitted joint prior conditioned on the tested scalar
+value, including its nuisance parameters. It does not remove random effects.
+
+Affine contrasts use analytic Gaussian prior densities and, where available,
+conditional Gaussian posterior ordinates. Other functions use `logspline`.
+The scalar must have a finite, positive prior density at the null. Obvious
+discrete, singular and boundary tests are rejected; arbitrary functions still
+require that assumption. See `?hypothesis` for the conditioning interpretation
+and numerical limitations.
+
 ## C++ build and focused checks
 
 ```sh
@@ -295,6 +343,7 @@ ctest --test-dir build/native --output-on-failure
 ./build/native/byom_native_example
 Rscript tests/api.R
 Rscript tests/parameters.R
+Rscript tests/hypothesis.R
 ```
 
 CMake discovers Eigen and Boost headers from RcppEigen and BH, and links TBB

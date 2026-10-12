@@ -1,11 +1,12 @@
 #' Compile a hierarchy of coefficients with observation-level parameter designs
 #'
-#' Each group owns one likelihood factor whose input is its complete coefficient
-#' vector. Named design matrices map those coefficients to observation parameters;
-#' the same matrices are retained for posterior and prior reporting.
+#' Named observation designs are retained for posterior and prior reporting.
+#' Likelihood blocks update disjoint coefficient sets while sharing the declared
+#' population covariance.
 #' @export
 coefficient_model <- function(designs, data, group, likelihood = NULL,
-                              mean_designs = NULL, prior = list(), blocks = NULL,
+                              mean_designs = NULL, prior = list(), covariance_blocks = NULL,
+                              likelihood_blocks = NULL,
                               constants = numeric(),
                               links = character(), offset = 0, multiplier = 1,
                               target_id = "", observation_count = NULL) {
@@ -19,14 +20,30 @@ coefficient_model <- function(designs, data, group, likelihood = NULL,
   if (is.null(constants)) constants <- numeric()
   if (!is.list(designs) || !is.list(prior)) stop("designs and prior must be lists")
   if (!is.null(prior$covariance)) prior$covariance <- matrices(list(prior$covariance))[[1L]]
+  if (is.list(observation_count)) {
+    if (!length(likelihood_blocks) ||
+        !setequal(names(observation_count), names(likelihood_blocks)))
+      stop("observation_count must name the likelihood blocks")
+    groups <- length(unique(data[[group]]))
+    observation_count <- unlist(lapply(observation_count[names(likelihood_blocks)], function(x) {
+      if (!length(x) %in% c(1L, groups))
+        stop("each observation_count block needs one value or one per group")
+      rep_len(x, groups)
+    }), use.names = FALSE)
+  }
   if (!is.null(observation_count) &&
       any(!is.finite(observation_count) | observation_count < 1 |
           observation_count != floor(observation_count)))
     stop("observation_count must contain positive integers")
-  providers <- if (is.null(likelihood)) list() else list(likelihood)
+  if (!is.null(likelihood) && length(likelihood_blocks))
+    stop("Supply likelihood or likelihood_blocks, not both")
+  providers <- if (length(likelihood_blocks)) lapply(likelihood_blocks, `[[`, "likelihood") else
+    if (is.null(likelihood)) list() else list(likelihood)
   invisible(lapply(providers, .check_provider))
   compiled <- cpp_coefficient_model(parameter_designs(designs), as.data.frame(data), group,
-                                    matrices(mean_designs), prior, constants, if (is.null(blocks)) list() else blocks,
+                                    matrices(mean_designs), prior, constants,
+                                    if (is.null(covariance_blocks)) list() else covariance_blocks,
+                                    lapply(likelihood_blocks, `[[`, "coefficients"),
                                     as.integer(observation_count),
                                     list(links = links, offset = offset, multiplier = multiplier), target_id)
   structure(c(compiled, list(likelihoods = providers)), class = "byom_model")
@@ -38,7 +55,7 @@ coefficient_draws <- function(x) {
   if (!inherits(x, c("byom_fit", "byom_prior", "byom_predictive")) ||
       is.null(x$reporting_graph))
     stop("x must contain draws from coefficient_model()")
-  cpp_draws(x$model, x$draws, "individual", "linear", NULL)
+  cpp_coefficient_draws(x$model, x$draws)
 }
 
 #' Compose linear parameter designs before native transforms

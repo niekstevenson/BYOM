@@ -73,7 +73,8 @@ Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int coun
   const double correction = old_log - logsumexp(component_logs(value, refs));
   return {std::move(value), correction};
 }
-std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart, int factor,
+} // namespace
+std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
                                                     const std::deque<PaidPair> &pairs) {
   const int n = pairs.size(), p = chart.anchors[factor].size(), q = p + p * (p + 1) / 2;
   Mat design(n, q);
@@ -182,6 +183,7 @@ std::pair<QuadraticGuide, RegressionFit> regression(const QuadraticGuide &chart,
   }
   return {QuadraticGuide{{chart.anchors[factor]}, {gradient}, {precision}}, fit};
 }
+namespace {
 void archive_pairs(GuideFactorHistory &h) {
   if (h.window.empty())
     return;
@@ -352,8 +354,9 @@ Candidate FixedGuide::candidate(RNG& rng, const Vec& current, double scale, cons
 
 Guide fit_quadratic(Scorer &scorer, const State &state, int components,
                     const std::string &stage, const std::vector<int> &selected) {
-  const int factors = state.predictors.size(), p = state.predictors[0].cols(),
-            probes = 2 * p * p;
+  const int factors = state.predictors.size(), p = state.predictors[0].cols();
+  std::vector<int> all(p);
+  std::iota(all.begin(), all.end(), 0);
   Guide out;
   out.components.resize(components);
   for (auto &q : out.components) {
@@ -367,6 +370,9 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
     std::iota(active.begin(), active.end(), 0);
   }
   for (int f : active) {
+    const auto& selected_columns = scorer.model.factors[f].columns;
+    const auto& columns = selected_columns.empty() ? all : selected_columns;
+    const int q = columns.size(), probes = 2 * q * q;
     std::vector<int> order(state.chains());
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(),
@@ -381,51 +387,57 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
       steps.push_back(step);
       baseline[c] = state.loglik(order[c], f);
       int k = c * probes;
-      for (int j = 0; j < p; ++j)
+      for (int j = 0; j < q; ++j)
         for (int sign : {1, -1}) {
           rows.row(k) = anchor.transpose();
-          rows(k++, j) += sign * step[j];
+          rows(k++, columns[j]) += sign * step[columns[j]];
         }
-      for (int j = 0; j < p; ++j)
+      for (int j = 0; j < q; ++j)
         for (int l = 0; l < j; ++l)
           for (auto signs : std::vector<std::pair<int, int>>{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}) {
             rows.row(k) = anchor.transpose();
-            rows(k, j) += signs.first * step[j];
-            rows(k++, l) += signs.second * step[l];
+            rows(k, columns[j]) += signs.first * step[columns[j]];
+            rows(k++, columns[l]) += signs.second * step[columns[l]];
           }
     }
     const Vec values = scorer.score(f, rows, "quadratic:" + stage, stage);
     for (int c = 0; c < components; ++c) {
-      Vec gradient = Vec::Zero(p);
-      Mat precision = Mat::Zero(p, p);
+      Vec gradient = Vec::Zero(q);
+      Mat precision = Mat::Zero(q, q);
       Vec values_c = values.segment(c * probes, probes);
       if (values_c.allFinite()) {
         const Vec &step = steps[c];
-        for (int j = 0; j < p; ++j) {
-          gradient[j] = (values_c[2 * j] - values_c[2 * j + 1]) / (2 * step[j]);
+        for (int j = 0; j < q; ++j) {
+          gradient[j] = (values_c[2 * j] - values_c[2 * j + 1]) / (2 * step[columns[j]]);
           precision(j, j) =
-              -(values_c[2 * j] - 2 * baseline[c] + values_c[2 * j + 1]) / (step[j] * step[j]);
+              -(values_c[2 * j] - 2 * baseline[c] + values_c[2 * j + 1]) / (step[columns[j]] * step[columns[j]]);
         }
-        int k = 2 * p;
-        for (int j = 0; j < p; ++j)
+        int k = 2 * q;
+        for (int j = 0; j < q; ++j)
           for (int l = 0; l < j; ++l) {
             precision(j, l) = precision(l, j) =
                 -(values_c[k] - values_c[k + 1] - values_c[k + 2] + values_c[k + 3]) /
-                (4 * step[j] * step[l]);
+                (4 * step[columns[j]] * step[columns[l]]);
             k += 4;
           }
         Eigen::SelfAdjointEigenSolver<Mat> es(precision);
         Vec eig = es.eigenvalues();
         Vec projected = es.eigenvectors().transpose() * gradient;
-        for (int j = 0; j < p; ++j)
+        for (int j = 0; j < q; ++j)
           if (eig[j] <= 0)
             projected[j] = 0;
         gradient = es.eigenvectors() * projected;
         precision = symmetric(es.eigenvectors() * eig.cwiseMax(0).asDiagonal() *
                               es.eigenvectors().transpose());
       }
-      out.components[c].gradients[f] = gradient;
-      out.components[c].precisions[f] = precision;
+      auto& chart = out.components[c];
+      chart.gradients[f] = Vec::Zero(p);
+      chart.precisions[f] = Mat::Zero(p, p);
+      for (int j = 0; j < q; ++j) {
+        chart.gradients[f][columns[j]] = gradient[j];
+        for (int l = 0; l < q; ++l)
+          chart.precisions[f](columns[j], columns[l]) = precision(j, l);
+      }
     }
   }
   return out;
@@ -555,7 +567,7 @@ const Guide &GuideController::update(int sweep, const std::string &stage, int co
       fe.regression_selected = true;
       ++h.accepted;
     }
-    auto fitted = regression(*base, base_factor, h.recent);
+    auto fitted = fit_quadratic_pairs(*base, base_factor, h.recent);
     h.pending = std::move(fitted.first);
     fe.fit = fitted.second;
     h.pending_ready = true;

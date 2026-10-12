@@ -87,6 +87,14 @@ double ess(const Mat &x) {
   return std::min(double(x.size()), x.size() / std::max(1.0, -1 + 2 * total));
 }
 } // namespace
+double mean_ess(const Mat& chains) {
+  if (chains.rows() > 1) return ess(chains);
+  const int half = chains.cols() / 2;
+  Mat split(2, half);
+  split.row(0) = chains.leftCols(half);
+  split.row(1) = chains.rightCols(half);
+  return ess(split);
+}
 Vec rank_rhat(const std::vector<Mat> &trace) {
   Vec out(trace.front().cols());
   for (int f = 0; f < out.size(); ++f) {

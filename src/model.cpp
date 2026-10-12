@@ -3,6 +3,7 @@
 #include <byom/model.hpp>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 
@@ -24,6 +25,68 @@ void design_shape(const std::vector<Mat> &design, int factors, int responses, in
     for (const auto &value : design)
         if (value.rows() != responses || value.cols() != dimension || !value.allFinite())
             throw std::invalid_argument(label + " has an invalid design shape or values");
+}
+
+void compile_local_blocks(RandomTerm& term) {
+    const int d = term.dimension(), F = term.design.size();
+    std::vector<int> parent(d);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto root = [&](int j) {
+        while (parent[j] != j) {
+            parent[j] = parent[parent[j]];
+            j = parent[j];
+        }
+        return j;
+    };
+    std::vector<bool> active(d, false);
+    for (int f : term.affected) {
+        int first = -1;
+        for (int j = 0; j < d; ++j)
+            if (!term.design[f].col(j).isZero(0)) {
+                active[j] = true;
+                if (first < 0) first = j;
+                else parent[root(j)] = root(first);
+            }
+    }
+    int inactive = -1;
+    for (int j = 0; j < d; ++j)
+        if (!active[j]) {
+            if (inactive < 0) inactive = j;
+            else parent[j] = inactive;
+        }
+    term.local_blocks.clear();
+    std::vector<int> block_index(d, -1);
+    for (int j = 0; j < d; ++j) {
+        const int component = root(j);
+        if (block_index[component] < 0) {
+            block_index[component] = term.local_blocks.size();
+            term.local_blocks.emplace_back();
+        }
+        term.local_blocks[block_index[component]].columns.push_back(j);
+    }
+    term.local_size = 0;
+    for (auto& block : term.local_blocks) {
+        term.local_size = std::max(term.local_size, block.dimension());
+        if (block.dimension() == d) {
+            block.level_factors = term.level_factors;
+            continue;
+        }
+        for (int j = 0, selected = 0; j < d; ++j)
+            if (selected < block.dimension() && block.columns[selected] == j) ++selected;
+            else block.other.push_back(j);
+        block.level_factors.resize(term.levels());
+        block.design.resize(F);
+        for (int f : term.affected) {
+            if (std::none_of(block.columns.begin(), block.columns.end(),
+                             [&](int j) { return !term.design[f].col(j).isZero(0); }))
+                continue;
+            auto& design = block.design[f];
+            design.resize(term.design[f].rows(), block.dimension());
+            for (int j = 0; j < block.dimension(); ++j)
+                design.col(j) = term.design[f].col(block.columns[j]);
+            block.level_factors[term.membership[f]].push_back(f);
+        }
+    }
 }
 
 bool same_columns(const std::vector<Mat> &left, const std::vector<Mat> &right) {
@@ -154,6 +217,10 @@ void Model::compile() {
         factor_names.push_back(factor.name);
         if (factor.evaluator < 0 || factor.data_index < 0 || factor.observations < 1)
             throw std::invalid_argument("invalid likelihood factor");
+        std::set<int> columns;
+        for (int column : factor.columns)
+            if (column < 0 || column >= P || !columns.insert(column).second)
+                throw std::invalid_argument("factor columns must select distinct predictor channels");
     }
     names(factor_names, "factor names");
     fixed_dimension = effect_dimension = covariance_dimension = 0;
@@ -208,6 +275,7 @@ void Model::compile() {
                 term.level_factors[g].push_back(f);
             }
         }
+        compile_local_blocks(term);
     }
     names(block_names, "fixed and random blocks");
     if (linear_offset.size()) {

@@ -288,37 +288,95 @@ namespace {
 struct LocalPrior {
     Mat factor, precision;
     double df = 0;
+    Vec mean;
     double log_density(const Vec& x) const {
-        double radius = factor.triangularView<Eigen::Lower>().solve(x).squaredNorm();
+        double radius = factor.triangularView<Eigen::Lower>().solve(x - mean).squaredNorm();
         return df ? -.5 * (df + x.size()) * std::log1p(radius) : -.5 * radius;
     }
 };
-void level_update(const Model& model, Scorer& scorer, State& state, std::vector<RNG>& rngs,
-                  int term, int g, const Vec& scales, const std::vector<int>& methods,
+
+// Conditional Gaussian/Student geometry. Gaussian geometry is shared across levels;
+// collapsed geometry changes after each complete level update.
+struct BlockPrior {
+    LocalPrior prior;
+    Mat regression, marginal_precision;
+    BlockPrior(const LocalPrior& joint, const LocalBlock& block) {
+        const int d = block.dimension(), n = block.other.size();
+        const Mat precision = joint.precision / (joint.df ? joint.df : 1.);
+        Mat selected(d, d), cross(d, n), other(n, n);
+        for (int i = 0; i < d; ++i) {
+            for (int j = 0; j < d; ++j)
+                selected(i, j) = precision(block.columns[i], block.columns[j]);
+            for (int j = 0; j < n; ++j)
+                cross(i, j) = precision(block.columns[i], block.other[j]);
+        }
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+                other(i, j) = precision(block.other[i], block.other[j]);
+        const Mat covariance = byom::precision(cholesky(selected));
+        regression = -covariance * cross;
+        marginal_precision = other + cross.transpose() * regression;
+        prior.df = joint.df ? joint.df + n : 0.;
+        prior.factor = cholesky(covariance);
+        prior.precision = (prior.df ? prior.df : 1.) * selected;
+    }
+    LocalPrior conditional(const Mat& values, int level, const LocalBlock& block) const {
+        Vec other(block.other.size());
+        for (int j = 0; j < other.size(); ++j) other[j] = values(level, block.other[j]);
+        LocalPrior result = prior;
+        result.mean = regression * other;
+        if (prior.df) {
+            const double scale = 1. + std::max(0., other.dot(marginal_precision * other));
+            result.factor *= std::sqrt(scale);
+            result.precision /= scale;
+        }
+        return result;
+    }
+};
+struct LevelPrior {
+    std::vector<LocalPrior> joint;
+    std::vector<std::vector<BlockPrior>> blocks;
+    LevelPrior(const RandomTerm& term, std::vector<LocalPrior> values) : joint(std::move(values)) {
+        if (term.local_blocks.size() == 1) return;
+        for (const auto& block : term.local_blocks) {
+            blocks.emplace_back();
+            for (const auto& prior : joint) blocks.back().emplace_back(prior, block);
+        }
+    }
+};
+void block_update(const Model& model, Scorer& scorer, State& state, std::vector<RNG>& rngs,
+                  int term, int g, const LocalBlock& block, const Vec& scales, const std::vector<int>& methods,
                   const Guide& guide, const Guide& independent, const std::string& stage,
                   std::vector<Mat>& values, const std::vector<Mat>& old_factors,
-                  const std::vector<LocalPrior>& priors, KernelStats& stats,
-                  const LevelObserver& observer) {
+                  const std::vector<LocalPrior>& priors, KernelStats& stats) {
     const auto& t = model.terms[term];
-    const int C = state.chains(), d = t.dimension();
-    scorer.proposal_order[1] = g;
-    scorer.proposal_order[2] = 0;
-    if (!methods.empty() && methods[g] == d + 1) {
+    const int C = state.chains(), d = block.dimension();
+    const auto& design = block.design.empty() ? t.design : block.design;
+    auto accept = [&](int chain, const auto& candidate, const auto& current) {
+        Vec delta = Vec::Zero(t.dimension());
+        for (int j = 0; j < d; ++j) {
+            values[chain](g, block.columns[j]) = candidate[j];
+            delta[block.columns[j]] = candidate[j] - current[j];
+        }
+        const Vec white = old_factors[chain].triangularView<Eigen::Lower>().solve(delta);
+        stats.accepted(chain, g) += 1. / t.local_blocks.size();
+        stats.squared_jump(chain, g) += white.squaredNorm() / t.dimension();
+    };
+    if (!methods.empty() && methods[g] == t.local_dimension() + 1) {
         constexpr int K = 8;
-        const auto &factors = t.level_factors[g];
+        const auto &factors = block.level_factors[g];
         const int F = factors.size(), P = model.response_count();
-        const auto level_rows = scorer.cost.factor_rows;
         Mat current(C, d), candidates(C * K, d), weights(C, K + 1);
         for (int c = 0; c < C; ++c) {
-            current.row(c) = values[c].row(g);
+            for (int j = 0; j < d; ++j) current(c, j) = values[c](g, block.columns[j]);
             Vec x = current.row(c).transpose();
             const Mat &prior_precision = priors[c].precision;
             Mat eta = predictor_row(state, c, factors, P);
             std::vector<Conditional> references;
             references.reserve(independent.components.size());
             for (const auto &chart : independent.components)
-                references.push_back(chart.conditional(x, prior_precision, Vec::Zero(d),
-                                                       t.design, factors, eta));
+                references.push_back(chart.conditional(x, prior_precision, priors[c].mean,
+                                                       design, factors, eta));
             Vec normalizers(references.size()), density(references.size());
             for (int j = 0; j < int(references.size()); ++j)
                 normalizers[j] = references[j].precision_chol.diagonal().array().log().sum();
@@ -355,7 +413,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     old.row(row) = state.predictors[f].row(c);
                     old_logs[row] = state.loglik(c, f);
                     predictors[j].row(row) = old.row(row) +
-                        (candidates.row(row) - current.row(c)) * t.design[f].transpose();
+                        (candidates.row(row) - current.row(c)) * design[f].transpose();
                 }
             logs.col(j) = scorer.changed(f, old, predictors[j], old_logs,
                                           "term:" + t.name, stage);
@@ -370,39 +428,32 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
             if (selected == 0)
                 continue;
             const int row = c * K + selected - 1;
-            stats.accepted(c, g) = 1;
-            values[c].row(g) = candidates.row(row);
-            Vec white = old_factors[c].triangularView<Eigen::Lower>().solve(
-                (candidates.row(row) - current.row(c)).transpose());
-            stats.squared_jump(c, g) = white.squaredNorm() / d;
+            accept(c, candidates.row(row), current.row(c));
             for (int j = 0; j < F; ++j) {
                 state.predictors[factors[j]].row(c) = predictors[j].row(row);
                 state.loglik(c, factors[j]) = logs(row, j);
             }
         }
-        if (observer)
-            observer(term, g, d + 1, scorer.cost.factor_rows - level_rows);
         return;
     }
-    const auto &factors = t.level_factors[g];
+    const auto &factors = block.level_factors[g];
     const int F = factors.size(),
-              slice_dim = methods.empty() ? 0 : methods[g];
-    auto level_rows = scorer.cost.factor_rows;
+              slice_dim = methods.empty() ? 0 : std::min(d, methods[g]);
     Mat current(C, d), candidate(C, d);
     Vec ratio(C);
     std::vector<Conditional> conditionals;
     conditionals.reserve(C);
     for (int c = 0; c < C; ++c) {
-        current.row(c) = values[c].row(g);
+        for (int j = 0; j < d; ++j) current(c, j) = values[c](g, block.columns[j]);
         Vec x = current.row(c).transpose();
         const Mat &prior_precision = priors[c].precision;
         Mat eta = predictor_row(state, c, factors, model.response_count());
         if (slice_dim) {
             conditionals.push_back(
-                guide.conditional(x, prior_precision, Vec::Zero(d), t.design, factors, eta));
+                guide.conditional(x, prior_precision, priors[c].mean, design, factors, eta));
         } else {
             Candidate prop = guide.candidate(rngs[c], x, scales[g], prior_precision,
-                                             Vec::Zero(d), t.design, factors, eta);
+                                             priors[c].mean, design, factors, eta);
             candidate.row(c) = prop.value.transpose();
             ratio[c] = prop.log_correction + priors[c].log_density(prop.value) -
                        priors[c].log_density(x);
@@ -466,7 +517,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     old.row(r) = state.predictors[f].row(pending[r]);
                     old_logs[r] = state.loglik(pending[r], f);
                 }
-                eta[j] = old + delta * t.design[f].transpose();
+                eta[j] = old + delta * design[f].transpose();
                 logs.col(j) = scorer.changed(f, old, eta[j], old_logs, "term:" + t.name, stage);
             }
             std::vector<int> next;
@@ -499,7 +550,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
         const Mat change = candidate - current;
         for (int j = 0; j < F; ++j) {
             int f = factors[j];
-            proposed[j] = state.predictors[f] + change * t.design[f].transpose();
+            proposed[j] = state.predictors[f] + change * design[f].transpose();
             proposed_logs.col(j) = scorer.changed(f, state.predictors[f], proposed[j],
                                                   state.loglik.col(f), "term:" + t.name, stage);
             ratio += proposed_logs.col(j) - state.loglik.col(f);
@@ -508,20 +559,38 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
     for (int c = 0; c < C; ++c) {
         if (!slice_dim && !(std::log(uniform(rngs[c])) < std::min(ratio[c], 0.)))
             continue;
-        stats.accepted(c, g) = 1;
-        values[c].row(g) = candidate.row(c);
-        Vec white = old_factors[c].triangularView<Eigen::Lower>().solve(
-            (candidate.row(c) - current.row(c)).transpose());
-        stats.squared_jump(c, g) = white.squaredNorm() / d;
+        accept(c, candidate.row(c), current.row(c));
         for (int j = 0; j < F; ++j) {
             int f = factors[j];
             state.predictors[f].row(c) = proposed[j].row(c);
             state.loglik(c, f) = proposed_logs(c, j);
         }
     }
-    if (observer)
-        observer(term, g, slice_dim, scorer.cost.factor_rows - level_rows);
 }
+void level_update(const Model& model, Scorer& scorer, State& state, std::vector<RNG>& rngs,
+                  int term, int g, const Vec& scales, const std::vector<int>& methods,
+                  const Guide& guide, const Guide& independent, const std::string& stage,
+                  std::vector<Mat>& values, const std::vector<Mat>& old_factors,
+                  const LevelPrior& priors, KernelStats& stats, const LevelObserver& observer) {
+    const auto& t = model.terms[term];
+    const auto before = scorer.cost.factor_rows;
+    scorer.proposal_order[1] = g;
+    scorer.proposal_order[2] = 0;
+    for (int b = 0; b < int(t.local_blocks.size()); ++b) {
+        const auto& block = t.local_blocks[b];
+        std::vector<LocalPrior> conditional;
+        if (!priors.blocks.empty())
+            for (int c = 0; c < state.chains(); ++c)
+                conditional.push_back(priors.blocks[b][c].conditional(values[c], g, block));
+        block_update(model, scorer, state, rngs, term, g, block, scales, methods, guide,
+                     independent, stage, values, old_factors,
+                     priors.blocks.empty() ? priors.joint : conditional, stats);
+        ++scorer.proposal_order[2];
+    }
+    if (observer)
+        observer(term, g, methods.empty() ? 0 : methods[g], scorer.cost.factor_rows - before);
+}
+
 } // namespace
 
 // Partially collapsed Gibbs: draw auxiliaries, discard covariance during all level
@@ -555,10 +624,10 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
         std::vector<LocalPrior> priors;
         for (int c = 0; c < C; ++c) {
             Mat L = scatter_scans[c].factor(g);
-            priors.push_back({L, df * precision(L), df});
+            priors.push_back({L, df * precision(L), df, Vec::Zero(d)});
         }
         level_update(model, scorer, state, rngs, term, g, scales, methods, guide, independent,
-                     stage, values, old_factors, priors, stats, observer);
+                     stage, values, old_factors, LevelPrior(t, std::move(priors)), stats, observer);
         for (int c = 0; c < C; ++c)
             scatter_scans[c].advance(values[c].row(g).transpose());
     }
@@ -632,10 +701,11 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
         factors.push_back(unpack_covariance(state.covariance.row(c)
             .segment(t.covariance_offset, t.covariance_dimension()).transpose(), d));
         aux.push_back(hw_auxiliary(rngs[c], factors.back(), t.df, t.scale));
-        priors.push_back({factors.back(), precision(factors.back()), 0});
+        priors.push_back({factors.back(), precision(factors.back()), 0, Vec::Zero(d)});
         // Seeds are consumed in model order, independent of execution order.
         for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
     }
+    const LevelPrior level_prior(t, std::move(priors));
     KernelStats stats;
     stats.accepted = Mat::Zero(C, G);
     stats.squared_jump = Mat::Zero(C, G);
@@ -656,7 +726,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
                     }) : ProposalObserver{};
                 const auto start = local.cost.factor_rows;
                 level_update(model, local, state, work.rngs[g], term, g, scales, methods,
-                             guide, independent, stage, values, factors, priors, stats, {});
+                             guide, independent, stage, values, factors, level_prior, stats, {});
                 work.rows[g] = local.cost.factor_rows - start;
             }
         });

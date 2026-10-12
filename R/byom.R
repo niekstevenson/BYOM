@@ -111,6 +111,7 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 1000L,
                             checkpoint_every = checkpoint_every, resume = resume,
                             progress = progress))
   result$model <- model$graph
+  result$likelihoods <- model$likelihoods
   result$reporting_graph <- model$reporting_graph
   result$adaptation <- adaptation
   class(result) <- "byom_fit"

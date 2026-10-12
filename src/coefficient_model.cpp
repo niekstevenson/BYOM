@@ -126,8 +126,9 @@ CoefficientModels compile_coefficient_model(
     const std::vector<ParameterDesign> &designs, const DataFrame &data, const std::string &group,
     const std::vector<MeanDesign> &mean_designs, const CoefficientPrior &prior,
     const CoefficientConstants &constants,
-    const std::vector<std::pair<std::string, std::vector<std::string>>> &blocks,
-    const std::vector<int> &observation_count, const std::string &target_id) {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &covariance_blocks,
+    const std::vector<int> &observation_count, const std::string &target_id,
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks) {
     if (data.rows < 1 || group.empty())
         throw std::invalid_argument(
             "coefficient models require observation data and one grouping column");
@@ -148,8 +149,12 @@ CoefficientModels compile_coefficient_model(
         throw std::invalid_argument("every observation must have a grouping identifier");
     const int K = names.size(), G = groups.names.size(), P = designs.size();
     if (!observation_count.empty() && observation_count.size() != 1 &&
-        int(observation_count.size()) != G)
-        throw std::invalid_argument("observation_count needs one value or one per group");
+        int(observation_count.size()) != G &&
+        int(observation_count.size()) != G * int(likelihood_blocks.size()))
+        throw std::invalid_argument(
+            "observation_count needs one value, one per group, or one per group and likelihood block");
+    if (std::any_of(observation_count.begin(), observation_count.end(), [](int n) { return n < 1; }))
+        throw std::invalid_argument("observation_count must be positive");
     CoefficientModels out;
     out.membership = groups.values;
     auto &model = out.sampling;
@@ -227,7 +232,7 @@ CoefficientModels compile_coefficient_model(
                 fixed.prior_covariance(order[j], order[k]) = prior.covariance(j, k);
     }
     model.fixed.push_back(std::move(fixed));
-    auto partition = blocks;
+    auto partition = covariance_blocks;
     if (partition.empty())
         partition.push_back({group, names});
     Vec scales = aligned(prior.scale, prior.scale_names, names, 1, "prior scale");
@@ -301,6 +306,55 @@ CoefficientModels compile_coefficient_model(
             report.terms[t].design.push_back(observation * model.terms[t].design[groups.values[r]]);
     }
     report.compile();
+    if (!likelihood_blocks.empty()) {
+        const int L = likelihood_blocks.size();
+        std::vector<std::vector<int>> columns;
+        std::vector<bool> owned(K, false);
+        std::set<std::string> labels;
+        for (const auto& block : likelihood_blocks) {
+            if (block.first.empty() || !labels.insert(block.first).second || block.second.empty())
+                throw std::invalid_argument(
+                    "likelihood blocks need distinct names and nonempty coefficient sets");
+            columns.push_back(positions(block.second, names, "likelihood blocks"));
+            for (int j : columns.back()) {
+                if (owned[j])
+                    throw std::invalid_argument("likelihood blocks must partition coefficients");
+                owned[j] = true;
+            }
+        }
+        if (std::find(owned.begin(), owned.end(), false) != owned.end())
+            throw std::invalid_argument("likelihood blocks must partition all coefficients");
+        const auto original = model;
+        model.factors.clear();
+        model.fixed[0].design.clear();
+        for (auto& term : model.terms) {
+            term.design.clear();
+            term.membership.resize(G * L);
+        }
+        model.design_data.rows = G * L;
+        auto& identities = model.design_data.columns[group].values;
+        identities.clear();
+        for (int g = 0; g < G; ++g)
+            for (int b = 0; b < L; ++b) {
+                const auto& selected = columns[b];
+                const int observations = int(observation_count.size()) == G * L
+                    ? observation_count[b * G + g] : original.factors[g].observations;
+                model.factors.push_back({groups.names[g] + ":" + likelihood_blocks[b].first,
+                                         b, g, observations, selected});
+                identities.push_back(groups.names[g]);
+                Mat fixed = Mat::Zero(K, original.fixed[0].dimension());
+                for (int j : selected) fixed.row(j) = original.fixed[0].design[g].row(j);
+                model.fixed[0].design.push_back(std::move(fixed));
+                for (int t = 0; t < int(model.terms.size()); ++t) {
+                    auto& term = model.terms[t];
+                    term.membership[g * L + b] = g;
+                    Mat design = Mat::Zero(K, term.dimension());
+                    for (int j : selected) design.row(j) = original.terms[t].design[g].row(j);
+                    term.design.push_back(std::move(design));
+                }
+            }
+        model.compile();
+    }
     return out;
 }
 

@@ -122,7 +122,7 @@ void refresh_independence(const Model &m, Scorer &scorer, SamplerRun &run,
                           const std::string &stage) {
     auto uses_independence = [&](int t, int l) {
         const auto &record = run.local.terms[t];
-        const int arm = m.terms[t].dimension() + 1;
+        const int arm = m.terms[t].local_dimension() + 1;
         return run.local.frozen ? record.probabilities(l, arm) > 0
                                 : record.methods[l] == arm;
     };

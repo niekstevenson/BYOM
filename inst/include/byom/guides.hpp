@@ -65,6 +65,8 @@ struct PaidPair {
   double old_log = 0, new_log = 0;
   template <class A> void serialize(A &a) { a(old_value, new_value, old_log, new_log); }
 };
+std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuide&, int factor,
+                                                          const std::deque<PaidPair>&);
 struct GuideFactorHistory {
   std::deque<PaidPair> recent;
   std::vector<PaidPair> window, archive;

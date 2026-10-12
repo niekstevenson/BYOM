@@ -99,12 +99,51 @@ struct BlockUpdate {
   Mat loglik;
   std::vector<int> steps;
 };
+struct ConditionalStudent {
+  const LocalBlock &block;
+  Vec mean, other_mean;
+  Mat regression, factor, other_factor;
+  double degrees;
+  ConditionalStudent(const StudentReference &joint, const LocalBlock &selected)
+      : block(selected), mean(block.dimension()), other_mean(block.other.size()),
+        degrees(joint.degrees) {
+    const Mat covariance = joint.scale_chol * joint.scale_chol.transpose();
+    Mat own(mean.size(), mean.size()), cross(mean.size(), other_mean.size()),
+        other(other_mean.size(), other_mean.size());
+    for (int i = 0; i < mean.size(); ++i) {
+      mean[i] = joint.mean[block.columns[i]];
+      for (int j = 0; j < mean.size(); ++j)
+        own(i, j) = covariance(block.columns[i], block.columns[j]);
+      for (int j = 0; j < other_mean.size(); ++j)
+        cross(i, j) = covariance(block.columns[i], block.other[j]);
+    }
+    for (int i = 0; i < other_mean.size(); ++i) {
+      other_mean[i] = joint.mean[block.other[i]];
+      for (int j = 0; j < other_mean.size(); ++j)
+        other(i, j) = covariance(block.other[i], block.other[j]);
+    }
+    other_factor = cholesky(other);
+    regression = cross * precision_from_cholesky(other_factor);
+    factor = cholesky(own - regression * cross.transpose());
+  }
+  StudentReference conditional(const Vec &value, const Vec &offset) const {
+    Vec residual(other_mean.size());
+    for (int j = 0; j < residual.size(); ++j)
+      residual[j] = value[block.other[j]] + offset[block.other[j]] - other_mean[j];
+    Vec center = mean + regression * residual;
+    for (int j = 0; j < center.size(); ++j) center[j] -= offset[block.columns[j]];
+    const double radius = other_factor.triangularView<Eigen::Lower>().solve(residual).squaredNorm();
+    return {center, factor * std::sqrt((degrees + radius) / (degrees + residual.size())),
+            degrees + residual.size()};
+  }
+};
 BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &rngs,
                          const Mat &current, const std::vector<Mat> &precision,
                          const Vec &prior_mean, const std::vector<Mat> &design,
                          const std::vector<int> &factors, const std::vector<StudentReference> &refs,
                          const std::string &label, const std::vector<Mat> &collapsed = {},
-                         double degrees = 0) {
+                         double degrees = 0, const LocalBlock *block = nullptr,
+                         const Mat *retained = nullptr) {
   const int chains = current.rows(), d = current.cols();
   BlockUpdate out;
   out.value = current;
@@ -116,7 +155,13 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
   }
   if (factors.empty()) {
     for (int c = 0; c < chains; ++c) {
-      if (!collapsed.empty())
+      if (block) {
+        const Vec zero = Vec::Zero(retained->cols());
+        const ConditionalStudent prior({zero, collapsed[c] / std::sqrt(degrees), degrees}, *block);
+        const auto ref = prior.conditional(retained->row(c).transpose(), zero);
+        out.value.row(c) = (ref.mean + ref.scale_chol * normal_vector(rngs[c], d) /
+                          std::sqrt(gamma(rngs[c], ref.degrees / 2., 2. / ref.degrees))).transpose();
+      } else if (!collapsed.empty())
         out.value.row(c) =
             (collapsed[c] * normal_vector(rngs[c], d) / std::sqrt(gamma(rngs[c], degrees / 2, 2)))
                 .transpose();
@@ -126,14 +171,33 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
     }
     return out;
   }
-  auto prior = [&](const Vec &row, int chain) {
-    if (!collapsed.empty()) {
+  std::function<double(const Vec &, int)> prior;
+  std::vector<Mat> projection;
+  std::vector<Vec> origin;
+  if (block) {
+    Mat selected = Mat::Zero(retained->cols(), d);
+    for (int j = 0; j < d; ++j) selected(block->columns[j], j) = 1.;
+    for (int c = 0; c < chains; ++c) {
+      Vec other = retained->row(c).transpose();
+      for (int j : block->columns) other[j] = 0.;
+      projection.push_back(collapsed[c].triangularView<Eigen::Lower>().solve(selected));
+      origin.push_back(collapsed[c].triangularView<Eigen::Lower>().solve(other));
+    }
+    prior = [&](const Vec &row, int chain) {
+      return -.5 * (degrees + retained->cols()) *
+             std::log1p((origin[chain] + projection[chain] * row).squaredNorm());
+    };
+  } else if (!collapsed.empty()) {
+    prior = [&](const Vec &row, int chain) {
       Vec white = collapsed[chain].triangularView<Eigen::Lower>().solve(row);
       return -.5 * (degrees + d) * std::log1p(white.squaredNorm());
-    }
-    Vec delta = row - prior_mean;
-    return -.5 * delta.dot(precision[chain] * delta);
-  };
+    };
+  } else {
+    prior = [&](const Vec &row, int chain) {
+      Vec delta = row - prior_mean;
+      return -.5 * delta.dot(precision[chain] * delta);
+    };
+  }
   Vec cached(chains);
   for (int c = 0; c < chains; ++c)
     cached[c] = prior(current.row(c).transpose(), c) + out.loglik.row(c).sum();
@@ -207,29 +271,48 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
     }
     const auto offsets = centered_offsets(model, state, ti);
     for (int level = 0; level < term.levels(); ++level) {
-      const auto &factors = term.level_factors[level];
       auto reference = references.find(term_key(ti, level));
-      std::vector<StudentReference> refs;
       std::vector<Mat> scatter;
-      for (int c = 0; c < state.chains(); ++c) {
-        if (reference != references.end()) {
-          StudentReference ref = reference->second;
-          ref.mean -= offsets[level].row(c).transpose();
-          refs.push_back(std::move(ref));
-        }
-        scatter.push_back(scatter_scans[c].factor(level));
-      }
-      const std::string label = "population:term:" + term.name + ":" + std::to_string(level);
-      const int offset = term.effect_offset + level * term.dimension();
-      auto updated =
-          block_update(scorer, state, rngs, state.effects.middleCols(offset, term.dimension()), {},
-                       Vec::Zero(term.dimension()), select_designs(term.design, factors), factors,
-                       refs, label, scatter, term.df + term.levels() - 1.);
-      state.effects.middleCols(offset, term.dimension()) = updated.value;
       for (int c = 0; c < state.chains(); ++c)
-        scatter_scans[c].advance(updated.value.row(c).transpose());
-      install_block(state, factors, updated);
-      result.brackets.emplace(label, updated.steps);
+        scatter.push_back(scatter_scans[c].factor(level));
+      const int offset = term.effect_offset + level * term.dimension();
+      for (int b = 0; b < int(term.local_blocks.size()); ++b) {
+        const auto &block = term.local_blocks[b];
+        const bool split = !block.other.empty();
+        const auto &factors = block.level_factors[level];
+        const Mat retained = state.effects.middleCols(offset, term.dimension());
+        Mat current(state.chains(), block.dimension());
+        for (int j = 0; j < block.dimension(); ++j)
+          current.col(j) = retained.col(block.columns[j]);
+        std::vector<StudentReference> refs;
+        if (reference != references.end()) {
+          if (split) {
+            const ConditionalStudent conditional(reference->second, block);
+            for (int c = 0; c < state.chains(); ++c)
+              refs.push_back(conditional.conditional(retained.row(c).transpose(),
+                                                    offsets[level].row(c).transpose()));
+          } else {
+            for (int c = 0; c < state.chains(); ++c) {
+              StudentReference ref = reference->second;
+              ref.mean -= offsets[level].row(c).transpose();
+              refs.push_back(std::move(ref));
+            }
+          }
+        }
+        const std::string label = "population:term:" + term.name + ":" + std::to_string(level) +
+                                 (split ? ":block:" + std::to_string(b) : "");
+        const auto &design = block.design.empty() ? term.design : block.design;
+        auto updated = block_update(scorer, state, rngs, current, {},
+                                    Vec::Zero(block.dimension()), select_designs(design, factors),
+                                    factors, refs, label, scatter, term.df + term.levels() - 1.,
+                                    split ? &block : nullptr, split ? &retained : nullptr);
+        for (int j = 0; j < block.dimension(); ++j)
+          state.effects.col(offset + block.columns[j]) = updated.value.col(j);
+        install_block(state, factors, updated);
+        result.brackets.emplace(label, updated.steps);
+      }
+      for (int c = 0; c < state.chains(); ++c)
+        scatter_scans[c].advance(state.effects.row(c).segment(offset, term.dimension()).transpose());
     }
     for (int c = 0; c < state.chains(); ++c)
       state.covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()) =

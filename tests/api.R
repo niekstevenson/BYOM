@@ -75,5 +75,64 @@ for (selection in c("individual", "mean", "variance", "covariance", "correlation
   stopifnot(identical(draws(b, selection, formula = query),
                       draws(as_prior, selection, formula = query)))
 }
+# Evidence keeps native providers alive and can restore them after serialization.
+bridge <- bridge_sampling(b, cores = 2)
+restored <- unserialize(serialize(b, NULL))
+again <- bridge_sampling(restored, model = m, cores = 2)
+stopifnot(identical(bridge$logml, again$logml),
+          bridge$cost$factor_rows == 3 * 4 * 15 * nrow(cross_data))
 unlink(checkpoint)
+
+# Task likelihoods share a covariance, and each receives only its own coefficient.
+task_data <- data.frame(participant = rep(c("p2", "p1", "p3"), 2), condition = rep(1:2, each = 3))
+task_designs <- list(a = matrix(task_data$condition, 6, 1, dimnames = list(NULL, "a")),
+                     b = matrix(1, 6, 1, dimnames = list(NULL, "b")))
+task_means <- list(a = matrix(c(1, 1, 1, -1, 0, 1), 3, 2,
+                              dimnames = list(c("p1", "p2", "p3"), c("a_mean", "a_group"))))
+task_y <- list(b = c(.7, -.1, .5), a = c(.1, .4, -.2))
+task_blocks <- lapply(names(task_y), function(name)
+  list(coefficients = name, likelihood = normal_likelihood(task_y[[name]], .5)))
+names(task_blocks) <- names(task_y)
+for (covariance_blocks in list(NULL, list(first = "b", second = "a"))) {
+  args <- list(designs = task_designs, data = task_data, group = "participant",
+               mean_designs = task_means, covariance_blocks = covariance_blocks,
+               links = c(a = "exp", b = "identity"), target_id = "R-api-likelihood-blocks")
+  original <- do.call(coefficient_model, args)
+  blocked <- do.call(coefficient_model, c(args, list(likelihood_blocks = task_blocks,
+                  observation_count = list(b = 3:5, a = 2))))
+  original_prior <- sample_prior(original, 20, seed = 202)
+  blocked_prior <- sample_prior(blocked, 20, seed = 202)
+  stopifnot(identical(original_prior$draws, blocked_prior$draws),
+            identical(coefficient_draws(original_prior), coefficient_draws(blocked_prior)),
+            identical(draws(original_prior), draws(blocked_prior)))
+  if (is.null(covariance_blocks)) tasks <- blocked
+}
+stopifnot(length(tasks$graph$random) == 1L,
+          length(tasks$graph$random[[1]]$coefficient_names) == 2L,
+          identical(vapply(tasks$graph$factors, `[[`, integer(1), "columns"), rep(2:1, 3)),
+          identical(vapply(tasks$graph$factors, `[[`, integer(1), "observation_count"), c(3L, 2L, 4L, 2L, 5L, 2L)))
+task_options <- list(model = tasks, iterations = 40, chains = 2, warmup = 24, seed = 203, cores = 2,
+                     population_sweeps = 0, store_predictors = TRUE, progress = FALSE,
+                     collapsed_every = 3, hierarchy_sweeps = 1)
+task_fit <- do.call(sample_mcmc, task_options)
+task_checkpoint <- tempfile(fileext = ".byom")
+invisible(do.call(sample_mcmc, modifyList(task_options,
+                     list(iterations = 20, checkpoint = task_checkpoint))))
+task_resumed <- do.call(sample_mcmc, modifyList(task_options,
+                     list(checkpoint = task_checkpoint, resume = TRUE)))
+stopifnot(identical(task_fit$draws, task_resumed$draws),
+          task_resumed$cost$factor_rows - task_fit$cost$factor_rows == 12)
+unlink(task_checkpoint)
+alpha <- coefficient_draws(task_fit)
+for (f in seq_along(tasks$graph$factors)) {
+  factor <- tasks$graph$factors[[f]]
+  j <- factor$columns
+  expected <- dnorm(task_y[[factor$evaluator]][factor$data_index],
+                     alpha[, , factor$data_index, j], .5, log = TRUE)
+  stopifnot(max(abs(task_fit$draws$log_likelihood[, , f] - expected)) < 1e-12,
+            max(abs(task_fit$draws$predictors[, , f, j] - alpha[, , factor$data_index, j])) < 1e-12,
+            all(task_fit$draws$predictors[, , f, 3L - j] == 0))
+}
+task_bridge <- bridge_sampling(task_fit, cores = 2, seed = 204)
+stopifnot(is.finite(task_bridge$logml), task_bridge$cost$factor_rows == 3 * 2 * 20 * 6)
 cat("R construction, native sampling and continuation passed\n")
