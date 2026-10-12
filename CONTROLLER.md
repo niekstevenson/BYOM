@@ -121,7 +121,20 @@ The first window spans 64 sweeps. After `j` completed windows, its length is
 keeps adapting during short runs while eventually reducing update frequency.
 Online mode also continues diminishing-gain Metropolis scale and covariance
 Hamiltonian step-size adaptation, plus rolling scalar-coordinate allocation.
-Scale tuning counts actual Metropolis updates, not slice or resampling acceptance.
+During warm-up, scales use pooled acceptance after each sweep. During retention,
+all tuning stays fixed within a window. Native chains execute that window
+independently in the shared thread pool, then join to replay paid proposal pairs
+and pool the window's observations. Candidate and factor parallelism within each
+chain still uses the same pool, capped at `cores`.
+
+At a completed window, proposal scales receive one adjustment from mean
+acceptance, in logit coordinates for Metropolis and log coordinates for HMC.
+The gain is `3 * (j + 1)^(-0.6)`, where `j` counts completed learning windows,
+including warm-up. The multiplier was selected from the recorded experiments.
+Only Metropolis windows tune local Metropolis scales. Using the window clock
+also bounds late adjustments to rarely selected methods; warm-up retains its
+per-method visit clock. Checkpoint and requested output boundaries never trigger
+tuning. Partial-window sums are saved and continued.
 
 When the compiled design has likelihood-invariant shifts between random terms,
 each sweep adds eight existing structural/covariance Gibbs scans before global
@@ -134,6 +147,10 @@ For fixed guides, methods and tuning, the likelihood-corrected transitions
 preserve the declared target. This does **not** prove convergence of the
 history-dependent online process. Containment or comparable adaptive-chain
 conditions have not been established for arbitrary supplied likelihoods.
+Scalar tuning increments decrease, but guide replacements and learned allocation
+probabilities can still change substantially at window boundaries. Increasing
+window lengths reduce their frequency. This removes feedback between chains
+within a window; it does not establish a reduction in posterior bias.
 Warm-up-only mode freezes the learned mixture and tuning before retention.
 It draws a method from that fixed mixture each sweep; online mode holds the
 method through its attribution window. Comparisons between modes therefore
@@ -153,7 +170,7 @@ and production usage/rows. Reported uncertainty is the Student-t **scale**, not
 its standard deviation. A null variance prior means insufficient residual
 information; null prior degrees denote the common-variance limit.
 
-Version-5 checkpoints retain both guides, both controller RNGs, partial windows, guide buffers,
+Version-6 checkpoints retain both guides, both controller RNGs, partial windows, guide buffers,
 shadow candidates, archive coordinates, window-average rewards and tuning.
 Reward history storage is linear in levels times completed windows. Extending
 an online run continues its trajectory; ending a requested horizon does not

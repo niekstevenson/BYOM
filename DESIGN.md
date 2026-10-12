@@ -122,8 +122,10 @@ Collapsing covariance couples the levels through V, so levels update
 sequentially. Their incident factors remain disjoint within a term; a complete
 term sweep still costs one factor pass. Crossed terms and additional transports
 produce additional passes. Native worker-capable likelihoods let chains execute
-whole sweeps independently, with private state, RNGs, scoring counters and likelihood
-scratch. One join per sweep preserves the existing acceptance-scale updates.
+whole adaptation windows independently during retention, with private state,
+RNGs, scoring counters and likelihood scratch. Guides, update choices and scales
+remain fixed inside each window. Chains join at its end to pool observations and
+update tuning; warm-up still pools acceptance after each sweep.
 Proposal pairs are replayed in the original kernel/level/bracket/factor/chain order:
 changing their arrival order changes reservoir sampling and therefore guide learning.
 Each chain can dispatch candidate batches and affected factors to the full shared

@@ -1008,3 +1008,119 @@ instrumentation, source snapshots/hashes, logs, stage costs and every coordinate
 diagnostics. Flat results are in [summary.csv](build/joint-move-20261012/summary.csv),
 [families.csv](build/joint-move-20261012/families.csv) and
 [coordinates.csv](build/joint-move-20261012/coordinates.csv).
+
+## Windowed adaptation and chain execution (2026-10-13)
+
+The baseline was committed as `e9f64c8` before experimentation. The retained
+change holds all tuning fixed during each production learning window. Native
+chains execute independently until its boundary; the shared pool still permits
+parallel work within chains. Acceptance-scale tuning then uses one window mean
+with gain `3 * (completed_windows + 1)^(-0.6)`. Warm-up retains per-sweep tuning.
+Guide fitting, mechanism selection and coordinate allocation keep their existing
+estimators, now alongside the window-level scale updates. No new public options
+or experimental alternatives remain.
+
+All empirical runs used four chains, eight cores, 1,000 warm-up and 4,000 retained
+sweeps unless explicitly varied below. Timing excludes setup, compilation and
+postprocessing. Every fit starts afresh and charges construction, warm-up,
+refitting and rejected proposals. Seeds are 20260924, except LBA uses 927.
+Likelihoods and priors match the preceding comparison. DDM100 extends the same
+DDM data and site order to 100 participants. The larger crossed fixture uses the
+existing simulator and priors with 32 participants, 20 items, eight trials per
+condition and data seed 20260905. Its 640 factors contain 10,240 observations.
+
+| Model | Seconds, baseline → windowed | Likelihood rows, baseline → windowed | Min bulk ESS, baseline → windowed | Max Rhat, baseline → windowed |
+|---|---:|---:|---:|---:|
+| DDM25 | 8.570 → 8.303 | 2,208,571 → 2,209,868 | 541.5 → 457.9 | 1.0099 → 1.0065 |
+| LNR | 15.062 → 14.535 | 2,254,355 → 2,257,168 | 217.7 → 178.4 | 1.0226 → 1.0158 |
+| LBA | 22.147 → 22.271 | 3,257,617 → 3,308,985 | 38.4 → 66.8 | 1.0763 → 1.0495 |
+| Crossed 8 × 5 | 6.460 → 6.302 | 6,258,883 → 6,263,824 | 736.1 → 706.9 | 1.0088 → 1.0066 |
+| DDM100 | 31.263 → 30.486 | 8,688,446 → 8,661,782 | 232.4 → 253.9 | 1.0185 → 1.0152 |
+| Crossed 32 × 20 | 56.698 → 53.987 | 96,716,276 → 96,657,412 | 332.5 → 386.3 | 1.0214 → 1.0133 |
+
+Minimum ESS per likelihood row changes by −15.5%, −18.1%, +71.3%, −4.0%, +9.6%
+and +16.2%, respectively. Median ESS per row changes by −2.8%, −1.2%, +22.0%,
+−0.7%, +0.2% and −5.4%. Timing improves by 2–5% except LBA, which takes 0.6%
+longer. Average CPU engagement rises from 5.95 to 6.20 cores on the larger crossed
+case and from 5.72 to 5.82 on DDM100. Removing synchronization does not make
+likelihood and small-matrix work disappear.
+
+The retained configuration's costs are below. Pre-production includes
+initialization, construction and warm-up. Callback seconds sum overlapping
+worker calls and therefore exceed wall time. Same-factor batching remains
+essentially unchanged from baseline; complete stage counters for both are saved.
+
+| Model | Pre-production / production rows | Physical callbacks | Rows per same-factor call | Rows in batches >1 | Callback seconds |
+|---|---:|---:|---:|---:|---:|
+| DDM25 | 724,640 / 1,485,228 | 1,854,413 | 1.192 | 17.5% | 27.82 |
+| LNR | 1,088,246 / 1,168,922 | 1,541,457 | 1.464 | 34.7% | 27.74 |
+| LBA | 1,223,225 / 2,085,760 | 1,936,970 | 1.708 | 45.4% | 48.81 |
+| Crossed 8 × 5 | 2,196,776 / 4,067,048 | 5,078,497 | 1.233 | 20.7% | 7.69 |
+| DDM100 | 2,766,476 / 5,895,306 | 7,317,215 | 1.184 | 17.0% | 108.49 |
+| Crossed 32 × 20 | 31,369,120 / 65,288,292 | 81,034,470 | 1.193 | 17.7% | 123.77 |
+
+The primary LNR result has material family losses: minimum mean, scale and
+correlation ESS per row falls 32%, 18% and 45%. The twelve correlations involving
+`t0_Eaccuracy` have median ratio 0.57; this is not a single isolated minimum.
+A paired repeat at seed 20260925 gives minimum ESS 161.1 → 172.6, essentially
+unchanged overall median ESS, and ratio 0.96 for those twelve correlations.
+The paired LBA repeat at seed 928 gives minimum ESS 23.7 → 25.4, median ESS per
+row +16%, and Rhat 1.1177 → 1.1098. Thus the strong first LBA gain is not a
+repeatable convergence claim. LBA still fails the ESS >100 criterion.
+DDM100's correlation-family minimum falls 23%; larger-crossed participant-scale
+minimum falls 20%, while its participant-effect minimum falls 6%.
+
+Retention is based on preserved median efficiency across the suite, the LBA and
+scaling gains, and removing per-sweep shared feedback. It is not based on every
+coordinate improving. The LNR covariance loss remains a development concern;
+the paired repeat weakens evidence for a systematic large loss without erasing
+the first result. Full coordinate and family diagnostics are retained below.
+
+| Alternative | Trials and observed result |
+|---|---|
+| Frozen production | Warm-up-only freezing, 500–2,000 extra posterior adaptation sweeps, independent method choices, and holding a shared method for 64 sweeps. Total warm-up/adaptation/retention stayed at 5,000. LBA minimum ESS was about 9–22; LNR commonly lost half its minimum ESS. Extra adaptation did not rescue these implementations. |
+| Held-group guide updates | Alternating active/held chain groups with 16, 64 and 128-sweep blocks, plus an extra adaptation trial. This preserves the product target for fixed warm-up settings, but LBA minimum ESS was about 8–11 and LNR median ESS per row fell 80–90%. Held states were retained in their actual chronological positions. |
+| Guide gates and allocation smoothing | Diminishing-probability guide installation, decreasing-gain mechanism/coordinate smoothing, longer smoothing memory, and freezing each guide separately. These generally worsened LBA or LNR. Both passive and refreshed independence guides contributed. |
+| Window scale learning | Gains 1, 3 and 5, and summed original per-sweep gains with a rare-method exposure cap. Gain 3 gave the strongest combined result. The exposure cap improved LBA but substantially reduced LNR's nondecision-time correlations. |
+| Chain-local scale learning | Persistent scales and pooling in log/logit coordinates at window boundaries. Persistent scales preserved LNR minimum ESS but produced poor LBA threshold/nondecision-time exploration. Pooling traded that failure for other family losses. |
+| Acceptance-probability learning | Used complete corrected MH/HMC probabilities instead of accept/reject indicators, with several gains and chain-local variants. Some LBA/LNR configurations improved, but the gain-3 version reduced DDM25 minimum ESS to 373 and crossed participant-effect minimum ESS to 516, versus baseline 542 and 901. It was removed. |
+| Eight shorter chains | Same retained draw count with eight chains and 2,000 retained sweeps. Extra warm-up cost and poorer per-chain exploration outweighed concurrency gains. |
+
+The architectural comparison follows adaptive increasingly rare MCMC, including
+[Hofstadler et al.](https://arxiv.org/abs/2402.12122) and the
+[2026 contraction-based bounds](https://arxiv.org/html/2606.30018v1).
+These results require mixing or contraction assumptions not established for
+BYOM's arbitrary value-only likelihoods. Fixed tuning within windows does not
+supply those missing conditions. The exact held-group experiment follows the
+conditional ensemble construction of [Nishihara et al.](https://www.jmlr.org/papers/volume15/nishihara14a/nishihara14a.pdf);
+BYOM's quadratic refits additionally spend finite-difference likelihood rows,
+which were charged. [PATT](https://proceedings.mlr.press/v235/schar24a.html) motivates
+the finite-adaptation comparison. The acceptance-probability trial borrows the
+tuning statistic used in [Hoffman and Gelman](https://www.jmlr.org/papers/v15/hoffman14a.html),
+not its gradient oracle, NUTS trajectories or convergence claims.
+
+A full-driver accuracy probe used the existing two-effect Gaussian/Huang–Wand
+target with an independently integrated scale marginal. It compared three scale
+CDFs and five standardized-effect moments, using 900 warm-up and 4,096 retained
+sweeps, four chains and seed 20261013. Ensemble-average batch means account for
+shared adaptation when estimating Monte Carlo error. Across eight quantities,
+the largest discrepancy was 2.51 estimated standard errors for windowed sampling
+and 1.89 for baseline; the respective costs were 124,847 and 124,822 likelihood
+rows. This small probe did not expose a target discrepancy and does not prove
+accuracy for the empirical models or all adaptive configurations.
+
+The cleaned code reproduces the selected LNR draw hash and likelihood count
+exactly. Existing native sampler/continuation, independent-likelihood-block and
+R API checks pass. The interruption test now targets a completed production
+window rather than a sweep that the new scheduler need not visit.
+The remaining production changes add no density approximation or hot-path
+validation. Checkpoint version 6 saves partial window tuning; old formats are
+rejected at loading.
+
+Compact experiment configurations, per-coordinate diagnostics, costs, timing,
+source patches and fixture provenance are in
+[the evidence archive](build/adaptation-20261012/evidence.tar.gz).
+[Summary](build/adaptation-20261012/summary.csv) and
+[family results](build/adaptation-20261012/families.csv) include unsuccessful trials.
+Recorded fits and the analytic probes spent 434,834,598 likelihood rows;
+scaling-fixture reference generation spent a further 17,760 rows.

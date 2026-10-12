@@ -313,7 +313,8 @@ void checkpoint_continuation() {
         bool interrupted = false;
         try {
             sample_mcmc(m, scorer, o, [&](const std::string &current, int sweep) {
-                if (current == stage && sweep == (stage == "construction" ? 1 : 65))
+                if (current == stage && (stage == "production" ? sweep > 0 :
+                                        sweep == (stage == "construction" ? 1 : 65)))
                     throw std::runtime_error("test interruption");
             });
         } catch (const std::runtime_error &e) {

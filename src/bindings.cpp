@@ -517,7 +517,7 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     bool progress = option<bool>(options, "progress", false);
     auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string &stage, int iteration) {
         Rcpp::checkUserInterrupt();
-        if (progress && iteration % 100 == 0)
+        if (progress && (stage == "production" || iteration % 100 == 0))
             Rcpp::Rcout << stage << ": " << iteration << "\n";
     });
     std::vector<std::string> factor_names;

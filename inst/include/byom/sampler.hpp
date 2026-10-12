@@ -22,6 +22,12 @@ struct TransportTuning {
     std::map<std::string,double> diagnostics;
     template<class A> void serialize(A& a){a(step_size,updates,diagnostics);}
 };
+struct EpochTuning {
+    Mat fixed,hamiltonian; // summed acceptance and proposal counts
+    std::vector<Vec> terms;
+    int sweeps=0;
+    template<class A> void serialize(A& a){a(fixed,hamiltonian,terms,sweeps);}
+};
 struct Draws {
     std::vector<Mat> fixed,effects,covariance,loglik;
     std::vector<std::vector<Mat>> predictors;
@@ -42,13 +48,14 @@ struct SamplerRun {
     std::vector<double> fixed_scales;
     std::vector<Vec> term_scales,scale_probabilities;
     std::vector<TransportTuning> transport;
+    EpochTuning epoch;
     std::deque<Mat> scale_history;
     Draws draws;
     std::map<std::string,Movement> fixed_movement,term_movement;
     Cost cost;
     CostMap factor_cost,kernel_cost,stage_cost,evaluator_cost;
     double wall_seconds=0;
-    template<class A> void serialize(A& a){a(fingerprint,state,rngs,population_completed,guides_ready,production_started,population_sweeps,warmup_completed,population_reference_fits,population_brackets,population_loglik,stability,guidance,independent_guide,local,fixed_scales,term_scales,scale_probabilities,transport,scale_history,draws,fixed_movement,term_movement,cost,factor_cost,kernel_cost,stage_cost,evaluator_cost,wall_seconds);}
+    template<class A> void serialize(A& a){a(fingerprint,state,rngs,population_completed,guides_ready,production_started,population_sweeps,warmup_completed,population_reference_fits,population_brackets,population_loglik,stability,guidance,independent_guide,local,fixed_scales,term_scales,scale_probabilities,transport,epoch,scale_history,draws,fixed_movement,term_movement,cost,factor_cost,kernel_cost,stage_cost,evaluator_cost,wall_seconds);}
 };
 using Progress = std::function<void(const std::string&,int)>;
 SamplerRun sample_mcmc(const Model&,Scorer&,const SamplerOptions&,const Progress& progress={});

@@ -11,7 +11,7 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-8"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
+    a(std::string("BYOM-9"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
       o.seed, o.online, o.store_predictors, o.collapsed_every, o.hierarchy_sweeps,
       o.transport_every, o.transport_acceptance);
     a(m.linear_offset);
@@ -157,12 +157,12 @@ void refresh_independence(const Model &m, Scorer &scorer, SamplerRun &run,
                     run.local.terms[t].rows[l] += rows[f] / users[f];
     run.local.previous_rows += rows.sum();
 }
-
 struct SweepStats {
     std::vector<KernelStats> fixed, terms, refresh, hamiltonian, scalar;
     std::vector<std::vector<uint64_t>> level_rows;
     uint64_t rows = 0;
 };
+using Methods = std::vector<std::vector<int>>;
 SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs,
                       const SamplerRun& tuning, const std::vector<std::vector<int>>& methods,
                       int index, const std::string& stage,
@@ -206,7 +206,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
         if (index % o.transport_every == 0) {
             scorer.proposal_order = {phase++, 0, 0};
             out.hamiltonian[i] = hamiltonian_transport(m, scorer, state, rngs, i,
-                tuning.guidance.guide, geometry[i], tuning.transport[i].step_size, stage, o.cores);
+                tuning.guidance.guide, geometry[i], tuning.transport[i].step_size,
+                stage, o.cores);
         }
         scorer.proposal_order = {phase++, 0, 0};
         Vec p = stage == "warmup" ? Vec::Constant(m.terms[i].dimension(), 1. / m.terms[i].dimension())
@@ -217,47 +218,87 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     return out;
 }
 void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
-                   const std::vector<std::vector<int>>& methods, int index,
-                   const std::string& stage, bool adapt, const SamplerOptions& o) {
+                   const Methods& methods, int index, const std::string& stage,
+                   bool adapt, const SamplerOptions& o) {
+    const bool epoch = adapt && stage == "production";
+    const bool tune = adapt && !epoch;
     for (size_t i = 0; i < m.fixed.size(); ++i) {
         if (!stats.fixed[i].accepted.size()) continue;
-        if (adapt) run.fixed_scales[i] = adapted(run.fixed_scales[i], stats.fixed[i].accepted.mean(),
+        const Mat& acceptance = stats.fixed[i].accepted;
+        if (epoch) {
+            run.epoch.fixed(i,0) += acceptance.sum();
+            run.epoch.fixed(i,1) += acceptance.size();
+        }
+        if (tune) run.fixed_scales[i] = adapted(run.fixed_scales[i], acceptance.mean(),
                                                .35, std::pow(index + 1., -.6));
         if (stage == "production") record(run.fixed_movement[m.fixed[i].name], stats.fixed[i]);
     }
     for (size_t i = 0; i < m.terms.size(); ++i) {
+        const Mat& acceptance = stats.terms[i].accepted;
         for (int g = 0; g < m.terms[i].levels(); ++g)
             run.local.observe_level(i, g, methods[i][g], stats.level_rows[i][g]);
-        if (adapt) {
+        if (epoch) run.epoch.terms[i] += acceptance.colwise().mean().transpose();
+        if (tune) {
             Vec gains = run.local.scale_gain(i);
             for (int g = 0; g < m.terms[i].levels(); ++g)
                 if (methods[i][g] == 0)
-                    run.term_scales[i][g] = adapted(run.term_scales[i][g], stats.terms[i].accepted.col(g).mean(), .35, gains[g]);
+                    run.term_scales[i][g] = adapted(run.term_scales[i][g], acceptance.col(g).mean(), .35, gains[g]);
         }
         if (stage == "production") record(run.term_movement[m.terms[i].name], stats.terms[i]);
         if (stage == "production" && stats.refresh[i].accepted.size())
             record(run.term_movement[m.terms[i].name + ":refresh"], stats.refresh[i]);
-        if (index % o.transport_every == 0)
-            transport_record(run.transport[i], stats.hamiltonian[i], stage, adapt, true, o.transport_acceptance);
+        if (index % o.transport_every == 0) {
+            if (epoch) {
+                const Mat& hamiltonian = stats.hamiltonian[i].accepted;
+                run.epoch.hamiltonian(i,0) += hamiltonian.sum();
+                run.epoch.hamiltonian(i,1) += hamiltonian.size();
+            }
+            transport_record(run.transport[i], stats.hamiltonian[i], stage, tune, true, o.transport_acceptance);
+        }
         transport_record(run.transport[i], stats.scalar[i], stage, false, false, o.transport_acceptance);
     }
+    if (epoch) ++run.epoch.sweeps;
     if (adapt) run.local.observe_sweep(m, run.state, stats.rows);
+}
+void update_epoch_tuning(SamplerRun& run, const SamplerOptions& o) {
+    auto& epoch = run.epoch;
+    constexpr double window_gain = 3;
+    const double gain = window_gain * std::pow(run.local.completed_windows + 1., -.6);
+    for (size_t i=0; i<run.fixed_scales.size(); ++i)
+        if (epoch.fixed(i,1) > 0)
+            run.fixed_scales[i] = adapted(run.fixed_scales[i], epoch.fixed(i,0)/epoch.fixed(i,1), .35, gain);
+    for (size_t i=0; i<run.term_scales.size(); ++i) {
+        for (int level=0; level<run.term_scales[i].size(); ++level)
+            if (run.local.terms[i].methods[level] == 0)
+                run.term_scales[i][level] = adapted(run.term_scales[i][level], epoch.terms[i][level]/epoch.sweeps, .35, gain);
+        if (epoch.hamiltonian(i,1) > 0)
+            run.transport[i].step_size = std::clamp(run.transport[i].step_size * std::exp(gain *
+                (epoch.hamiltonian(i,0)/epoch.hamiltonian(i,1) - o.transport_acceptance)), 1e-5, .5);
+        epoch.terms[i].setZero();
+    }
+    epoch.fixed.setZero();
+    epoch.hamiltonian.setZero();
+    epoch.sweeps = 0;
 }
 void copy_chain(State& to, int destination, const State& from, int source) {
     to.fixed.row(destination) = from.fixed.row(source);
     to.effects.row(destination) = from.effects.row(source);
     to.covariance.row(destination) = from.covariance.row(source);
     to.loglik.row(destination) = from.loglik.row(source);
-    for (size_t f = 0; f < to.predictors.size(); ++f)
+    for (size_t f = 0; f < from.predictors.size(); ++f)
         to.predictors[f].row(destination) = from.predictors[f].row(source);
 }
 struct ChainExecutor {
+    struct Step {
+        State state;
+        SweepStats stats;
+        ProposalTape proposals;
+    };
     struct Chain {
         Scorer scorer;
         State state;
         std::vector<RNG> rngs{1};
-        SweepStats stats;
-        ProposalTape proposals;
+        std::vector<Step> steps;
         LevelExecutor levels;
         Chain(const Model& m, const std::vector<Likelihood>& callbacks, int cores, int first)
             : scorer(m, callbacks, cores, first), levels(scorer, 1, cores) {
@@ -283,7 +324,7 @@ struct ChainExecutor {
     void charge() {
         for (auto& chain : chains) shared.collect(chain->scorer);
     }
-    SweepStats advance(SamplerRun& run, const std::vector<std::vector<int>>& methods,
+    void advance(SamplerRun& run, const std::vector<Methods>& methods,
                        int index, const std::string& stage,
                        const std::vector<TransportGeometry>& geometry, const std::vector<FixedGuide>& fixed_geometry) {
         try {
@@ -292,24 +333,38 @@ struct ChainExecutor {
                 for (int c=slot; c<int(chains.size()); c+=slots) {
                     auto& chain = *chains[c];
                     copy_chain(chain.state, 0, run.state, c); chain.rngs[0] = run.rngs[c];
-                    chain.proposals.keys.clear(); chain.proposals.values.clear();
-                    chain.scorer.observer = shared.observer ? ProposalObserver([&chain](int f, const Mat& x, const Mat& y, const Vec& a, const Vec& b) {
-                        chain.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
-                    }) : ProposalObserver{};
-                    chain.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods,
-                                             index, stage, geometry, fixed_geometry, options, associated, chain.levels);
+                    chain.steps.resize(methods.size());
+                    for (size_t i=0; i<methods.size(); ++i) {
+                        auto& step = chain.steps[i];
+                        step.proposals.keys.clear(); step.proposals.values.clear();
+                        chain.scorer.observer = shared.observer ? ProposalObserver([&chain, &step](int f, const Mat& x, const Mat& y, const Vec& a, const Vec& b) {
+                            step.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
+                        }) : ProposalObserver{};
+                        step.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods[i],
+                                                index + i, stage, geometry, fixed_geometry, options, associated, chain.levels);
+                        if (i + 1 < methods.size()) {
+                            step.state.fixed = chain.state.fixed;
+                            step.state.effects = chain.state.effects;
+                            step.state.covariance = chain.state.covariance;
+                            step.state.loglik = chain.state.loglik;
+                            if (shared.observer || options.store_predictors)
+                                step.state.predictors = chain.state.predictors;
+                            else
+                                step.state.predictors.clear();
+                        }
+                    }
                 }
             });
         } catch (...) { charge(); throw; }
         charge();
-        for (size_t c=0; c<chains.size(); ++c) {
+        for (size_t c=0; c<chains.size(); ++c)
             run.rngs[c] = chains[c]->rngs[0];
-            copy_chain(run.state, c, chains[c]->state, 0);
-        }
-        return merge();
     }
-    SweepStats merge() {
-        SweepStats out = chains[0]->stats;
+    SweepStats merge(SamplerRun& run, int sweep) {
+        for (size_t c=0; c<chains.size(); ++c)
+            copy_chain(run.state, c, sweep + 1 == int(chains[c]->steps.size())
+                ? chains[c]->state : chains[c]->steps[sweep].state, 0);
+        SweepStats out = chains[0]->steps[sweep].stats;
         auto join = [&](std::vector<KernelStats>& target, auto member) {
             for (size_t j = 0; j < target.size(); ++j) {
                 auto& t = target[j];
@@ -318,7 +373,7 @@ struct ChainExecutor {
                     auto& matrix = t.*field;
                     matrix.resize(chains.size(), matrix.cols());
                     for (size_t c = 0; c < chains.size(); ++c)
-                        matrix.row(c) = (chains[c]->stats.*member)[j].*field;
+                        matrix.row(c) = (chains[c]->steps[sweep].stats.*member)[j].*field;
                 }
                 for (auto field : {&KernelStats::energy_defect, &KernelStats::residual_change,
                                    &KernelStats::invalid}) {
@@ -326,12 +381,12 @@ struct ChainExecutor {
                     if (!vector.size()) continue;
                     vector.resize(chains.size());
                     for (size_t c = 0; c < chains.size(); ++c)
-                        vector[c] = ((chains[c]->stats.*member)[j].*field)[0];
+                        vector[c] = ((chains[c]->steps[sweep].stats.*member)[j].*field)[0];
                 }
                 t.rows = t.cheap_evaluations = 0;
                 for (const auto& chain : chains) {
-                    t.rows += (chain->stats.*member)[j].rows;
-                    t.cheap_evaluations += (chain->stats.*member)[j].cheap_evaluations;
+                    t.rows += (chain->steps[sweep].stats.*member)[j].rows;
+                    t.cheap_evaluations += (chain->steps[sweep].stats.*member)[j].cheap_evaluations;
                 }
             }
         };
@@ -343,7 +398,7 @@ struct ChainExecutor {
         out.rows = 0;
         for (auto& r : out.level_rows) std::fill(r.begin(), r.end(), 0);
         for (const auto& chain : chains) {
-            const auto& s = chain->stats;
+            const auto& s = chain->steps[sweep].stats;
             out.rows += s.rows;
             for (size_t t = 0; t < out.level_rows.size(); ++t)
                 for (size_t g = 0; g < out.level_rows[t].size(); ++g)
@@ -352,22 +407,22 @@ struct ChainExecutor {
         if (shared.observer) {
             std::vector<int> next(chains.size()), end(chains.size());
             for (size_t c = 0; c < chains.size(); ++c)
-                end[c] = chains[c]->proposals.keys.size();
+                end[c] = chains[c]->steps[sweep].proposals.keys.size();
             Mat x(1, model.response_count()), y(1, model.response_count());
             Vec a(1), b(1);
             // Reproduce the batched kernel's event order, independent of completion time.
             for (;;) {
                 int first = -1;
                 for (size_t c = 0; c < chains.size(); ++c)
-                    if (next[c] < end[c] && (first < 0 || chains[c]->proposals.keys[next[c]] <
-                                                        chains[first]->proposals.keys[next[first]]))
+                    if (next[c] < end[c] && (first < 0 || chains[c]->steps[sweep].proposals.keys[next[c]] <
+                                                        chains[first]->steps[sweep].proposals.keys[next[first]]))
                         first = c;
                 if (first < 0) break;
                 const int begin = next[first]++;
                 while (next[first] < end[first] &&
-                       chains[first]->proposals.keys[next[first]] == chains[first]->proposals.keys[begin])
+                       chains[first]->steps[sweep].proposals.keys[next[first]] == chains[first]->steps[sweep].proposals.keys[begin])
                     ++next[first];
-                chains[first]->proposals.replay(begin, next[first], x, y, a, b, shared.observer);
+                chains[first]->steps[sweep].proposals.replay(begin, next[first], x, y, a, b, shared.observer);
             }
         }
         return out;
@@ -388,7 +443,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-5"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-6"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -411,7 +466,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-5" || endian != 0x01020304)
+    if (magic != "BYOM-native-checkpoint-6" || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -495,6 +550,12 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         for (const auto &t : m.terms) {
             run.term_scales.push_back(Vec::Constant(t.levels(), 0.5));
             run.scale_probabilities.push_back(Vec::Constant(t.dimension(), 1.0 / t.dimension()));
+        }
+        if (o.online) {
+            run.epoch.fixed = Mat::Zero(m.fixed.size(), 2);
+            run.epoch.hamiltonian = Mat::Zero(m.terms.size(), 2);
+            for (const auto& term : m.terms)
+                run.epoch.terms.push_back(Vec::Zero(term.levels()));
         }
     }
     auto save = [&]() {
@@ -582,32 +643,40 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         std::unique_ptr<LevelExecutor> levels;
         if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated));
         else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
-        auto advance = [&](int index, const std::string& stage, bool adapt) {
-            auto methods = run.local.methods();
-            auto stats = executor ? executor->advance(run,methods,index,stage,geometry,fixed_geometry)
-                : transition(m,scorer,run.state,run.rngs,run,methods,index,stage,geometry,fixed_geometry,o,associated,*levels);
-            observe_sweep(m,run,stats,methods,index,stage,adapt,o);
+        auto advance = [&](int index, const std::string& stage, bool adapt, int count,
+                           const auto& observe) {
+            std::vector<Methods> methods;
+            methods.reserve(count);
+            for (int i=0; i<count; ++i) methods.push_back(run.local.methods());
+            if (executor) executor->advance(run,methods,index,stage,geometry,fixed_geometry);
+            for (int i=0; i<count; ++i) {
+                auto stats = executor ? executor->merge(run,i)
+                    : transition(m,scorer,run.state,run.rngs,run,methods[i],index+i,stage,geometry,fixed_geometry,o,associated,*levels);
+                observe_sweep(m,run,stats,methods[i],index+i,stage,adapt,o);
+                observe();
+            }
         };
         while (run.warmup_completed < o.warmup) {
             notify("warmup", run.warmup_completed);
             at_boundary = false;
-            advance(run.warmup_completed,"warmup",true);
-            ++run.warmup_completed;
-            bool final = run.warmup_completed == o.warmup && !o.online;
-            if (run.local.sweeps >= run.local.window || final) {
-                run.local.update(final, "warmup", o.cores);
-                run.guidance.update(run.warmup_completed, "warmup", o.cores);
-                refresh_geometry();
-                refresh_independence(m, scorer, run, "warmup");
-            }
-            if (!m.terms.empty() && o.warmup >= 6 && o.chains >= 2) {
-                add_scale_history(m, run);
-                if (run.warmup_completed == o.warmup) {
-                    scale_probabilities(m, run);
-                    if (!o.online)
-                        run.scale_history.clear();
+            advance(run.warmup_completed,"warmup",true,1,[&] {
+                ++run.warmup_completed;
+                bool final = run.warmup_completed == o.warmup && !o.online;
+                if (run.local.sweeps >= run.local.window || final) {
+                    run.local.update(final, "warmup", o.cores);
+                    run.guidance.update(run.warmup_completed, "warmup", o.cores);
+                    refresh_geometry();
+                    refresh_independence(m, scorer, run, "warmup");
                 }
-            }
+                if (!m.terms.empty() && o.warmup >= 6 && o.chains >= 2) {
+                    add_scale_history(m, run);
+                    if (run.warmup_completed == o.warmup) {
+                        scale_probabilities(m, run);
+                        if (!o.online)
+                            run.scale_history.clear();
+                    }
+                }
+            });
             at_boundary = true;
             if (run.warmup_completed % o.checkpoint_every == 0 || run.warmup_completed == o.warmup)
                 save();
@@ -624,24 +693,30 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             int index = o.warmup + run.draws.fixed.size();
             notify("production", run.draws.fixed.size());
             at_boundary = false;
-            advance(index,"production",o.online);
-            if (o.online) {
-                if (!m.terms.empty() && o.chains >= 2)
-                    add_scale_history(m, run);
-                if (run.local.sweeps >= run.local.window) {
-                    run.local.update(false, "production", o.cores);
-                    run.guidance.update(index + 1, "production", o.cores);
-                    refresh_geometry();
-                    refresh_independence(m, scorer, run, "production");
-                    scale_probabilities(m, run);
+            const int completed = run.draws.fixed.size();
+            const int count = std::min({o.iterations - completed,
+                o.checkpoint_every - completed % o.checkpoint_every,
+                o.online ? run.local.window - run.local.sweeps : run.local.window});
+            advance(index,"production",o.online,count,[&] {
+                if (o.online) {
+                    if (!m.terms.empty() && o.chains >= 2)
+                        add_scale_history(m, run);
+                    if (run.local.sweeps >= run.local.window) {
+                        update_epoch_tuning(run, o);
+                        run.local.update(false, "production", o.cores);
+                        run.guidance.update(o.warmup + run.draws.fixed.size() + 1, "production", o.cores);
+                        refresh_geometry();
+                        refresh_independence(m, scorer, run, "production");
+                        scale_probabilities(m, run);
+                    }
                 }
-            }
-            run.draws.fixed.push_back(run.state.fixed);
-            run.draws.effects.push_back(run.state.effects);
-            run.draws.covariance.push_back(run.state.covariance);
-            run.draws.loglik.push_back(run.state.loglik);
-            if (o.store_predictors)
-                run.draws.predictors.push_back(run.state.predictors);
+                run.draws.fixed.push_back(run.state.fixed);
+                run.draws.effects.push_back(run.state.effects);
+                run.draws.covariance.push_back(run.state.covariance);
+                run.draws.loglik.push_back(run.state.loglik);
+                if (o.store_predictors)
+                    run.draws.predictors.push_back(run.state.predictors);
+            });
             at_boundary = true;
             if (run.draws.fixed.size() % o.checkpoint_every == 0)
                 save();

@@ -79,10 +79,13 @@ candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{population_sweeps}{Construction sweeps; NULL uses empirical geometry stability, zero skips population construction.}
-\item{adaptation}{Continue learning online or freeze after warm-up. Fixed transitions retain likelihood corrections; general convergence under online adaptation is unproved.}
+\item{adaptation}{Continue learning at sampling-window boundaries or freeze after
+warm-up. Native chains run independently within each window with fixed tuning.
+Warm-up pools scale adaptation after each sweep. Fixed transitions retain
+likelihood corrections; general convergence under online adaptation is unproved.}
 \item{store_predictors}{Retain factor predictor draws.}
 \item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session.}
-\item{progress}{Print periodic progress.}
+\item{progress}{Print periodic progress, at window boundaries during sampling.}
 \item{x}{A fit or numerical array with chain, iteration and feature dimensions.}
 }
 \details{\code{design_matrix} uses \code{stats::model.frame} and
