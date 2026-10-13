@@ -422,11 +422,6 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
           }
         Eigen::SelfAdjointEigenSolver<Mat> es(precision);
         Vec eig = es.eigenvalues();
-        Vec projected = es.eigenvectors().transpose() * gradient;
-        for (int j = 0; j < q; ++j)
-          if (eig[j] <= 0)
-            projected[j] = 0;
-        gradient = es.eigenvectors() * projected;
         precision = symmetric(es.eigenvectors() * eig.cwiseMax(0).asDiagonal() *
                               es.eigenvectors().transpose());
       }

@@ -1,4 +1,5 @@
 #include <byom/guides.hpp>
+#include <byom/kernels.hpp>
 #include <iostream>
 
 using namespace byom;
@@ -93,6 +94,57 @@ int main() {
       require((chart.precisions[f] - curvature).norm() < 1e-10);
       require((chart.gradients[f] + curvature * (chart.anchors[f] - optimum)).norm() < 1e-10);
     }
+
+  // Curvature projection must preserve slopes in negative and flat directions.
+  {
+    Model model;
+    model.response_names = {"a", "b", "c"};
+    model.factors = {{"one", 0, 0, 1}};
+    Mat raw = Mat::Zero(3, 3), projected = Mat::Zero(3, 3);
+    raw(0, 1) = raw(1, 0) = 2;
+    projected.topLeftCorner(2, 2).setOnes();
+    Vec slope(3);
+    slope << 1, 2, 3;
+    Scorer scorer(model, {{[&](int, const Mat &values) {
+      Vec logs(values.rows());
+      for (int i = 0; i < values.rows(); ++i) {
+        Vec x = values.row(i).transpose();
+        logs[i] = slope.dot(x) - .5 * x.dot(raw * x);
+      }
+      return logs;
+    }, {}}});
+    State state;
+    state.fixed.resize(1, 0);
+    state.predictors = {Mat::Zero(1, 3)};
+    state.loglik = Mat::Zero(1, 1);
+    const Guide fit = fit_quadratic(scorer, state, 1);
+    const auto &chart = fit.first_chart();
+    require((chart.gradients[0] - slope).norm() < 1e-12);
+    require((chart.precisions[0] - projected).norm() < 1e-10);
+    Vec current(3), other(3), prior_mean(3);
+    current << .2, -.1, .3;
+    other << -.4, .2, .1;
+    prior_mean << .1, .3, -.2;
+    Mat prior = Vec::LinSpaced(3, 2., 4.).asDiagonal(), eta(1, 3);
+    eta.row(0) = (current + other).transpose();
+    const auto reference = chart.conditional(current, prior, prior_mean,
+                                             {Mat::Identity(3, 3)}, {0}, eta);
+    const Mat precision = prior + projected;
+    const Vec expected = precision.llt().solve(prior * prior_mean + slope - projected * other);
+    require((reference.precision_chol.diagonal().array() > 0).all());
+    require((reference.precision_chol * reference.precision_chol.transpose() - precision).norm() < 1e-10);
+    require((reference.mean - expected).norm() < 1e-10);
+  }
+  // Integrating a linear guide over N(0, tau^2) adds tau^2 * slope^2 / 2.
+  for (double log_scale : {-2., 0., 2.}) {
+    const Vec packed = Vec::Constant(1, log_scale), scale = Vec::Ones(1);
+    const Mat zero = Mat::Zero(1, 1), slope = Mat::Constant(1, 1, 3.);
+    const auto tilted = collapsed_value_gradient(packed, slope, {zero}, scale, 2.);
+    const auto flat = collapsed_value_gradient(packed, zero, {zero}, scale, 2.);
+    const double increase = 9. * std::exp(2 * log_scale);
+    require(std::abs(tilted.first - flat.first - .5 * increase) < 1e-10);
+    require(std::abs(tilted.second[0] - flat.second[0] - increase) < 1e-10);
+  }
 
   // A shadow fit cannot select itself using its training window. Later paid
   // endpoints can promote it, with no new black-box evaluations.

@@ -1124,3 +1124,356 @@ source patches and fixture provenance are in
 [family results](build/adaptation-20261012/families.csv) include unsuccessful trials.
 Recorded fits and the analytic probes spent 434,834,598 likelihood rows;
 scaling-fixture reference generation spent a further 17,760 rows.
+
+
+## Exact guide refresh and a separate adaptation phase (2026-10-13)
+
+No sampler changes were retained. The candidates below remove feedback from
+retained states or include it in an explicit auxiliary target, but none preserved
+performance across the suite. The comparison uses `8080280`, four reported
+chains, eight cores, and the same seeds and models as the preceding experiment.
+Warm-up, discarded adaptation and retained sampling total at most 5,000 sweeps
+per reported chain. Additional pilot chains are charged in full. Fits ran
+sequentially; likelihood construction, probes, refits and rejected proposals are
+included in every row count.
+
+Three constructions were implemented and tuned.
+
+- A finite adaptation phase stores guides together with their calibrated scales,
+  method probabilities and coordinate weights. Sampling selects configurations
+  independently of retained states. Trials varied adaptation from 500 to 2,000
+  sweeps, bank size, refresh frequency, method resampling and HMC scale. A
+  responsibility-weighted reversible mixture proposal was also tried. The final
+  bank implementation prepares every independence chart that can be selected and
+  pairs each guide with the scales learned while using it.
+- Autonomous pilot chains use fixed kernels after warm-up. Main-chain guides are
+  reconstructed from a bounded recent pilot history and immutable warm-up data.
+  Main chains never teach the pilots. This defines an augmented target consisting
+  of the main posterior and the stationary law of the pilot path. Fixed-pilot
+  trials used two pilots and two update frequencies. Separate adaptive-pilot
+  trials used two or four pilots, but independence from the main chains alone
+  does not supply an ergodicity result for those pilots.
+- Gaussian auxiliary anchors permit guides to depend on the current chain through
+  a Gibbs update. For factor predictors `eta_f`, the joint target is
+  `pi(X) * product_f Normal(Z_f; eta_f(X), V_f)`. Draw anchors conditional on the
+  current predictors, then update the chain conditional on those anchors. Every
+  predictor-changing likelihood calculation includes the Gaussian factor.
+  Guides depend only on the anchors and frozen warm-up information. The metric
+  uses the final 256 warm-up sweeps. Trials used covariance multipliers 4 and 16,
+  anchor intervals 16 and 64, and guide fitting at either the noisy anchor or its
+  Gaussian conditional mean. A final variant preserves the separate independence
+  chart bank. Refitting spends `2*q*q + 2` likelihood rows per factor and chain,
+  where `q` is its active predictor dimension.
+
+The stability-based adaptation trial compared the last four completed windows
+with the preceding four. It monitored guide prediction loss, square roots of
+method probabilities, and square roots of coordinate probabilities. Each squared
+mean change was divided by its estimated between-window uncertainty; all three
+scores had to be at most 4 at two consecutive checks. LNR stopped after 1,376
+adaptation sweeps; LBA reached the 1,500-sweep cap, with scores 12.44, 4.72 and
+1.25. This measures stability of tuning, not posterior convergence. The resulting
+LNR minimum ESS was 139 and maximum Rhat 1.031; LBA gave 7.8 and 1.468.
+
+Selected LBA results are below. The frozen-bank row uses 2,000 adaptation and
+2,000 retained sweeps. The calibrated anchor row uses 500 adaptation and 3,500
+retained sweeps; other rows use 1,000 warm-up and 4,000 retained sweeps. Its
+calibration learns scales, methods and coordinates under the actual augmented
+kernel, then freezes them. No production history enters these updates.
+
+| Construction | Seconds | Likelihood rows | Min bulk ESS | Max Rhat | Rows per same-factor call | Rows in batches >1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Current sampler | 22.056 | 3,308,985 | 66.8 | 1.0495 | 1.708 | 45.4% |
+| Frozen bank, late adaptation | 21.702 | 3,368,214 | 23.0 | 1.1395 | 1.750 | 47.2% |
+| Two fixed pilots, frequent refresh | 26.424 | 4,428,901 | 17.5 | 1.1554 | 1.608 | 41.8% |
+| Auxiliary anchors, multiplier 4, interval 16 | 27.396 | 6,636,033 | 15.0 | 1.2144 | 2.765 | 68.2% |
+| Calibrated anchors, separate independence charts | 21.415 | 3,929,420 | 10.6 | 1.2828 | 1.987 | 53.7% |
+
+Comparable HMC squared movement did not imply comparable exploration. For
+example, the denoised multiplier-16 anchor trial had total-log-likelihood ESS 388
+but individual minimum ESS 10.6. Conditional movement within a held anchor can
+remain useful while movement between conditional means is slow. Preserving the
+separate independence charts did not resolve this in the final trials.
+
+The corrected frozen bank was also tested across all six benchmarks, with 500
+adaptation and 3,500 retained sweeps. Minimum ESS per total likelihood row fell
+throughout this comparison.
+
+| Model | Likelihood rows | Min bulk ESS | Max Rhat | Change in minimum ESS per row |
+|---|---:|---:|---:|---:|
+| DDM25 | 2,273,832 | 416.9 | 1.0193 | -11.5% |
+| LNR | 2,318,252 | 124.5 | 1.0268 | -32.1% |
+| LBA | 3,378,270 | 14.5 | 1.2105 | -78.8% |
+| Crossed 8 x 5 | 6,486,636 | 525.9 | 1.0184 | -28.2% |
+| DDM100 | 8,959,092 | 139.0 | 1.0180 | -47.1% |
+| Crossed 32 x 20 | 96,424,108 | 159.1 | 1.0321 | -58.7% |
+
+Analytic Gaussian/Huang-Wand probes compared three scale CDFs and five
+standardized-effect moments with independent integration. Maximum discrepancies
+were 2.85 estimated ensemble-batch standard errors for the stable bank, 2.24 for
+fixed pilots, 1.66 for anchors, and 2.10 for calibrated anchors with separate
+independence charts. These probes did not expose a target error. The empirical
+mixing losses remain the reason for removing the candidates.
+
+The auxiliary construction follows the joint-density principle in
+[GIST](https://arxiv.org/abs/2404.15253) and
+[Titsias and Papaspiliopoulos](https://arxiv.org/abs/1610.09641), without assuming
+their gradient oracle. The reversible mixture and one-way pilot comparisons use
+[Tran, Pitt and Kohn](https://arxiv.org/abs/1305.2634). Finite adaptation is also
+consistent with the fixed-tuning comparison in
+[PATT](https://proceedings.mlr.press/v235/schar24a.html). These constructions
+establish invariant targets for the stated transitions; the unchanged default
+still lacks a general convergence argument for its continued adaptation.
+
+Scripts, source patches, exact configurations, fixture provenance, draw hashes,
+per-coordinate diagnostics and all stage/callback counters are retained in
+[the evidence archive](build/exogenous-20261013/evidence.tar.gz).
+[Summary](build/exogenous-20261013/summary.csv) and
+[family results](build/exogenous-20261013/families.csv) include every empirical
+trial. No posterior draw arrays or experimental binaries are retained. The 38 empirical
+fits and four analytic probes spent 239,105,481 likelihood rows. Only the
+calibrated bank was evaluated across all six benchmarks; the anchor trials cover
+LBA and the analytic target.
+
+## Local slopes, nonlinear geometry and frozen sampling (2026-10-13)
+
+Only the finite-difference slope correction is retained. The quadratic guide
+previously removed gradient components whenever the estimated negative Hessian
+had nonpositive curvature. Projecting curvature to a positive semidefinite
+matrix need not change the local slope. The guide now keeps that slope; adding
+the Gaussian prior still gives a proper conditional reference. The existing
+native guide test checks negative and flat curvature, the resulting conditional
+mean, and the collapsed value and scale gradient. It passes. Likelihood
+corrections, the sampler API and the windowed adaptation schedule are unchanged.
+
+The isolated correction used 1,000 warm-up and 4,000 retained sweeps, four chains
+and eight cores. LBA used seed 927; DDM25 and LNR used 20260924. These are separate
+runs, with construction and all sampling evaluations charged.
+
+| Model and mode | Likelihood rows | Seconds | Min bulk ESS | Max Rhat |
+|---|---:|---:|---:|---:|
+| LBA, original online | 3,308,985 | 22.056 | 66.8 | 1.0495 |
+| LBA, corrected online | 3,450,882 | 23.084 | 81.3 | 1.0614 |
+| LBA, corrected frozen | 3,329,328 | 20.206 | 46.7 | 1.0741 |
+| DDM25, corrected frozen | 2,278,765 | 7.837 | 354.6 | 1.0147 |
+| LNR, corrected frozen | 2,330,622 | 13.930 | 79.6 | 1.0439 |
+
+Holding the population mean and covariance fixed exposed an LBA participant
+ridge. The conditional probe spent 1,275,264 additional rows and gave minimum
+ESS 24.3 for `bd6t` drift/scaling parameters. In contrast, `kd6t` threshold and
+nondecision-time ESS rose above 1,200. Local curvature and coupling to the
+hierarchy therefore require different improvements. Its paid initialization is
+counted separately; this was a conditional diagnostic, not a from-scratch fit.
+
+Trials added triangular nonlinear maps and conditional Student references to
+slice updates. A fixed-coefficient map, refreshed during 1,000 discarded sweeps,
+gave LBA minimum ESS 217.1 and Rhat 1.0228. Adding hierarchy-conditioned regression
+gave ESS 103.7 and Rhat 1.0398. Dynamic whitening, affine-only maps, mixed maps,
+slice dimensions, guide refreshes, phase length and controller allocation were
+also tested. The selected conditional-map candidate used only Metropolis,
+full-dimensional mapped slice and batched independence during adaptation.
+Production froze all tuning. Maps refreshed every 250 discarded sweeps; stopping
+required stable allocation estimates in consecutive complete windows after a
+map refit. The following six-model comparison uses the same baseline as above.
+
+| Model | Adapt / retained sweeps | Likelihood rows | Min ESS | Max Rhat | Min / median ESS per row relative to baseline |
+|---|---:|---:|---:|---:|---:|
+| DDM25 | 732 / 3,500 | 2,406,396 | 435.9 | 1.0094 | 0.874 / 0.749 |
+| LNR | 498 / 3,500 | 2,349,292 | 89.0 | 1.0583 | 0.479 / 0.765 |
+| LBA | 1,000 / 3,000 | 3,078,044 | 103.7 | 1.0398 | 1.670 / 1.769 |
+| Crossed 8 x 5 | 744 / 3,000 | 6,419,109 | 245.4 | 1.0227 | 0.339 / 0.697 |
+| DDM100 | 488 / 3,000 | 8,504,761 | 210.2 | 1.0301 | 0.843 / 0.753 |
+| Crossed 32 x 20 | 1,000 / 3,000 | 99,659,040 | 376.3 | 1.0140 | 0.945 / 0.770 |
+
+All rows include 1,000 warm-up sweeps. Medians include every declared diagnostic.
+Discarded training explains much of the broad median loss, but LNR additionally
+lost exploration of `t0_Eaccuracy` covariances, and the small crossed model lost
+participant `log_sv` exploration. LNR slice usage fell from 19.9% to 4.3% while
+independence consumed 24.5% of local likelihood rows, up from 6.1%. Preserving the
+warm-up controller and intermediate slice dimensions did not resolve the suite:
+DDM25, LNR, LBA and crossed minimum ESS were 249.5, 123.7, 31.4 and 385.4.
+Their maximum Rhats were 1.0131, 1.0205, 1.0904 and 1.0110. None of the nonlinear
+map, discarded-phase, stopping or API changes is retained.
+
+The curved conditional probe and Gaussian/Huang-Wand probe had maximum errors
+2.20 and 1.47 ensemble-batch standard errors. They used 21,009 and 138,890 rows.
+The geometry follows the sample-trained transport principle of
+[Parno and Marzouk](https://arxiv.org/abs/1412.5492); its training needs samples,
+not likelihood derivatives. The fixed-map transitions use density evaluations
+and the change-of-variables correction. [PATT](https://proceedings.mlr.press/v235/schar24a.html)
+supplies the parallel shared-transformation comparison; these trials used
+nonlinear maps and ended learning before retaining draws.
+
+Configurations, per-coordinate diagnostics, stage and mechanism costs, source
+patches and immutable fixtures are in
+[the evidence archive](build/lba-geometry-20261013/evidence.tar.gz).
+[Summary](build/lba-geometry-20261013/summary.csv) and
+[family results](build/lba-geometry-20261013/families.csv) include all empirical
+trials. The 79 empirical fits, one initialization prefix and two analytic probes
+spent 338,202,646 likelihood rows. The final LBA rerun reproduced the earlier
+conditional-map draw hash after cleanup; both actual runs are charged.
+
+
+## Full-block conditional transport across the suite (2026-10-13)
+
+This tests the exact `refresh6-fullslice-lba` configuration rather than the
+automatic mixture above. Each model uses four chains, eight cores, 1,000 warm-up,
+1,000 discarded adaptation and 3,000 retained sweeps. The stable-coordinate
+nonlinear map has a population-conditioned Student reference and is rebuilt at
+adaptation sweeps 250, 500 and 750. Full-block slice is forced after warm-up;
+quadratic guides freeze after warm-up, and all tuning freezes before retention.
+There is no automatic stopping or mechanism selection after warm-up.
+
+The restored LBA run reproduces the earlier draw hash and likelihood count
+exactly. Crossed models use each term's own dimension, seven for participants
+and two for items. Production counters confirm full-block slice exclusively
+for every term. Fits ran sequentially from scratch. Baselines are the recorded
+`8080280` online runs with 1,000 warm-up and 4,000 retained sweeps.
+
+| Model | Seconds | Likelihood rows | Min / median bulk ESS | Max Rhat | Min / median ESS per row ratio | Min ESS per second ratio | Rows per callback / grouped fraction |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DDM25 | 11.144 | 3,601,119 | 278.8 / 908.9 | 1.0163 | 0.374 / 0.129 | 0.454 | 1.105 / 10.2% |
+| DDM100 | 42.249 | 14,390,950 | 125.7 / 743.1 | 1.0362 | 0.298 / 0.089 | 0.357 | 1.095 / 9.5% |
+| LNR | 17.533 | 3,162,016 | 105.0 / 637.0 | 1.0356 | 0.420 / 0.188 | 0.522 | 1.292 / 24.6% |
+| LBA | 20.626 | 2,996,053 | 195.9 / 1044.3 | 1.0253 | 3.240 / 3.153 | 3.137 | 1.375 / 29.4% |
+| Crossed 8 x 5 | 6.344 | 10,105,871 | 271.3 / 704.4 | 1.0299 | 0.238 / 0.157 | 0.381 | 1.128 / 12.4% |
+| Crossed 32 x 20 | 47.618 | 120,177,840 | 206.8 / 2731.9 | 1.0298 | 0.431 / 0.348 | 0.607 | 1.133 / 12.8% |
+
+Ratios use the same baseline diagnostic families and charge every likelihood
+row, including construction, adaptation and rejected slice proposals. Timing
+ratios use recorded baseline times; the baseline was not rerun. Every model has
+minimum ESS above 100 and maximum Rhat below 1.05 in these runs.
+
+LBA improves strongly, but minimum ESS per row falls 57–76% elsewhere. This is
+not explained by retaining 25% fewer sweeps. Median ESS per retained sweep falls
+42–80% on those five models, while their production local likelihood rows per
+update increase 1.28–4.87 times across terms. On LBA, median ESS per retained
+sweep increases 3.81 times and local rows per update fall to 0.80 of baseline.
+The observed loss elsewhere combines poorer mixing per sweep with greater
+likelihood cost. The full-block configuration is not a general replacement for
+the existing local update mixture. The active sampler was unchanged.
+
+The six runs spent 154,433,849 likelihood rows.
+[Overall comparisons](build/fullslice-20261013/comparison.csv) and
+[family comparisons](build/fullslice-20261013/family-comparison.csv) retain the
+full results. [The evidence archive](build/fullslice-20261013/evidence.tar.gz)
+contains the exact source patch, configuration, fixture provenance, scripts,
+per-coordinate diagnostics, stage and mechanism costs, hashes and baseline
+records. No fitted posterior draws or experimental binaries are retained.
+
+
+## Conditional reference diagnosis and mixture (2026-10-13)
+
+The full-block transport above loses useful analytic conditioning. Its linear
+regression changes the reference mean with the population state, but the
+reference covariance is fixed. The original quadratic guide instead computes
+both from the current prior precision and the frozen likelihood curvature.
+Most DDM maps have no nonlinear components, so excessive shear alone cannot
+explain their regression.
+
+A reference ablation retained the same full-block slice update, 1,000 warm-up,
+1,000 discarded adaptation and 3,000 retained sweeps. Using the original guide
+instead of the mapped reference raised median ESS per retained sweep to 1.06,
+1.34 and 1.21 times the online baseline for DDM25, LNR and crossed 8 x 5.
+Population means, scales and correlations improved along with individual
+parameters. DDM25 local proposals per update fell from 4.52 to 1.52, and LNR
+from 4.16 to 2.05. LBA deteriorated to minimum ESS 6.95 and Rhat 1.584.
+The same ablation recovered median ESS 4,316 on DDM100 and 6,895 on crossed
+32 x 20. All likelihood-cost changes were in local updates.
+
+Several changes separated the causes. Increasing the original mapped Student
+reference's degrees of freedom from 5 to 30 or 100 did not repair its geometry.
+Removing its population regression was also unhelpful. Restoring conditional
+covariance alone improved median ESS but left DDM and LNR substantially behind.
+Restoring the analytic conditional mean as well recovered those models, but
+reduced LBA minimum ESS to 38.4. Equal-weight mixtures of the analytic and
+mapped ellipses, and fixed coin-flip mixtures of their separate kernels, did
+not preserve LBA's original improvement.
+
+The selected prototype uses one stable nonlinear map with two Student
+references in its transformed coordinates. One retains the population-mean
+regression and fitted covariance. The other maps the quadratic guide's
+conditional mean and covariance through the frozen map, then calibrates its
+residual mean and scatter using discarded draws. For each reference,
+conditional covariance is propagated with the map Jacobian at a center that
+depends only on held quantities. Both reference densities remain corrected
+against the actual likelihood and hierarchical prior.
+
+Two chronological folds within each chain fit and score the conditional
+references. A Beta(2,2)-regularized mixture log-score objective fits a soft
+weight for each local block. The shared map, standardization, chart and selected
+regression ridge use the full stored history; this is conditional-reference
+selection rather than independent validation of the entire map. It adapts the
+predictive-density stacking criterion of
+[Yao et al.](https://doi.org/10.1214/17-BA1091), not an ESS objective.
+
+During production, a Gibbs draw selects the reference from its normalized
+mixture responsibility at the current state. Its Student scale augmentation
+and ellipse use the residual of the full mixture density. This is the
+component-augmentation argument in
+[Nishihara et al., equations 3–5](https://jmlr.org/papers/volume15/nishihara14a/nishihara14a.pdf),
+with a common frozen nonlinear coordinate map. The common constant Jacobian
+cancels. Conditional on completed training, these updates preserve the declared
+posterior. Maps, fits, weights and all other tuning remain frozen during retained
+sampling.
+
+The learned component retains five degrees of freedom; the analytically
+conditioned component uses 30. For an exactly matched multivariate Student
+reference with dimension d and degrees nu > 4, the squared-radius IACT of
+full-angle GESS is 3 + 4d/(nu - 2). This follows by conditioning on the Gamma
+scale and angle. At d = 13 it is 20.33 for nu = 5 and 4.86 for nu = 30.
+This motivates lighter tails after repairing the geometry, rather than
+explaining every observed correlation by that formula. Trials with guided
+nu = 100 gave lower minimum ESS than nu = 30 on all four smaller benchmarks.
+The learned heavy-tailed component was unchanged in these trials.
+
+Every empirical fit used four chains, eight cores and 5,000 total sweeps per
+chain, with the same seeds and data as the preceding comparison. The selected
+configuration is `local_transport=11, local_reference_df=5, local_guided_df=30`,
+with all phase and refit settings otherwise unchanged. The table compares it
+with the original full-block mapped configuration above.
+
+| Model | Seconds | Likelihood rows | Min / median ESS | Max Rhat | Min / median ESS per row ratio | Rows per callback / grouped fraction |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 | 8.936 | 2,329,350 | 416.3 / 3667.6 | 1.0123 | 2.308 / 6.238 | 1.172 / 15.8% |
+| DDM100 | 32.959 | 9,065,958 | 167.7 / 4028.4 | 1.0358 | 2.119 / 8.605 | 1.160 / 15.0% |
+| LNR | 16.457 | 2,452,834 | 133.4 / 2688.6 | 1.0403 | 1.638 / 5.441 | 1.411 / 31.8% |
+| LBA | 21.351 | 2,919,114 | 188.4 / 948.7 | 1.0148 | 0.987 / 0.932 | 1.389 / 30.2% |
+| Crossed 8 x 5 | 5.879 | 7,002,296 | 526.7 / 2227.7 | 1.0106 | 2.802 / 4.564 | 1.196 / 17.8% |
+| Crossed 32 x 20 | 42.584 | 98,669,076 | 345.2 / 7513.2 | 1.0165 | 2.033 / 3.350 | 1.166 / 15.6% |
+
+The analytically conditioned reference receives median weights above 0.994 on
+all five non-LBA models. LBA's median is 0.226, with participant weights ranging
+from 0.00085 to 0.897. No benchmark name or hard selection cutoff determines
+these weights. The batching figures include construction and warm-up;
+production still evaluates one row per same-factor callback.
+
+LBA's minimum and median ESS per row decrease 1.3% and 6.8%. Its weakest
+population-mean ESS per row decreases 39.8%, to ESS 438.1, and median individual
+ESS per row decreases 13.7%. These losses are retained in the family comparison.
+Against the older online baseline, minimum ESS per row ratios are 0.862, 0.631,
+0.688, 3.199, 0.667 and 0.875 in table order. Their median ratios are 0.804,
+0.764, 1.025, 2.940, 0.715 and 1.164. The extra discarded training and remaining
+slow population directions still matter. This is a substantial improvement to
+the frozen full-block configuration, not a uniform efficiency improvement over
+the online sampler. The production default is unchanged.
+
+The analytic mixture checks reached maximum moment discrepancies of 1.62 and
+2.17 ensemble-batch standard errors on Gaussian and curved conditional targets.
+Numerical log-Jacobian and normalized-density errors were below 9e-12 and 9e-16;
+changing the local state while holding its complement fixed left reference
+parameters unchanged. Joint Gaussian/Huang-Wand probes reached 1.78 batch-error
+units with equal reference degrees and 1.71 with unequal degrees. The two conditional probes
+spent 52,736 rows together, including oracle training; the joint probes spent
+140,177 and 115,048 rows. They test target calculations,
+not from-scratch empirical efficiency.
+
+The 53 empirical fits and four analytic probes spent 621,250,522 likelihood rows.
+The final six-model configuration accounts for 122,438,628 of those rows.
+[Summary](build/transport-refinement-20261013/summary.csv),
+[overall comparisons](build/transport-refinement-20261013/comparison.csv),
+[family comparisons](build/transport-refinement-20261013/family-comparison.csv) and
+[local costs and weights](build/transport-refinement-20261013/local-cost-comparison.csv)
+retain the results. [The evidence archive](build/transport-refinement-20261013/evidence.tar.gz)
+keeps both the original and revised configurations, the complete reproducible
+source patch, runner, fixtures, compact diagnostics and analytic probes.
+Experimental binaries and full posterior draws are not retained.
