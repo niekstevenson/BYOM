@@ -574,8 +574,31 @@ struct TriangularShear::Impl {
         std::vector<int> parents;
         Vec center, scale, coefficient;
         double target_mean, target_scale;
+        template<class A> void serialize(A& a) {
+            a(target, quadratic, parents, center, scale, coefficient, target_mean, target_scale);
+        }
     };
     std::vector<Component> components;
+    int width = 0;
+    Impl() = default;
+    template<class A> void serialize(A& a) { a(components, width); }
+
+    static std::vector<std::vector<int>> groups(const PredictorBasis& transport) {
+        std::map<int, std::vector<int>> selected;
+        for (int j = 0; j < transport.predictor_dimension(); ++j)
+            selected[transport.selected_rows()[j] / transport.channels()].push_back(j);
+        std::vector<std::vector<int>> result;
+        for (auto& group : selected) if (group.second.size() > 1)
+            result.push_back(std::move(group.second));
+        return result;
+    }
+
+    static std::vector<std::vector<int>> single_group(int dimension) {
+        if (dimension < 2) return {};
+        std::vector<int> columns(dimension);
+        std::iota(columns.begin(), columns.end(), 0);
+        return {std::move(columns)};
+    }
 
     static Mat design(const Mat& x) {
         const int p = x.cols();
@@ -615,27 +638,25 @@ struct TriangularShear::Impl {
         return qr.colsPermutation() * coefficient;
     }
 
-    Impl(const Mat& samples, const PredictorBasis& transport, int chains, int iterations, int cores) {
-        std::map<int, std::vector<int>> selected;
-        for (int j = 0; j < transport.predictor_dimension(); ++j)
-            selected[transport.selected_rows()[j] / transport.channels()].push_back(j);
-        std::vector<std::vector<int>> groups;
-        for (auto& group : selected) if (group.second.size() > 1) groups.push_back(std::move(group.second));
+    Impl(const Mat& samples, const std::vector<std::vector<int>>& groups,
+         int chains, int iterations, int training, int cores) {
         std::vector<std::vector<Component>> fitted(groups.size());
-        const int half = iterations / 2, n = chains * half, cut = half / 2;
+        const int n = chains * training, cut = training / 2;
         std::vector<int> fold[2];
         for (int c = 0; c < chains; ++c)
-            for (int t = 0; t < half; ++t) fold[t < cut ? 0 : 1].push_back(c * half + t);
+            for (int t = 0; t < training; ++t) fold[t < cut ? 0 : 1].push_back(c * training + t);
         parallel_for(cores, groups.size(), [&](int group) {
             const auto& indices = groups[group];
             const int original_p = indices.size();
             Mat raw(n, original_p);
             for (int c = 0; c < chains; ++c)
                 for (int j = 0; j < original_p; ++j)
-                    raw.block(c * half, j, half, 1) = samples.col(indices[j]).segment(c * iterations, half);
+                    raw.block(c * training, j, training, 1) =
+                        samples.col(indices[j]).segment(c * iterations, training);
             Vec center = raw.colwise().mean();
             raw.rowwise() -= center.transpose();
             Vec scale = raw.array().square().colwise().mean().sqrt();
+            for (double& value : scale) if (value == 0) value = 1;
             raw.array().rowwise() /= scale.transpose().array();
             Mat reduced[2];
             Vec fold_mean[2];
@@ -676,8 +697,9 @@ struct TriangularShear::Impl {
                         errors[2] += (truth - test * quadratic).squaredNorm();
                     }
                     errors /= n;
-                    const double gain = std::log(errors[1] / errors[2]);
-                    if (gain > best) { best = gain; target = j; best_errors = errors; }
+                    const double gain = errors[1] == 0 && errors[2] == 0
+                        ? 0 : std::log(errors[1] / errors[2]);
+                    if (j == 0 || gain > best) { best = gain; target = j; best_errors = errors; }
                 }
                 Eigen::Index degree;
                 best_errors.minCoeff(&degree);
@@ -705,44 +727,106 @@ struct TriangularShear::Impl {
             }
         });
         for (auto& group : fitted)
-            for (auto& component : group) components.push_back(std::move(component));
+            for (auto& component : group) {
+                width = std::max(width, int(component.parents.size()));
+                components.push_back(std::move(component));
+            }
+    }
+
+    template<class Row>
+    void transform_row(Row& row, bool encode, Vec& x) const {
+        for (int index = 0; index < int(components.size()); ++index) {
+            const auto& component = components[encode ? index : components.size() - 1 - index];
+            const int p = component.parents.size();
+            for (int j = 0; j < p; ++j)
+                x[j] = (row[component.parents[j]] - component.center[j]) / component.scale[j];
+            double fitted = component.coefficient[0];
+            for (int j = 0; j < p; ++j) fitted += component.coefficient[1 + j] * x[j];
+            if (component.quadratic) {
+                int k = 1 + p;
+                for (int j = 0; j < p; ++j)
+                    for (int l = j; l < p; ++l) fitted += component.coefficient[k++] * x[j] * x[l];
+            }
+            row[component.target] += (encode ? -1 : 1) *
+                (component.target_mean + component.target_scale * fitted);
+        }
     }
 
     void transform(Mat& rows, bool encode, int cores) const {
-        int width = 0;
-        for (const auto& component : components) width = std::max(width, int(component.parents.size()));
         const int workers = std::min(cores, int(rows.rows()));
         parallel_for(cores, workers, [&](int worker) {
             Vec x(width);
             const int begin = rows.rows() * worker / workers, end = rows.rows() * (worker + 1) / workers;
-            for (int row = begin; row < end; ++row)
-                for (int index = 0; index < int(components.size()); ++index) {
-                    const auto& component = components[encode ? index : components.size() - 1 - index];
-                    const int p = component.parents.size();
-                    for (int j = 0; j < p; ++j)
-                        x[j] = (rows(row, component.parents[j]) - component.center[j]) / component.scale[j];
-                    double fitted = component.coefficient[0];
-                    for (int j = 0; j < p; ++j) fitted += component.coefficient[1 + j] * x[j];
-                    if (component.quadratic) {
-                        int k = 1 + p;
-                        for (int j = 0; j < p; ++j)
-                            for (int l = j; l < p; ++l) fitted += component.coefficient[k++] * x[j] * x[l];
-                    }
-                    rows(row, component.target) += (encode ? -1 : 1) *
-                        (component.target_mean + component.target_scale * fitted);
-                }
+            for (int i = begin; i < end; ++i) {
+                auto row = rows.row(i);
+                transform_row(row, encode, x);
+            }
         });
     }
+
+    void transform(Vec& row, bool encode) const {
+        Vec x(width);
+        transform_row(row, encode, x);
+    }
+
+    Mat jacobian(Vec row) const {
+        Mat result = Mat::Identity(row.size(), row.size());
+        Vec x(width), derivative(width);
+        for (const auto& component : components) {
+            const int p = component.parents.size();
+            double fitted = component.coefficient[0];
+            for (int j = 0; j < p; ++j) {
+                x[j] = (row[component.parents[j]] - component.center[j]) / component.scale[j];
+                derivative[j] = component.coefficient[1 + j];
+                fitted += derivative[j] * x[j];
+            }
+            if (component.quadratic) {
+                int k = 1 + p;
+                for (int j = 0; j < p; ++j)
+                    for (int l = j; l < p; ++l) {
+                        const double coefficient = component.coefficient[k++];
+                        fitted += coefficient * x[j] * x[l];
+                        derivative[j] += coefficient * x[l];
+                        derivative[l] += coefficient * x[j];
+                    }
+            }
+            for (int j = 0; j < p; ++j)
+                result.row(component.target) -= component.target_scale * derivative[j] /
+                    component.scale[j] * result.row(component.parents[j]);
+            row[component.target] -= component.target_mean + component.target_scale * fitted;
+        }
+        return result;
+    }
+
+
 };
 
+TriangularShear::TriangularShear() : impl_(new Impl) {}
 TriangularShear::TriangularShear(const Mat& samples, const PredictorBasis& transport,
                                int chains, int iterations, int cores)
-    : impl_(new Impl(samples, transport, chains, iterations, cores)) {}
+    : impl_(new Impl(samples, Impl::groups(transport), chains, iterations, iterations / 2, cores)) {}
+TriangularShear::TriangularShear(const Mat& training, int chains, int cores)
+    : impl_(new Impl(training, Impl::single_group(training.cols()),
+                     chains, training.rows() / chains, training.rows() / chains, cores)) {}
+TriangularShear::TriangularShear(TriangularShear&&) noexcept = default;
+TriangularShear& TriangularShear::operator=(TriangularShear&&) noexcept = default;
 TriangularShear::~TriangularShear() = default;
+int TriangularShear::nonlinear_components() const {
+    return std::count_if(impl_->components.begin(), impl_->components.end(),
+                         [](const auto& component) { return component.quadratic; });
+}
 void TriangularShear::transform(Mat& samples, bool encode, int cores) const { impl_->transform(samples, encode, cores); }
+void TriangularShear::transform(Vec& value, bool encode) const { impl_->transform(value, encode); }
+Mat TriangularShear::jacobian(Vec value) const { return impl_->jacobian(std::move(value)); }
+void TriangularShear::serialize(Writer& archive) { impl_->serialize(archive); }
+void TriangularShear::serialize(Reader& archive) { impl_->serialize(archive); }
 
-PowerWarp::PowerWarp(const Mat& samples, int chains, int iterations, int cores) {
-    const int half = iterations / 2, n = chains * half, d = samples.cols();
+PowerWarp::PowerWarp(const Mat& samples, int chains, int iterations, int cores)
+    : PowerWarp(samples, chains, iterations, iterations / 2, cores) {}
+PowerWarp::PowerWarp(const Mat& training, int cores)
+    : PowerWarp(training, 1, training.rows(), training.rows(), cores) {}
+PowerWarp::PowerWarp(const Mat& samples, int chains, int iterations, int training, int cores) {
+    const int n = chains * training, d = samples.cols();
     mean_.resize(d);
     scale_.resize(d);
     inverse_scale_.resize(d);
@@ -751,12 +835,12 @@ PowerWarp::PowerWarp(const Mat& samples, int chains, int iterations, int cores) 
     parallel_for(cores, d, [&](int j) {
         Vec x(n), log_magnitude(n);
         for (int c = 0; c < chains; ++c)
-            x.segment(c * half, half) = samples.col(j).segment(c * iterations, half);
+            x.segment(c * training, training) = samples.col(j).segment(c * iterations, training);
         mean_[j] = x.mean();
         x.array() -= mean_[j];
         scale_[j] = std::sqrt(x.squaredNorm() / n);
         if (!(scale_[j] > 0) || !std::isfinite(scale_[j]))
-            throw std::invalid_argument("bridge fitting draws need finite, nonzero variance in every coefficient");
+            throw std::invalid_argument("power fitting draws need finite, nonzero variance in every coefficient");
         inverse_scale_[j] = 1 / scale_[j];
         log_scale_[j] = std::log(scale_[j]);
         x *= inverse_scale_[j];
@@ -817,5 +901,29 @@ void PowerWarp::transform(Mat& rows, bool encode, int cores, Vec* inverse_jacobi
             }
         }
     });
+}
+double PowerWarp::transform(Vec& value, bool encode) const {
+    double inverse_jacobian = 0;
+    for (int j = 0; j < value.size(); ++j) {
+        const double x = encode ? (value[j] - mean_[j]) * inverse_scale_[j] : value[j],
+                     sign = x >= 0 ? 1. : -1., p = x >= 0 ? power_[j] : 2 - power_[j],
+                     magnitude = std::abs(x),
+                     log_magnitude = encode ? std::log1p(magnitude)
+                         : (p == 0 ? magnitude : std::log1p(p * magnitude) / p);
+        value[j] = encode
+            ? sign * (p == 0 ? log_magnitude : std::expm1(p * log_magnitude) / p)
+            : mean_[j] + scale_[j] * sign * std::expm1(log_magnitude);
+        inverse_jacobian += log_scale_[j] - (power_[j] - 1) * sign * log_magnitude;
+    }
+    return inverse_jacobian;
+}
+Vec PowerWarp::derivative(const Vec& value) const {
+    Vec result(value.size());
+    for (int j = 0; j < value.size(); ++j) {
+        const double x = (value[j] - mean_[j]) * inverse_scale_[j];
+        result[j] = inverse_scale_[j] * std::exp((power_[j] - 1) *
+            (x >= 0 ? 1. : -1.) * std::log1p(std::abs(x)));
+    }
+    return result;
 }
 } // namespace byom::bridge_detail

@@ -1477,3 +1477,69 @@ retain the results. [The evidence archive](build/transport-refinement-20261013/e
 keeps both the original and revised configurations, the complete reproducible
 source patch, runner, fixtures, compact diagnostics and analytic probes.
 Experimental binaries and full posterior draws are not retained.
+
+## Frozen independence-first radial sampler (2026-10-13)
+
+This commit adopts the `independent-fixed` configuration. Local updates use
+three frozen Student references, a learned component with five degrees of
+freedom and two guide-conditioned components with 30, before and after the
+power warp. Their conditional fits use the held collapsed prior reconstructed
+from discarded states. The original FixedGuide population-mean proposal and
+one-step scalar covariance transport remain in use.
+
+Each local update first proposes independently from the full reference mixture.
+If that proposal fails the slice threshold, an elliptical update starts from
+the incumbent at the same threshold. The selected component's Student radius
+is mapped to a Gaussian radius by matching their CDFs, avoiding the extra
+Gamma-scale dependence. The full mixture density and map Jacobians remain in
+the likelihood correction. At a fixed slice height, the independent proposal's
+success probability is constant across incumbent states, and both the accepted
+draw and fallback preserve the restricted reference density. This uses the
+hybrid-slice argument of [Neal](https://arxiv.org/abs/physics/0009028) and the
+ellipse of [Murray et al.](https://proceedings.mlr.press/v9/murray10a/murray10a.pdf).
+Maps, guides, mixture weights and tuning are frozen throughout retained sampling.
+
+All six runs used four chains, eight cores, 500 warm-up, 1,000 discarded
+adaptation and 3,500 retained sweeps per chain, with map refits every 125
+adaptation sweeps. The seed was 927 for LBA and 20260924 elsewhere. Ratios compare
+minimum bulk ESS per total paid likelihood row with the saved `8080280` online
+baseline, which used 1,000 warm-up and 4,000 retained sweeps. All construction,
+adaptation and rejected-proposal rows are charged.
+
+| Model | Seconds | Likelihood rows | Min bulk ESS | Max Rhat | ESS per row ratio | Rows per callback / grouped fraction |
+|---|---:|---:|---:|---:|---:|---:|
+| [DDM25](build/frozen-efficiency-20261013/independent-fixed-ddm25.rds) | 11.880 | 2,357,630 | 636.32 | 1.00483 | 1.303 | 1.152 / 14.10% |
+| [DDM100](build/frozen-efficiency-20261013/independent-fixed-ddm100.rds) | 43.487 | 9,163,227 | 341.38 | 1.01805 | 1.271 | 1.140 / 13.21% |
+| [LNR](build/frozen-efficiency-20261013/independent-fixed-lnr.rds) | 21.610 | 2,541,698 | 305.10 | 1.01222 | 1.518 | 1.391 / 30.43% |
+| [LBA](build/frozen-efficiency-20261013/independent-fixed-lba.rds) | 24.959 | 2,817,420 | 420.39 | 1.00889 | 7.395 | 1.342 / 27.22% |
+| [Crossed 8 x 5](build/frozen-efficiency-20261013/independent-fixed-crossed.rds) | 7.419 | 7,585,544 | 696.12 | 1.00740 | 0.813 | 1.157 / 14.67% |
+| [Crossed 32 x 20](build/frozen-efficiency-20261013/independent-fixed-crossed32x20.rds) | 49.531 | 98,377,112 | 581.59 | 1.00554 | 1.479 | 1.136 / 12.89% |
+
+Family results retain substantial losses hidden by the overall minimum.
+Population-mean minimum ESS per row falls 33.2% on DDM25 and 50.3% on DDM100,
+both involving `log_sv`. On crossed 8 x 5, mean, participant-scale, item-scale,
+individual and item-effect minima fall 34.8%, 18.7%, 32.2%, 27.6% and 27.5%.
+These remain losses during production alone. Every LNR and LBA family improves;
+crossed 32 x 20's lowest family ratio is 0.958 for item scales, rising to 1.086
+when counting production rows alone. The population means above have SDs
+within 2.5% of the online results and mean differences within 1.27 combined
+Monte Carlo standard errors, so a substantially wider marginal distribution
+does not explain their slower ESS.
+
+The [runner](build/frozen-efficiency-20261013/run.R),
+[setup](build/frozen-efficiency-20261013/setup.R),
+[baseline records](build/frozen-efficiency-20261013/reference/baseline/),
+[local kernel](build/frozen-efficiency-20261013/independence-radial-kernels.cpp)
+and [fixed-mean sampler](build/frozen-efficiency-20261013/sampler-fixed-only.cpp)
+retain the measured configuration. The table retains the original measured
+costs. Removing unused adaptation refits subsequently reduced DDM25 to
+2,340,222 rows, saving 17,408, with identical draw and map hashes in the
+[consolidated run](build/frozen-efficiency-20261013/selected-ddm25.rds).
+
+The [consolidated analytic probe](build/frozen-efficiency-20261013/analytic-selected.rds)
+spent 108,804 likelihood rows and reached a maximum moment discrepancy of 1.648
+estimated standard errors, with 500 warm-up, 1,000 discarded adaptation and
+3,072 retained sweeps. Existing native sampler/checkpoint, stationarity, guide,
+likelihood-block and bridge tests, and the R API tests, passed. The empirical
+comparisons use one seed per model; the consolidation check repeats DDM25's
+original seed.

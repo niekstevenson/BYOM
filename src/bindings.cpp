@@ -398,12 +398,17 @@ List controller_list(const Model &m, const SamplerRun &run) {
     List terms;
     for (size_t i = 0; i < m.terms.size(); ++i) {
         const auto &t = run.local.terms[i];
+        Mat probabilities = t.probabilities;
+        if (run.production_started) {
+            probabilities.setZero();
+            probabilities.col(m.terms[i].local_dimension()).setOnes();
+        }
         terms[m.terms[i].name] = List::create(
             _["methods"] = t.methods, _["visits"] = wrap_matrix(t.visits),
             _["scores"] = wrap_matrix(t.scores),
             _["current_scores"] = wrap_matrix(t.current_scores),
             _["uncertainty"] = wrap_matrix(t.uncertainty),
-            _["probabilities"] = wrap_matrix(t.probabilities),
+            _["probabilities"] = wrap_matrix(probabilities),
             _["production_updates"] = wrap_matrix(t.production_updates),
             _["production_rows"] = wrap_matrix(t.production_rows), _["drift"] = t.drift);
     }
@@ -499,14 +504,15 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     o.iterations = integer_option("iterations", 1000);
     o.chains = integer_option("chains", 4);
     o.cores = integer_option("cores", 1);
-    o.warmup = integer_option("warmup", 1000);
+    o.warmup = integer_option("warmup", o.warmup);
     o.population_sweeps = integer_option("population_sweeps", -1);
     o.checkpoint_every = integer_option("checkpoint_every", 1000);
     double seed = option<double>(options, "seed", 20260812);
     if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.0)
         stop("seed must be a nonnegative exactly represented integer");
     o.seed = uint64_t(seed);
-    o.online = option<bool>(options, "online", true);
+    o.adapt = integer_option("adapt", o.adapt);
+    o.refit_every = integer_option("refit_every", o.refit_every);
     o.collapsed_every = integer_option("collapsed_every", o.collapsed_every);
     o.hierarchy_sweeps = integer_option("hierarchy_sweeps", o.hierarchy_sweeps);
     o.transport_every = integer_option("transport_every", o.transport_every);
@@ -551,7 +557,7 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         stability[i] = List::create(_["sweep"] = s.sweep, _["regret"] = s.regret,
                                     _["tail"] = s.tail, _["stopped"] = s.stop);
     }
-    return List::create(
+    List result = List::create(
         _["draws"] = draw_values, _["cost"] = cost_list(run.cost),
         _["stage_cost"] = cost_list(run.stage_cost), _["kernel_cost"] = cost_list(run.kernel_cost),
         _["factor_cost"] = cost_list(run.factor_cost),
@@ -565,4 +571,13 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
             _["reference_fits"] = double(run.population_reference_fits),
             _["bracket_steps"] = double(run.population_brackets), _["stability"] = stability),
         _["wall_seconds"] = run.wall_seconds);
+    if (!run.local_transport.empty()) {
+        NumericMatrix fit = wrap_matrix(run.local_transport.diagnostics());
+        colnames(fit) = CharacterVector::create("term", "level", "block", "nonlinear_components",
+            "context_ridge", "context_gain", "guided_weight",
+                "powered_guided_weight", "unpowered_guided_weight",
+                "learned_df", "powered_guided_df", "unpowered_guided_df");
+        result["local_transport_fit"] = fit;
+    }
+    return result;
 }

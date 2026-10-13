@@ -3,10 +3,14 @@
 #include "byom/guides.hpp"
 #include "scatter.hpp"
 #include "proposal_tape.hpp"
+#include <byom/local_transport.hpp>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <atomic>
+#include <boost/math/special_functions/beta.hpp>
+#include <boost/math/special_functions/gamma.hpp>
+#include <boost/multiprecision/cpp_bin_float.hpp>
 
 namespace byom {
 namespace {
@@ -15,6 +19,63 @@ using detail::ScatterScan;
 double logadd(double a, double b) {
     const double m = std::max(a, b);
     return m + std::log1p(std::exp(-std::abs(a - b)));
+}
+// Match radial CDFs, using complementary probabilities in the upper tail.
+template<class Real>
+Real mapped_radius(Real radius, int dimension, double degrees, bool gaussian) {
+    using std::sqrt;
+    using std::log;
+    using std::exp;
+    using std::abs;
+    const Real a = Real(dimension) / 2, b = Real(degrees) / 2;
+    const Real square = radius * radius;
+    const bool lower = square < dimension;
+    Real probability;
+    if (gaussian) {
+        probability = lower ? boost::math::ibeta(a, b, square / (degrees + square))
+                            : boost::math::ibeta(b, a, degrees / (degrees + square));
+        if (probability < std::numeric_limits<Real>::min())
+            return lower ? Real(0) : std::numeric_limits<Real>::infinity();
+        return sqrt(2 * (lower ? boost::math::gamma_p_inv(a, probability)
+                               : boost::math::gamma_q_inv(a, probability)));
+    }
+    probability = lower ? boost::math::gamma_p(a, square / 2)
+                        : boost::math::gamma_q(a, square / 2);
+    if (probability < std::numeric_limits<Real>::min())
+        return lower ? Real(0) : std::numeric_limits<Real>::infinity();
+    Real complement, quantile;
+    // A log-coordinate solve avoids inverse-beta initialization failure in tiny tails.
+    if (probability < std::numeric_limits<double>::epsilon()) {
+        const Real first = lower ? a : b, second = lower ? b : a;
+        const Real log_beta = boost::math::lgamma(first) + boost::math::lgamma(second) -
+            boost::math::lgamma(first + second), log_probability = log(probability);
+        Real log_quantile = (log_probability + log(first) + log_beta) / first;
+        for (;;) {
+            quantile = exp(log_quantile);
+            const Real log_cdf = log(boost::math::ibeta(first, second, quantile));
+            const Real derivative = exp(first * log_quantile + (second - 1) * log(1 - quantile) -
+                log_beta - log_cdf);
+            const Real step = (log_cdf - log_probability) / derivative;
+            log_quantile -= step;
+            if (abs(step) <= 8 * std::numeric_limits<Real>::epsilon() * abs(log_quantile)) break;
+        }
+        quantile = exp(log_quantile);
+        complement = 1 - quantile;
+    } else quantile = lower ? boost::math::ibeta_inv(a, b, probability, &complement)
+                            : boost::math::ibeta_inv(b, a, probability, &complement);
+    return sqrt(lower ? degrees * quantile / complement : degrees * complement / quantile);
+}
+void radial_gaussianize(Vec& value, double degrees, bool gaussian) {
+    const double radius = value.stableNorm();
+    if (radius == 0) return;
+    double mapped = mapped_radius(radius, value.size(), degrees, gaussian);
+    if (mapped == 0 || !std::isfinite(mapped)) {
+        // Wider exponents preserve tails whose probabilities underflow a double.
+        using Wide = boost::multiprecision::number<boost::multiprecision::cpp_bin_float<64,
+            boost::multiprecision::digit_base_2>>;
+        mapped = static_cast<double>(mapped_radius(Wide(radius), value.size(), degrees, gaussian));
+    }
+    value *= mapped / radius;
 }
 Vec k_normal(RNG &rng, int n) {
     std::normal_distribution<double> dist;
@@ -348,7 +409,8 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                   int term, int g, const LocalBlock& block, const Vec& scales, const std::vector<int>& methods,
                   const Guide& guide, const Guide& independent, const std::string& stage,
                   std::vector<Mat>& values, const std::vector<Mat>& old_factors,
-                  const std::vector<LocalPrior>& priors, KernelStats& stats) {
+                  const std::vector<LocalPrior>& priors, KernelStats& stats,
+                  const LocalTransport* transport, int block_index) {
     const auto& t = model.terms[term];
     const int C = state.chains(), d = block.dimension();
     const auto& design = block.design.empty() ? t.design : block.design;
@@ -362,7 +424,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
         stats.accepted(chain, g) += 1. / t.local_blocks.size();
         stats.squared_jump(chain, g) += white.squaredNorm() / t.dimension();
     };
-    if (!methods.empty() && methods[g] == t.local_dimension() + 1) {
+    if (!transport && !methods.empty() && methods[g] == t.local_dimension() + 1) {
         constexpr int K = 8;
         const auto &factors = block.level_factors[g];
         const int F = factors.size(), P = model.response_count();
@@ -438,17 +500,44 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
     }
     const auto &factors = block.level_factors[g];
     const int F = factors.size(),
-              slice_dim = methods.empty() ? 0 : std::min(d, methods[g]);
+              slice_dim = transport ? d : methods.empty() ? 0 : std::min(d, methods[g]);
     Mat current(C, d), candidate(C, d);
     Vec ratio(C);
     std::vector<Conditional> conditionals;
     conditionals.reserve(C);
+    std::vector<LocalTransport::Reference> references;
+    if (transport) references.reserve(C);
+    auto encode = [&](const Vec& x, int c) {
+        const auto& q = conditionals[c];
+        Vec out = q.precision_chol.transpose() * (x - q.mean);
+        transport->transform(out, true, term, g, block_index);
+        return out;
+    };
+    auto decode = [&](Vec value, int c, bool powered) {
+        const auto& q = conditionals[c];
+        if (powered) transport->warp(value, false, term, g, block_index);
+        transport->transform(value, false, term, g, block_index);
+        return Vec(q.mean + q.precision_chol.transpose().triangularView<Eigen::Upper>().solve(value));
+    };
+    auto mixture_logs = [&](const Vec& value, int c) {
+        const auto& ref = references[c];
+        Vec warped = value;
+        const double inverse_jacobian = transport->warp(warped, true, term, g, block_index);
+        return std::array<double, 3>{
+            std::log(ref.weights[0]) + ref.student[0].logpdf(warped) - inverse_jacobian,
+            std::log(ref.weights[1]) + ref.student[1].logpdf(warped) - inverse_jacobian,
+            std::log(ref.weights[2]) + ref.student[2].logpdf(value)};
+    };
     for (int c = 0; c < C; ++c) {
         for (int j = 0; j < d; ++j) current(c, j) = values[c](g, block.columns[j]);
         Vec x = current.row(c).transpose();
         const Mat &prior_precision = priors[c].precision;
         Mat eta = predictor_row(state, c, factors, model.response_count());
-        if (slice_dim) {
+        if (transport) {
+            references.push_back(transport->reference(x, eta, priors[c].mean, priors[c].factor,
+                priors[c].df, prior_precision, term, g, block_index));
+            conditionals.push_back(std::move(references.back().affine));
+        } else if (slice_dim) {
             conditionals.push_back(
                 guide.conditional(x, prior_precision, priors[c].mean, design, factors, eta));
         } else {
@@ -463,14 +552,46 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
     Mat proposed_logs(C, F);
     if (slice_dim) {
         Vec reference_delta(d), reference_white(d);
+        auto log_reference = [&](const Vec& x, int c) {
+            if (!transport) return student_reference(x, conditionals[c], reference_delta, reference_white);
+            const auto logs = mixture_logs(encode(x, c), c);
+            return logadd(logadd(logs[0], logs[1]), logs[2]);
+        };
+        std::vector<int> component(C, 0);
+        auto selected_reference = [&](int c) -> const StudentReference& {
+            return references[c].student[component[c]];
+        };
         Mat centered = Mat::Zero(C, d), directions = Mat::Zero(C, d);
         Vec angles(C), lower(C), upper(C), threshold(C);
         std::vector<int> pending(C);
         std::iota(pending.begin(), pending.end(), 0);
-        for (int c = 0; c < C; ++c) {
-            Vec x = current.row(c).transpose(),
-                white = conditionals[c].precision_chol.transpose() * (x - conditionals[c].mean);
-            double gp = gamma(rngs[c], .5 * (5 + d), 2. / (5 + white.squaredNorm()));
+        auto draw_height = [&](int c) {
+            const Vec x = current.row(c).transpose();
+            double ll = 0;
+            for (int f : factors) ll += state.loglik(c, f);
+            threshold[c] = ll + priors[c].log_density(x) -
+                           log_reference(x, c) + std::log(uniform(rngs[c]));
+        };
+        auto initialize_ellipse = [&](int c) {
+            Vec x = current.row(c).transpose(), white;
+            double degrees = 5;
+            if (transport) {
+                Vec mapped = encode(x, c);
+                const auto logs = mixture_logs(mapped, c);
+                // The selected component is Gaussianized radially; the full
+                // mixture remains in the slice residual.
+                const double largest = *std::max_element(logs.begin(), logs.end());
+                std::array<double, 3> probabilities;
+                for (int j = 0; j < 3; ++j) probabilities[j] = std::exp(logs[j] - largest);
+                component[c] = std::discrete_distribution<int>(probabilities.begin(), probabilities.end())(rngs[c]);
+                const auto& ref = selected_reference(c);
+                if (component[c] < 2) transport->warp(mapped, true, term, g, block_index);
+                white = ref.scale_chol.triangularView<Eigen::Lower>().solve(mapped - ref.mean);
+                degrees = ref.degrees;
+                radial_gaussianize(white, degrees, true);
+            } else white = conditionals[c].precision_chol.transpose() * (x - conditionals[c].mean);
+            double gp = transport ? 1 :
+                gamma(rngs[c], .5 * (degrees + d), 2. / (degrees + white.squaredNorm()));
             std::vector<int> coordinates(d);
             std::iota(coordinates.begin(), coordinates.end(), 0);
             std::shuffle(coordinates.begin(), coordinates.end(), rngs[c]);
@@ -479,16 +600,15 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 centered(c, j) = white[j];
                 directions(c, j) = normal(rngs[c]) / std::sqrt(gp);
             }
-            double ll = 0;
-            for (int f : factors)
-                ll += state.loglik(c, f);
-            threshold[c] = ll + priors[c].log_density(x) -
-                           student_reference(x, conditionals[c], reference_delta, reference_white) +
-                           std::log(uniform(rngs[c]));
+            if (!transport) draw_height(c);
             angles[c] = 2 * pi * uniform(rngs[c]);
             lower[c] = angles[c] - 2 * pi;
             upper[c] = angles[c];
-        }
+        };
+        bool independent_attempt = transport != nullptr;
+        for (int c = 0; c < C; ++c)
+            if (independent_attempt) draw_height(c);
+            else initialize_ellipse(c);
         for (int j = 0; j < F; ++j) {
             proposed[j] = state.predictors[factors[j]];
             proposed_logs.col(j) = state.loglik.col(factors[j]);
@@ -499,15 +619,32 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             std::vector<Mat> eta(F);
             for (int r = 0; r < n; ++r) {
                 int c = pending[r];
+                if (independent_attempt) {
+                    const auto& weights = references[c].weights;
+                    component[c] = std::discrete_distribution<int>(weights.data(),
+                        weights.data() + weights.size())(rngs[c]);
+                    const auto& ref = selected_reference(c);
+                    const double mixing = gamma(rngs[c], .5 * ref.degrees, 2 / ref.degrees);
+                    Vec mapped = ref.mean + ref.scale_chol * k_normal(rngs[c], d) / std::sqrt(mixing);
+                    endpoints.row(r) = decode(std::move(mapped), c, component[c] < 2).transpose();
+                    delta.row(r) = endpoints.row(r) - current.row(c);
+                    continue;
+                }
                 Vec change = (-2 * std::pow(std::sin(.5 * angles[c]), 2) * centered.row(c) +
                               std::sin(angles[c]) * directions.row(c))
                                  .transpose();
-                delta.row(r) = conditionals[c]
-                                   .precision_chol.transpose()
-                                   .triangularView<Eigen::Upper>()
-                                   .solve(change)
-                                   .transpose();
-                endpoints.row(r) = current.row(c) + delta.row(r);
+                if (transport) {
+                    const auto& ref = selected_reference(c);
+                    Vec white = centered.row(c).transpose() + change;
+                    radial_gaussianize(white, ref.degrees, false);
+                    Vec mapped = ref.mean + ref.scale_chol * white;
+                    endpoints.row(r) = decode(std::move(mapped), c, component[c] < 2).transpose();
+                    delta.row(r) = endpoints.row(r) - current.row(c);
+                } else {
+                    delta.row(r) = conditionals[c].precision_chol.transpose()
+                        .triangularView<Eigen::Upper>().solve(change).transpose();
+                    endpoints.row(r) = current.row(c) + delta.row(r);
+                }
             }
             for (int j = 0; j < F; ++j) {
                 int f = factors[j];
@@ -525,7 +662,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 int c = pending[r];
                 Vec x = endpoints.row(r).transpose();
                 double residual = logs.row(r).sum() + priors[c].log_density(x) -
-                                  student_reference(x, conditionals[c], reference_delta, reference_white);
+                                  log_reference(x, c);
                 if (residual > threshold[c]) {
                     candidate.row(c) = endpoints.row(r);
                     for (int j = 0; j < F; ++j) {
@@ -533,16 +670,22 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                         proposed_logs(c, j) = logs(r, j);
                     }
                 } else {
-                    if (angles[c] < 0)
-                        lower[c] = angles[c];
-                    else
-                        upper[c] = angles[c];
-                    if (lower[c] >= upper[c])
-                        throw std::runtime_error("slice bracket collapsed");
-                    angles[c] = lower[c] + uniform(rngs[c]) * (upper[c] - lower[c]);
+                    if (independent_attempt) {
+                        // At this same slice height, refresh the component at the incumbent.
+                        initialize_ellipse(c);
+                    } else {
+                        if (angles[c] < 0)
+                            lower[c] = angles[c];
+                        else
+                            upper[c] = angles[c];
+                        if (lower[c] >= upper[c])
+                            throw std::runtime_error("slice bracket collapsed");
+                        angles[c] = lower[c] + uniform(rngs[c]) * (upper[c] - lower[c]);
+                    }
                     next.push_back(c);
                 }
             }
+            independent_attempt = false;
             pending = std::move(next);
             ++scorer.proposal_order[2];
         }
@@ -571,7 +714,8 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                   int term, int g, const Vec& scales, const std::vector<int>& methods,
                   const Guide& guide, const Guide& independent, const std::string& stage,
                   std::vector<Mat>& values, const std::vector<Mat>& old_factors,
-                  const LevelPrior& priors, KernelStats& stats, const LevelObserver& observer) {
+                  const LevelPrior& priors, KernelStats& stats, const LevelObserver& observer,
+                  const LocalTransport* transport) {
     const auto& t = model.terms[term];
     const auto before = scorer.cost.factor_rows;
     scorer.proposal_order[1] = g;
@@ -584,7 +728,7 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 conditional.push_back(priors.blocks[b][c].conditional(values[c], g, block));
         block_update(model, scorer, state, rngs, term, g, block, scales, methods, guide,
                      independent, stage, values, old_factors,
-                     priors.blocks.empty() ? priors.joint : conditional, stats);
+                     priors.blocks.empty() ? priors.joint : conditional, stats, transport, b);
         ++scorer.proposal_order[2];
     }
     if (observer)
@@ -599,7 +743,7 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
                              std::vector<RNG> &rngs, int term, const Vec &scales,
                              const std::vector<int> &methods, const Guide &guide,
                              const Guide &independent, const std::string &stage,
-                             const LevelObserver &observer) {
+                             const LevelObserver &observer, const LocalTransport* transport) {
     const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     const double df = t.df + G - 1;
@@ -627,7 +771,7 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
             priors.push_back({L, df * precision(L), df, Vec::Zero(d)});
         }
         level_update(model, scorer, state, rngs, term, g, scales, methods, guide, independent,
-                     stage, values, old_factors, LevelPrior(t, std::move(priors)), stats, observer);
+                     stage, values, old_factors, LevelPrior(t, std::move(priors)), stats, observer, transport);
         for (int c = 0; c < C; ++c)
             scatter_scans[c].advance(values[c].row(g).transpose());
     }
@@ -686,7 +830,8 @@ LevelExecutor::~LevelExecutor() = default;
 KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term,
                                   const Vec& scales, const std::vector<int>& methods,
                                   const Guide& guide, const Guide& independent,
-                                  const std::string& stage, const LevelObserver& observer) {
+                                  const std::string& stage, const LevelObserver& observer,
+                                  const LocalTransport* transport) {
     auto& work = *impl;
     auto& scorer = work.shared;
     const auto& model = scorer.model;
@@ -726,7 +871,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
                     }) : ProposalObserver{};
                 const auto start = local.cost.factor_rows;
                 level_update(model, local, state, work.rngs[g], term, g, scales, methods,
-                             guide, independent, stage, values, factors, level_prior, stats, {});
+                             guide, independent, stage, values, factors, level_prior, stats, {}, transport);
                 work.rows[g] = local.cost.factor_rows - start;
             }
         });

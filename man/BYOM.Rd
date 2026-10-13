@@ -22,25 +22,26 @@ byom_graph(response_names, factors, fixed = list(), random = list(),
 design_matrix(formula, data, contrasts = list())
 normal_likelihood(y, sd = 1)
 native_likelihood(pointer)
-sample_mcmc(model, iterations, chains = 4L, warmup = 1000L,
+sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   seed = 20260812, population_sweeps = NULL,
-  adaptation = c("online", "warmup"), store_predictors = FALSE,
+  adapt = 1000L, refit_every = 125L, store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
-  collapsed_every = 32L, hierarchy_sweeps = 4L,
+  collapsed_every = 1L, hierarchy_sweeps = 4L,
   transport_every = 2L, transport_acceptance = 0.65)
 diagnostics(x)
 }
 \arguments{
-\item{collapsed_every}{Positive integer interval between complete collapsed
-random-effect refreshes. Ordinary sweeps update levels conditionally in parallel.}
+\item{collapsed_every}{Positive integer interval between collapsed random-effect
+sweeps. Each replaces the conditional sweep when due; the default is every sweep.
+Intervening conditional sweeps can update levels in parallel.}
 \item{hierarchy_sweeps}{Nonnegative number of likelihood-free population/effect/
 covariance Gibbs sweeps per iteration.}
 \item{transport_every}{Positive integer interval between Hamiltonian covariance/
 effect transports. Scalar transports still run every iteration.}
 \item{transport_acceptance}{Target acceptance probability, strictly between zero
 and one, for Hamiltonian step-size adaptation. Higher targets generally lead to
-smaller steps. Adaptation follows the selected \code{adaptation} policy.}
+smaller steps. The step size is frozen before retained sampling.}
 \item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
 \item{data}{A data frame, one row per likelihood factor. For byom_graph this is
 aligned reporting metadata required for formula queries, optional otherwise;
@@ -73,16 +74,19 @@ A single grouping column is inferred.}
 \item{pointer}{Owning external pointer to a compiled byom::Likelihood callback.}
 \item{model}{A compiled byom_model object.}
 \item{iterations}{Total retained horizon per chain, including existing draws on resume.}
-\item{chains, warmup}{Chain count and discarded warm-up sweeps.}
+\item{chains, warmup}{Chain count and discarded warmup sweeps. Models with random
+effects require at least eight warmup sweeps.}
 \item{cores}{Maximum threads in the shared native pool, used across chains,
 candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{population_sweeps}{Construction sweeps; NULL uses empirical geometry stability, zero skips population construction.}
-\item{adaptation}{Continue learning at sampling-window boundaries or freeze after
-warm-up. Native chains run independently within each window with fixed tuning.
-Warm-up pools scale adaptation after each sweep. Fixed transitions retain
-likelihood corrections; general convergence under online adaptation is unproved.}
+\item{adapt}{Nonnegative number of discarded adaptation sweeps after warmup.
+These use full-block mapped slice and refine guides and tuning. Fixed-only models
+skip this phase. All learning ends before retained sampling.}
+\item{refit_every}{Nonnegative map-refit interval during adaptation. Zero keeps
+the map fitted at the end of warmup. Refits occur before, but not at, the final
+adaptation boundary.}
 \item{store_predictors}{Retain factor predictor draws.}
 \item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session.}
 \item{progress}{Print periodic progress, at window boundaries during sampling.}
@@ -103,8 +107,21 @@ random designs through byom_graph for covariance across response parameters.
 Formula models retain the columns used by their formulas and grouping keys for
 reporting on existing rows. Reporting formulas do not create new design rows.
 The hierarchy is on the declared Gaussian coordinates; decoding in a likelihood
-adds no Jacobian. Costs include construction, rejected proposals, warm-up and
-retained evaluations. C++ mapping extensions support ordered premap,
+adds no Jacobian. Costs include construction, rejected proposals, warmup,
+adaptation and retained evaluations. Local maps are fitted from at most 512
+coefficient states per chain. Each map combines a learned Student-t reference with
+five degrees of freedom and two guided references with 30. The learned and one
+guided reference use Yeo--Johnson-transformed shear coordinates; the other uses
+the shear coordinates directly. Cross-validation sets the mixture weights during
+fitting. Each update tries an independent mixture draw, then uses a component
+selected at the incumbent for radial Gaussian elliptical slice if the draw falls
+outside the slice. Both steps use the same height and the true likelihood and
+prior divided by the full mixture density, including the Jacobian in each powered
+component. Reference conditioning uses the held hierarchy and other coefficients; fitted map
+parameters remain fixed during retained sampling. Native chains then run
+independently with shared read-only geometry. Checkpoints retain fitted maps,
+unfinished adaptation history, tuning and RNG states.
+C++ mapping extensions support ordered premap,
 pretransform and posttransform operations; no EMC2 dependency is required.}
 \value{Model constructors return a byom_model. design_matrix returns a list with
 matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,

@@ -19,7 +19,7 @@ Inverse-gamma parameters are shape and rate. The implementation stores log
 marginal scales and unconstrained partial correlations. All covariance
 transformations use the density and Jacobian for those coordinates.
 
-## Construction and warm-up
+## Construction, warmup and adaptation
 
 1. Initialize complete states from the declared priors until their likelihoods
    are finite. Retry whole states and charge every scored row.
@@ -37,14 +37,19 @@ transformations use the density and Jacobian for those coordinates.
    It neither certifies convergence nor proves all additional warm-up useless.
 4. Fit four quadratic likelihood charts using paid, batched central differences
    around population endpoints. Each chart costs `2*d_response**2` rows per
-   factor; centers reuse cached values. Clip negative curvature to zero and
-   drop the corresponding gradient components. Select complete starting states
+   factor; centers reuse cached values. Clip negative curvature to zero while
+   retaining the estimated gradient. Select complete starting states
    within population strata by distance to the conditional reference.
-5. Discard 1,000 warm-up sweeps by default. Tune local scales toward acceptance
-   0.35 and covariance Hamiltonian step sizes toward 0.65. Use the last 512
+5. Discard 500 warmup sweeps by default. Tune local scales toward acceptance
+   0.35 and covariance Hamiltonian step sizes toward 0.65. Use up to 512 recent
    covariance states to set scalar-coordinate probabilities from inverse rank
-   bulk ESS, with a 20% uniform component. Online mode continues this tuning;
-   warm-up-only mode freezes it before retention.
+   bulk ESS, with a 20% uniform component.
+6. Fit a local triangular map for every random level and likelihood block from
+   up to 512 recent coefficient states per chain. Discard another `adapt` sweeps
+   (default 1,000) using the mapped local transition. Continue guide and tuning updates in windows;
+   refit maps every `refit_every` sweeps (default 125), before the final adaptation
+   boundary. Zero disables these refits. Freeze all learned quantities before
+   retention and release the training history. Fixed-only models skip this phase.
 
 A fixed population budget or zero population is available for controlled
 experiments. Fewer than four available states use fewer charts. No benchmark
@@ -62,24 +67,26 @@ posterior draws. Only the subsequent MCMC is retained.
    Gaussian draws require no likelihood evaluation.
 2. Update each unmatched fixed block, plus one associated fixed block selected
    cyclically. The latter is an additional mixing move, not a requirement for
-   the target. Score only factors incident to the updated block.
+   the target. These Student proposals hold random effects fixed and score only
+   factors incident to the updated block.
 3. For each random term, draw its auxiliary variables conditional on the old
-   covariance, hold covariance while updating levels independently, then redraw
-   covariance. Every `collapsed_every` iterations (default 32), also update all
-   levels with covariance integrated out and restore covariance afterward.
+   covariance. Every `collapsed_every` iterations (default 1), integrate covariance
+   out and update levels sequentially. Otherwise hold covariance and update levels
+   independently. Both paths redraw covariance afterward. Each local likelihood
+   block tries an independent mixture proposal with full-block mapped slice as fallback.
    Perform `hierarchy_sweeps` predictor-preserving Gibbs sweeps (default 4).
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
    covariance/effect Hamiltonian transport every `transport_every` sweeps
    (default 2). Both use quadratic guidance and exact endpoint corrections.
-   Hamiltonian step size adapts toward `transport_acceptance` (default 0.65).
+   Hamiltonian step size was tuned toward `transport_acceptance` (default 0.65)
+   during discarded warmup and adaptation.
 
-The controller learns factorwise guide regressions and local Student/slice
-choices from paid proposals and trajectories. Global transport cadence remains
-fixed. `adaptation="online"` continues all learning during retention;
-`adaptation="warmup"` freezes it. Each fixed transition preserves the target;
-this alone does not establish convergence of the online process. See
-[CONTROLLER.md](CONTROLLER.md) for selection, memory and adaptation assumptions.
+Guides, local maps, step sizes, coordinate probabilities and transport cadence
+remain fixed throughout retention. Conditional references still use the current
+held hierarchy and other coefficients. This is evaluation of a fixed conditional
+kernel, not further fitting. See [CONTROLLER.md](CONTROLLER.md) for the discarded
+learning phases.
 
 ## Covariance-marginal level update
 
@@ -110,7 +117,7 @@ never in a proposal after being marginalized. Restoration uses
   2\nu\operatorname{diag}(a^{-1})+\sum_g b_gb_g^T).
 \]
 
-Local proposals mix 80% Student-pCN with 20% independent four-chart jumps.
+During warmup, local Metropolis proposals mix 80% Student-pCN with 20% independent four-chart jumps.
 The proposal Student degrees of freedom are five, distinct from Huang–Wand
 nu or the predictive kappa. Within each learning window, chart geometry combines
 fixed likelihood curvature with the live held complement. The Student-pCN branch is reversible
@@ -118,21 +125,63 @@ for its reference; independent jumps use the normalized mixture-density ratio.
 Each branch applies its own true likelihood, true conditional prior and proposal
 correction. Neither a chart nor its Gaussian approximation replaces the target.
 
-Collapsing covariance couples the levels through V, so levels update
-sequentially. Their incident factors remain disjoint within a term; a complete
-term sweep still costs one factor pass. Crossed terms and additional transports
-produce additional passes. Native worker-capable likelihoods let chains execute
-whole adaptation windows independently during retention, with private state,
-RNGs, scoring counters and likelihood scratch. Guides, update choices and scales
-remain fixed inside each window. Chains join at its end to pool observations and
-update tuning; warm-up still pools acceptance after each sweep.
-Proposal pairs are replayed in the original kernel/level/bracket/factor/chain order:
-changing their arrival order changes reservoir sampling and therefore guide learning.
-Each chain can dispatch candidate batches and affected factors to the full shared
-thread pool, capped at `cores`; it is not restricted to a fixed fraction of cores.
-Separate scratch slots prevent overlap between chains. A singleton local proposal
-stays serial: splitting its PDF/survival work was slower on the profiled LBA.
-The controller and guides still exchange information at their existing windows.
+During adaptation and retention, let `o = eta - D*x` contain the held contribution
+from other coefficients. A fixed affine map followed by triangular polynomial
+shifts maps the updated block x to z. The shifts have unit Jacobian; the affine
+determinant is constant during this conditional update. Let C contain o and the
+held conditional prior, and let P be the fitted coordinatewise Yeo–Johnson map.
+Three references define a density on the common shear coordinates
+
+\[
+q(z\mid C)=\bigl[w_0t_5(P(z);m(C),S)
+ +w_1t_{30}(P(z);m_p(C),S_p(C))\bigr]\lvert\det DP(z)\rvert
+ +w_2t_{30}(z;m_g(C),S_g(C)),\qquad \sum_k w_k=1.
+\]
+
+The learned reference uses the power-transformed coordinates and regresses on the
+held hierarchy and predictor contribution.
+Both guided references combine the frozen likelihood quadratic with the held
+Gaussian or collapsed Student precision. One propagates that geometry through
+the affine, shear and power maps; the other stops at the shear coordinates.
+Their residual locations and scales are calibrated from discarded states.
+Training uses the corresponding Gaussian or collapsed conditional prior. For
+collapsed rows, Huang–Wand auxiliaries are drawn conditional on each saved
+covariance, and the reference uses scatter excluding the updated level.
+Contiguous training folds select regression regularization and the mixture
+weights. Each powered density includes its Jacobian in q. All map parameters
+are fitted during discarded warmup or adaptation.
+
+Draw a slice height under the residual `likelihood * conditional prior / q` and
+first propose independently from q. Accept if the proposal lies inside the slice.
+Otherwise select component k with probability proportional to its weighted density
+at the incumbent, including its power Jacobian where applicable. Whiten P(z) for
+the two powered components or z for the unpowered component to obtain v. Match its
+Student radial quantile to a Gaussian radial quantile
+
+\[
+y=\frac{v}{\lVert v\rVert}
+  \sqrt{F_{\chi^2_d}^{-1}\!\left(F_{F(d,\nu_k)}
+  (\lVert v\rVert^2/d)\right)}.
+\]
+
+The map is continuous at v = 0. Full-block elliptical slice uses standard Gaussian
+directions in y and the same height, inverting the radial and component maps for
+each likelihood evaluation.
+Its residual remains `log likelihood + log conditional prior - log q` for the
+complete mixture in common shear coordinates. The radial Jacobian cancels with
+the selected reference density; the constant affine Jacobian also cancels.
+The power Jacobian remains in each powered component of q. At a fixed height,
+the independent rejection probability depends only on that height and the held
+context, so following a rejection with this slice update preserves the conditional target.
+
+Collapsing covariance couples levels through V, so they update sequentially.
+Crossed terms also update in sequence. Native chains have private state, RNGs,
+scoring counters and likelihood scratch. During discarded adaptation they join
+at learning windows and map-refit boundaries. During retention they share only
+read-only maps and guides, joining to collect draws and checkpoints. Each chain
+can dispatch candidate batches and affected factors to the shared pool, capped
+at `cores`. Separate scratch slots prevent overlap between chains. Paid proposal
+pairs are replayed in kernel/level/bracket/factor/chain order while learning.
 Serial callbacks retain within-factor chain batching. Construction remains batched.
 
 Fixed-block conditional precision, its Cholesky factor and design projections are
@@ -141,27 +190,25 @@ still use the current predictors. This changes neither the proposal nor its corr
 
 ## Correctness and accounting
 
-The local sweep uses
+On a conditional sweep, the local target is
 \(p(b_g\mid\Sigma,\mathrm{rest})\propto L_g(b_g)N(b_g;0,\Sigma)\).
 Each level's guide combines likelihood curvature with \(\Sigma^{-1}\); MH, slice
 and multiple-candidate weights all use the Gaussian conditional prior. The
 auxiliary update, product of local conditional kernels, and covariance update
-form an ordinary Gibbs composition. Collapsing is retained during population
-construction. An additional collapsed sweep every `collapsed_every` iterations
-temporarily integrates covariance out, updates effects sequentially, then restores
-covariance before any subsequent move. `hierarchy_sweeps` centered hierarchy Gibbs sweeps each
-iteration preserve predictors and need no likelihood calls. These are compositions
-of existing invariant kernels, not simultaneous collapsed proposals using stale
-scatter matrices. The cadences are empirical defaults, not optimality claims.
-Global transports and adaptation are unchanged. Extra collapsed movement is
-reported separately under `<term>:refresh`; its paid rows enter the controller's
-shared overhead, while each selected mechanism retains its direct row charge.
+form an ordinary Gibbs composition. When a collapsed sweep is due it replaces
+that sweep, integrates covariance out, updates effects sequentially, and restores
+covariance before any subsequent move. Both paths use the same mapped slice
+transition with their respective conditional priors. `hierarchy_sweeps` centered
+hierarchy Gibbs sweeps preserve predictors and need no likelihood calls.
+Certified crossed shifts add eight such structural/covariance scans before
+global transport. Local movement and paid rows are recorded under each term.
 
 Compiled membership assigns at most one level of a term to each factor, so
 levels write disjoint predictor and likelihood caches. Crossed terms still
 update sequentially. Workers have private scoring counters and native scratch;
-covariance precision is computed once per chain and term. A chain seeds each
-level's temporary RNG in model order. Paid proposals are replayed in deterministic
+conditional covariance precision is computed once per chain and term. On conditional
+sweeps, a chain seeds each level's temporary RNG in model order. Paid proposals
+are replayed in deterministic
 level/bracket/factor/chain order after the workers join. Execution order therefore
 does not change draws or adaptation. Ordinary callbacks use the same conditional
 kernel on the calling thread. Structural setup is done once, before sampling. Input dimensions, model identities,
@@ -171,15 +218,21 @@ comparisons decide acceptance; nonrepresentable transport endpoints are rejected
 once, before calling the likelihood.
 
 Every true query goes through `Scorer`. Costs include rejected
-brackets, construction probes, warm-up, retained endpoints and resume checks.
+brackets, construction probes, warmup, adaptation, retained endpoints and resume checks.
 Cached accepted predictors and likelihoods are authoritative; proposals change
 only incident factors, and unchanged rows reuse their cache. Rejected endpoints
 never partially overwrite a state. Bounded factorwise buffers retain proposal
 pairs for guide learning; window-average rewards retain the evidence for local
 method selection.
 
-Checkpoints store the complete state, RNG streams, paid construction, guides,
-stopping context, tuning, draws and cost. An archive digest protects that record;
+Version-7 checkpoints store the complete state, RNG streams, paid construction,
+guides, fitted local maps, stopping context, tuning, draws and cost. Unfinished
+adaptation includes its sweep count, partial window and up to 512 fixed/random/
+covariance coefficient states. Predictor and likelihood caches are not duplicated
+in that training history. The actual map parameters and cached geometry are
+serialized, so resume does not refit a frozen map. Completed adaptation windows,
+refits and the transition to retention are checkpoint boundaries. An archive
+digest protects that record;
 resume checks model/settings, rebuilds predictors, and re-evaluates the current
 likelihood cache. The verification rows are charged.
 

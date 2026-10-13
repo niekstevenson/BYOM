@@ -19,7 +19,8 @@ build/native/byom_benchmark examples/benchmarks/data/crossed.dat build/native-be
 
 The arguments are fixture, output prefix, retained iterations and warmup.
 All runs use four chains and seed 20260924, with automatic population discovery
-and online adaptation. The run writes a checkpoint, diagnostics/cost JSON and a
+and 1,000 discarded adaptation sweeps after warmup. Guides and tuning remain frozen
+during retained sampling. The run writes a checkpoint, diagnostics/cost JSON and a
 separate parity record. Passing only the fixture runs the likelihood comparison.
 Appending `--summarize` regenerates diagnostics from the saved checkpoint without
 sampling or likelihood evaluation. It leaves the separate parity record intact.

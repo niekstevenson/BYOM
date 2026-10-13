@@ -7,6 +7,7 @@
 
 namespace byom {
 struct Guide;
+class LocalTransport;
 class FixedGuide;
 
 Mat unpack_covariance(const Vec &packed, int dimension);
@@ -37,7 +38,8 @@ public:
     ~LevelExecutor();
     KernelStats update(State&, std::vector<RNG>&, int term, const Vec& scales,
                        const std::vector<int>& methods, const Guide&, const Guide& independent,
-                       const std::string& stage, const LevelObserver& observer = {});
+                       const std::string& stage, const LevelObserver& observer = {},
+                       const LocalTransport* transport = nullptr);
 };
 
 State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs,
@@ -48,7 +50,7 @@ KernelStats fixed_update(const Model &, Scorer &, State &, std::vector<RNG> &, i
 KernelStats collapsed_update(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                              const Vec &scales, const std::vector<int> &methods,
                              const Guide &, const Guide &independent, const std::string &stage,
-                             const LevelObserver &observer = {});
+                             const LevelObserver &observer = {}, const LocalTransport* transport = nullptr);
 void centered_updates(const Model &, State &, std::vector<RNG> &, int cores = 1);
 void invariant_updates(const Model &, State &, std::vector<RNG> &, int cores = 1);
 void gibbs_sweeps(const Model &, State &, std::vector<RNG> &, int scans,

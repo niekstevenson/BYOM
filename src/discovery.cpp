@@ -362,8 +362,8 @@ double StudentReference::logpdf(const Vec &value) const {
          .5 * (d * std::log(degrees * pi) + logdet_cholesky(scale_chol)) -
          .5 * (degrees + d) * std::log1p(white.squaredNorm() / degrees);
 }
-StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance) {
-  const double degrees = 5, shrink = .02;
+StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance, double degrees) {
+  const double shrink = .02;
   const int d = rows.cols();
   Mat reference = symmetric(reference_covariance) * (degrees - 2) / degrees;
   Vec center = rows.colwise().mean();

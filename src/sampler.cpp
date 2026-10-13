@@ -11,8 +11,8 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-9"), m.target_id, m.response_names, o.chains, o.warmup, o.population_sweeps,
-      o.seed, o.online, o.store_predictors, o.collapsed_every, o.hierarchy_sweeps,
+    a(std::string("BYOM-10"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt, o.refit_every, o.population_sweeps,
+      o.seed, o.store_predictors, o.collapsed_every, o.hierarchy_sweeps,
       o.transport_every, o.transport_acceptance);
     a(m.linear_offset);
     for (const auto &f : m.factors)
@@ -158,7 +158,7 @@ void refresh_independence(const Model &m, Scorer &scorer, SamplerRun &run,
     run.local.previous_rows += rows.sum();
 }
 struct SweepStats {
-    std::vector<KernelStats> fixed, terms, refresh, hamiltonian, scalar;
+    std::vector<KernelStats> fixed, terms, hamiltonian, scalar;
     std::vector<std::vector<uint64_t>> level_rows;
     uint64_t rows = 0;
 };
@@ -168,11 +168,11 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                       int index, const std::string& stage,
                       const std::vector<TransportGeometry>& geometry,
                       const std::vector<FixedGuide>& fixed_geometry, const SamplerOptions& o,
-                      const std::vector<bool>& associated, LevelExecutor& levels) {
+                      const std::vector<bool>& associated, LevelExecutor& levels,
+                      const LocalTransport* local_transport) {
     SweepStats out;
     out.fixed.resize(m.fixed.size());
     out.terms.resize(m.terms.size());
-    out.refresh.resize(m.terms.size());
     out.hamiltonian.resize(m.terms.size());
     out.scalar.resize(m.terms.size());
     for (const auto& t : m.terms) out.level_rows.emplace_back(t.levels(), 0);
@@ -190,14 +190,12 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     };
     for (size_t i = 0; i < m.terms.size(); ++i) {
         scorer.proposal_order = {phase++, 0, 0};
-        out.terms[i] = levels.update(state, rngs, i, tuning.term_scales[i],
-            methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe);
-        // Occasionally update effects with covariance integrated out.
-        if ((index + 1) % o.collapsed_every == 0) {
-            scorer.proposal_order = {phase++, 0, 0};
-            out.refresh[i] = collapsed_update(m, scorer, state, rngs, i, tuning.term_scales[i],
-                methods[i], tuning.guidance.guide, tuning.independent_guide, stage);
-        }
+        if ((index + 1) % o.collapsed_every == 0)
+            out.terms[i] = collapsed_update(m, scorer, state, rngs, i, tuning.term_scales[i],
+                methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe, local_transport);
+        else
+            out.terms[i] = levels.update(state, rngs, i, tuning.term_scales[i],
+                methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe, local_transport);
     }
     // Recenter population/effects and refresh covariance without changing predictors.
     gibbs_sweeps(m, state, rngs, o.hierarchy_sweeps, false, 1);
@@ -220,7 +218,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
 void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
                    const Methods& methods, int index, const std::string& stage,
                    bool adapt, const SamplerOptions& o) {
-    const bool epoch = adapt && stage == "production";
+    const bool epoch = adapt && stage == "adaptation";
     const bool tune = adapt && !epoch;
     for (size_t i = 0; i < m.fixed.size(); ++i) {
         if (!stats.fixed[i].accepted.size()) continue;
@@ -245,8 +243,6 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
                     run.term_scales[i][g] = adapted(run.term_scales[i][g], acceptance.col(g).mean(), .35, gains[g]);
         }
         if (stage == "production") record(run.term_movement[m.terms[i].name], stats.terms[i]);
-        if (stage == "production" && stats.refresh[i].accepted.size())
-            record(run.term_movement[m.terms[i].name + ":refresh"], stats.refresh[i]);
         if (index % o.transport_every == 0) {
             if (epoch) {
                 const Mat& hamiltonian = stats.hamiltonian[i].accepted;
@@ -326,7 +322,8 @@ struct ChainExecutor {
     }
     void advance(SamplerRun& run, const std::vector<Methods>& methods,
                        int index, const std::string& stage,
-                       const std::vector<TransportGeometry>& geometry, const std::vector<FixedGuide>& fixed_geometry) {
+                       const std::vector<TransportGeometry>& geometry, const std::vector<FixedGuide>& fixed_geometry,
+                       const LocalTransport* local_transport) {
         try {
             parallel_for(cores, slots, [&](int slot) {
                 // Chains sharing a scratch slot execute sequentially when chains > cores.
@@ -341,7 +338,7 @@ struct ChainExecutor {
                             step.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
                         }) : ProposalObserver{};
                         step.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods[i],
-                                                index + i, stage, geometry, fixed_geometry, options, associated, chain.levels);
+                                                index + i, stage, geometry, fixed_geometry, options, associated, chain.levels, local_transport);
                         if (i + 1 < methods.size()) {
                             step.state.fixed = chain.state.fixed;
                             step.state.effects = chain.state.effects;
@@ -392,7 +389,6 @@ struct ChainExecutor {
         };
         join(out.fixed, &SweepStats::fixed);
         join(out.terms, &SweepStats::terms);
-        join(out.refresh, &SweepStats::refresh);
         join(out.hamiltonian, &SweepStats::hamiltonian);
         join(out.scalar, &SweepStats::scalar);
         out.rows = 0;
@@ -443,7 +439,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-6"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-7"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -466,7 +462,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-6" || endian != 0x01020304)
+    if (magic != "BYOM-native-checkpoint-7" || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -484,10 +480,12 @@ SamplerRun load_checkpoint(const std::string &path) {
 }
 SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                        const Progress &progress) {
-    if (o.chains < 1 || o.iterations < 1 || o.warmup < 0 || o.population_sweeps < -1 ||
+    if (o.chains < 1 || o.iterations < 1 || o.warmup < 0 || o.adapt < 0 || o.refit_every < 0 || o.population_sweeps < -1 ||
         o.checkpoint_every < 1 || o.cores < 1 || o.collapsed_every < 1 ||
         o.hierarchy_sweeps < 0 || o.transport_every < 1)
         throw std::invalid_argument("invalid sampler counts");
+    if (!m.terms.empty() && o.warmup < 8)
+        throw std::invalid_argument("random effects require at least eight warmup sweeps");
     if (!(o.transport_acceptance > 0 && o.transport_acceptance < 1))
         throw std::invalid_argument("transport_acceptance must be between zero and one");
     if (!o.checkpoint.empty() && m.target_id.empty())
@@ -509,7 +507,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         run = load_checkpoint(o.checkpoint);
         if (run.fingerprint != identity)
             throw std::invalid_argument("checkpoint target or sampler settings differ");
-        if (run.draws.fixed.size() > size_t(o.iterations) || run.warmup_completed > o.warmup)
+        if (run.draws.fixed.size() > size_t(o.iterations) || run.warmup_completed > o.warmup || run.adapt_completed > o.adapt)
             throw std::invalid_argument("checkpoint exceeds requested horizon");
         if (run.state.fixed.cols() != m.fixed_dimension ||
             run.state.effects.cols() != m.effect_dimension ||
@@ -551,12 +549,10 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             run.term_scales.push_back(Vec::Constant(t.levels(), 0.5));
             run.scale_probabilities.push_back(Vec::Constant(t.dimension(), 1.0 / t.dimension()));
         }
-        if (o.online) {
-            run.epoch.fixed = Mat::Zero(m.fixed.size(), 2);
-            run.epoch.hamiltonian = Mat::Zero(m.terms.size(), 2);
-            for (const auto& term : m.terms)
-                run.epoch.terms.push_back(Vec::Zero(term.levels()));
-        }
+        run.epoch.fixed = Mat::Zero(m.fixed.size(), 2);
+        run.epoch.hamiltonian = Mat::Zero(m.terms.size(), 2);
+        for (const auto& term : m.terms)
+            run.epoch.terms.push_back(Vec::Zero(term.levels()));
     }
     auto save = [&]() {
         run.cost = scorer.cost;
@@ -633,7 +629,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 geometry.push_back(transport_geometry(term, run.guidance.guide));
         };
         refresh_geometry();
-        if (run.warmup_completed < o.warmup || o.online)
+        if (!run.production_started)
             scorer.observer = [&](int f, const Mat &x, const Mat &y, const Vec &a, const Vec &b) {
                 run.guidance.observe(f, x, y, a, b);
             };
@@ -647,11 +643,25 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                            const auto& observe) {
             std::vector<Methods> methods;
             methods.reserve(count);
-            for (int i=0; i<count; ++i) methods.push_back(run.local.methods());
-            if (executor) executor->advance(run,methods,index,stage,geometry,fixed_geometry);
+            if (stage == "production") {
+                Methods full;
+                for (const auto& term : m.terms)
+                    full.emplace_back(term.levels(), term.local_dimension());
+                methods.assign(count, std::move(full));
+            } else {
+                for (int i=0; i<count; ++i) methods.push_back(run.local.methods());
+                if (stage == "adaptation")
+                    for (size_t t = 0; t < m.terms.size(); ++t) {
+                        const int method = m.terms[t].local_dimension();
+                        for (auto& sweep : methods) std::fill(sweep[t].begin(), sweep[t].end(), method);
+                        std::fill(run.local.terms[t].methods.begin(), run.local.terms[t].methods.end(), method);
+                    }
+            }
+            const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
+            if (executor) executor->advance(run,methods,index,stage,geometry,fixed_geometry,map);
             for (int i=0; i<count; ++i) {
                 auto stats = executor ? executor->merge(run,i)
-                    : transition(m,scorer,run.state,run.rngs,run,methods[i],index+i,stage,geometry,fixed_geometry,o,associated,*levels);
+                    : transition(m,scorer,run.state,run.rngs,run,methods[i],index+i,stage,geometry,fixed_geometry,o,associated,*levels,map);
                 observe_sweep(m,run,stats,methods[i],index+i,stage,adapt,o);
                 observe();
             }
@@ -661,7 +671,9 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             at_boundary = false;
             advance(run.warmup_completed,"warmup",true,1,[&] {
                 ++run.warmup_completed;
-                bool final = run.warmup_completed == o.warmup && !o.online;
+                if (!m.terms.empty() && run.warmup_completed > o.warmup - 512)
+                    run.transport_history.emplace_back(run.state);
+                bool final = run.warmup_completed == o.warmup;
                 if (run.local.sweeps >= run.local.window || final) {
                     run.local.update(final, "warmup", o.cores);
                     run.guidance.update(run.warmup_completed, "warmup", o.cores);
@@ -672,8 +684,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     add_scale_history(m, run);
                     if (run.warmup_completed == o.warmup) {
                         scale_probabilities(m, run);
-                        if (!o.online)
-                            run.scale_history.clear();
+                        run.scale_history.clear();
                     }
                 }
             });
@@ -681,35 +692,78 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             if (run.warmup_completed % o.checkpoint_every == 0 || run.warmup_completed == o.warmup)
                 save();
         }
-        if (!o.online) {
-            run.local.update(true, "warmup", o.cores);
-            scorer.observer = {};
-        }
         if (!run.production_started) {
+            if (!m.terms.empty()) {
+                if (run.local_transport.empty()) {
+                    at_boundary = false;
+                    run.local.update(true, "warmup", o.cores);
+                    run.local_transport = LocalTransport(m, run.guidance.guide, run.transport_history, o.cores, o.collapsed_every);
+                    if (!o.refit_every) run.transport_history.clear();
+                    run.local.methods();
+                    run.local.frozen = false;
+                    run.local.stage = "adaptation";
+                    at_boundary = true;
+                    save();
+                }
+                auto refresh_adapt_guides = [&] {
+                    run.guidance.update(o.warmup + run.adapt_completed, "adaptation", o.cores);
+                    refresh_geometry();
+                };
+                while (run.adapt_completed < o.adapt) {
+                    notify("adaptation", run.adapt_completed);
+                    at_boundary = false;
+                    const int remaining = o.adapt - run.adapt_completed;
+                    const int until_refit = o.refit_every
+                        ? o.refit_every - run.adapt_completed % o.refit_every : remaining;
+                    const int count = std::min({remaining, run.local.window - run.local.sweeps, until_refit,
+                        o.checkpoint_every - run.adapt_completed % o.checkpoint_every});
+                    advance(o.warmup + run.adapt_completed, "adaptation", true, count, [&] {
+                        ++run.adapt_completed;
+                        if (o.refit_every) {
+                            run.transport_history.emplace_back(run.state);
+                            if (run.transport_history.size() > 512) run.transport_history.pop_front();
+                        }
+                        if (o.chains >= 2) add_scale_history(m, run);
+                        if (run.local.sweeps >= run.local.window) {
+                            update_epoch_tuning(run, o);
+                            run.local.update(run.adapt_completed == o.adapt, "adaptation", o.cores);
+                            refresh_adapt_guides();
+                            scale_probabilities(m, run);
+                        }
+                    });
+                    if (o.refit_every && run.adapt_completed < o.adapt && run.adapt_completed % o.refit_every == 0)
+                        run.local_transport = LocalTransport(m, run.guidance.guide, run.transport_history, o.cores, o.collapsed_every);
+                    at_boundary = true;
+                    save();
+                }
+                at_boundary = false;
+                const bool pending_window = run.local.sweeps > 0;
+                if (run.epoch.sweeps) update_epoch_tuning(run, o);
+                run.local.update(true, "adaptation", o.cores);
+                if (pending_window) refresh_adapt_guides();
+                scale_probabilities(m, run);
+                for (size_t t = 0; t < m.terms.size(); ++t)
+                    std::fill(run.local.terms[t].methods.begin(), run.local.terms[t].methods.end(), m.terms[t].local_dimension());
+            } else {
+                run.local.update(true, "warmup", o.cores);
+            }
+            scorer.observer = {};
+            run.scale_history.clear();
+            run.transport_history.clear();
             run.local.begin_production();
             run.production_started = true;
+            at_boundary = true;
+            save();
         }
         while (run.draws.fixed.size() < size_t(o.iterations)) {
-            int index = o.warmup + run.draws.fixed.size();
+            int index = o.warmup + run.adapt_completed + run.draws.fixed.size();
             notify("production", run.draws.fixed.size());
             at_boundary = false;
             const int completed = run.draws.fixed.size();
             const int count = std::min({o.iterations - completed,
                 o.checkpoint_every - completed % o.checkpoint_every,
-                o.online ? run.local.window - run.local.sweeps : run.local.window});
-            advance(index,"production",o.online,count,[&] {
-                if (o.online) {
-                    if (!m.terms.empty() && o.chains >= 2)
-                        add_scale_history(m, run);
-                    if (run.local.sweeps >= run.local.window) {
-                        update_epoch_tuning(run, o);
-                        run.local.update(false, "production", o.cores);
-                        run.guidance.update(o.warmup + run.draws.fixed.size() + 1, "production", o.cores);
-                        refresh_geometry();
-                        refresh_independence(m, scorer, run, "production");
-                        scale_probabilities(m, run);
-                    }
-                }
+                run.local.window});
+            advance(index,"production",false,count,[&] {
                 run.draws.fixed.push_back(run.state.fixed);
                 run.draws.effects.push_back(run.state.effects);
                 run.draws.covariance.push_back(run.state.covariance);

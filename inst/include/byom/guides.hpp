@@ -183,8 +183,9 @@ struct StudentReference {
   Mat scale_chol;
   double degrees = 5;
   double logpdf(const Vec &) const;
+  template<class A> void serialize(A& a) { a(mean, scale_chol, degrees); }
 };
-StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance);
+StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance, double degrees = 5);
 struct GessResult {
   Mat values;
   std::vector<int> steps;

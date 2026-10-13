@@ -87,24 +87,23 @@ normal_likelihood <- function(y, sd = 1) {
 #' Sample a BYOM mixed model
 #'
 #' iterations is the retained horizon per chain. population_sweeps = NULL uses
-#' the existing empirical construction-stability rule. Online adaptation retains
-#' fixed-kernel likelihood corrections but has no general convergence guarantee.
+#' the existing empirical construction-stability rule. Warmup and adapt draws are
+#' discarded. Guides and tuning remain fixed throughout retained sampling.
 #' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
 #' @export
-sample_mcmc <- function(model, iterations, chains = 4L, warmup = 1000L,
+sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
                         seed = 20260812, population_sweeps = NULL,
-                        adaptation = c("online", "warmup"), store_predictors = FALSE,
+                        adapt = 1000L, refit_every = 125L, store_predictors = FALSE,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
-                        collapsed_every = 32L, hierarchy_sweeps = 4L,
+                        collapsed_every = 1L, hierarchy_sweeps = 4L,
                         transport_every = 2L, transport_acceptance = 0.65) {
-  adaptation <- match.arg(adaptation)
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   invisible(lapply(model$likelihoods, .check_provider))
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
                        list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
                             seed = seed, population_sweeps = if (is.null(population_sweeps)) -1L else population_sweeps,
-                            online = adaptation == "online", store_predictors = store_predictors,
+                            adapt = adapt, refit_every = refit_every, store_predictors = store_predictors,
                             collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
                             transport_every = transport_every, transport_acceptance = transport_acceptance,
                             checkpoint = if (is.null(checkpoint)) "" else checkpoint,
@@ -113,7 +112,6 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 1000L,
   result$model <- model$graph
   result$likelihoods <- model$likelihoods
   result$reporting_graph <- model$reporting_graph
-  result$adaptation <- adaptation
   class(result) <- "byom_fit"
   result
 }

@@ -27,7 +27,7 @@ model <- byom_model(
   fixed_prior_scale = 2,
   target_id = "my-crossed-model"
 )
-fit <- sample_mcmc(model, 4000, warmup = 1000, seed = 123)
+fit <- sample_mcmc(model, 3500, seed = 123)
 print(fit)
 diagnostics(fit)
 ```
@@ -35,30 +35,34 @@ diagnostics(fit)
 One data row identifies one likelihood factor. A custom factor can represent a
 participant's entire trial history; it need not be a single observation.
 Pass `cores = 8` to `sample_mcmc()` for native parallel execution. With worker-capable
-likelihoods, chains run independently through each sweep; spare workers parallelize
-candidate batches and global likelihood panels within a chain. Chains exchange
-adaptation information once per sweep, in deterministic proposal order. Construction
+likelihoods, chains run independently with private state and RNGs; spare workers
+parallelize candidate batches and global likelihood panels within a chain. Paid
+proposals are pooled in deterministic order during discarded warmup and adaptation.
+Retained chains share only frozen guides and maps. Construction
 and guide fitting use the same total worker limit. Serial/R callbacks remain on the
 calling thread. No separate parallelism options are needed.
 
-The sampler holds population covariance fixed during parallel level updates,
-then redraws covariance. Crossed terms update in sequence. Periodic collapsed
-sweeps integrate covariance out, and extra hierarchy updates preserve predictors
-without evaluating the likelihood.
+By default, each random-term sweep integrates covariance out, updates levels in
+sequence, then redraws covariance. With a larger `collapsed_every`, intervening
+sweeps hold covariance fixed and can update levels in parallel. Crossed terms
+update in sequence. Additional hierarchy updates preserve predictors without
+evaluating the likelihood.
 
-Four direct arguments control the useful cost/mixing trade-offs:
+The main tuning arguments are:
 
 | Argument | Default | Effect |
 |---|---:|---|
-| `collapsed_every` | `32L` | Iterations between complete collapsed refreshes. |
+| `warmup` | `500L` | Discarded sweeps before fitting the local maps. |
+| `adapt` | `1000L` | Discarded sweeps with the fitted local maps, after warmup. |
+| `refit_every` | `125L` | Map refit interval during adaptation; zero keeps the initial map. |
+| `collapsed_every` | `1L` | Iterations between collapsed sweeps, replacing the conditional sweep when due. |
 | `hierarchy_sweeps` | `4L` | Likelihood-free population/effect/covariance sweeps per iteration. |
 | `transport_every` | `2L` | Iterations between joint Hamiltonian covariance/effect transports. |
-| `transport_acceptance` | `0.65` | Acceptance target for the adapted Hamiltonian step size; higher targets generally give smaller steps. |
+| `transport_acceptance` | `0.65` | Hamiltonian acceptance target during warmup and adaptation. |
 
-Cadences must be positive integers; hierarchy sweeps may be zero. The acceptance
-target must lie strictly between zero and one. Local proposal scales and mechanism
-choices continue to adapt automatically. `adaptation = "warmup"` freezes tuning
-after warm-up. See [BENCHMARKS.md](BENCHMARKS.md) for the evidence behind the defaults.
+`adapt`, `refit_every` and `hierarchy_sweeps` may be zero. The other cadences
+must be positive, and the acceptance target must lie strictly between zero and
+one. All guides, maps and tuning are frozen before retained sampling.
 
 ## Native model and design construction
 
@@ -172,13 +176,27 @@ boundary is tested; EMC2 trend declarations and kernels are not integrated yet.
 
 ## Sampling, output and continuation
 
-The port retains population construction, four-chart Student proposals,
-covariance-marginal local updates, subspace slice, scalar/Hamiltonian transports,
-prospective guide refits and the window-based mechanism controller.
+Sampling starts with population construction and discarded warmup. Warmup uses
+four-chart Student proposals, subspace slice and a window-based mechanism
+controller. It fits one triangular local map per random level and likelihood
+block from up to 512 recent coefficient states per chain.
 
-`adaptation = "online"` continues learning during retention. `"warmup"` freezes
-learning first. Each fixed transition retains its likelihood correction;
-general convergence of continued adaptation remains unproved.
+The discarded `adapt` phase uses full-block mapped slice while refining guides
+and tuning. Maps are refitted every `refit_every` sweeps before the final
+adaptation boundary. With the defaults, refits occur every 125 sweeps through
+sweep 875 of the 1,000 discarded adaptation sweeps.
+Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
+learned Student-t reference with five degrees of freedom and two guided references
+with 30. The learned and one guided reference use Yeo–Johnson-transformed shear
+coordinates; the other guided reference uses the shear coordinates directly.
+Cross-validation sets their mixture weights during fitting. Each update first tries
+an independent mixture draw. If it falls outside the slice, radial Gaussianization
+of a component selected at the incumbent allows full-block elliptical slice at the
+same height. The correction uses the true likelihood and prior divided by the full
+mixture density, including the Jacobian in each powered component.
+Recomputing a reference from the held hierarchy and other coefficients is part
+of this fixed conditional kernel. Fixed-only models skip map fitting and the
+extra adaptation phase. Models with random effects require at least eight warmup sweeps.
 
 `iterations` counts retained draws per chain. Construction is additional work;
 `population_sweeps = NULL` uses the existing empirical stability rule and zero
@@ -189,16 +207,19 @@ returns named parameters and ordinary covariance matrices; the sampler keeps
 unconstrained covariance coordinates internally. `store_predictors = TRUE`
 retains factor predictors. `diagnostics()` reports rank-normalized split Rhat and bulk ESS.
 
-Costs include every construction, rejected, warm-up, retained and resume-check
+Costs include every construction, rejected, warmup, adaptation, retained and resume-check
 row. Results report same-factor batching, callbacks and cost breakdowns by
 factor, stage and kernel, plus guide/controller and transport diagnostics.
 
 Set `checkpoint = "run.byom"` and a stable model `target_id` to persist the
-complete run. Resume with the same model/settings and `resume = TRUE`;
+complete run, including fitted maps and unfinished adaptation. Only fixed,
+random and covariance coefficients are stored in the bounded map-training
+history; that history is released before retention. Resume with the same
+model/settings and `resume = TRUE`;
 `iterations` is then the total retained horizon. Resume verifies predictors and
 pays for rechecking current likelihoods. Recreate native providers after restarting
 R: an external pointer is not a serializable model implementation. Native
-checkpoints use format version 3 and the current platform; earlier
+checkpoints use format version 7 and the current platform; earlier
 checkpoints cannot be resumed. There is no migration layer.
 
 ## Marginal likelihood

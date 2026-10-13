@@ -271,7 +271,7 @@ void analytic_posterior() {
     o.iterations = 900;
     o.chains = 4;
     o.seed = 114;
-    o.online = false;
+    o.adapt = 0;
     auto run = sample_mcmc(m, scorer, o);
     Vec sum = Vec::Zero(2), squares = Vec::Zero(2);
     int n = 0;
@@ -298,23 +298,26 @@ void checkpoint_continuation() {
     o.transport_acceptance = .8;
     o.population_sweeps = 2;
     o.warmup = 70;
+    o.adapt = 80;
+    o.refit_every = 20;
+    o.checkpoint_every = 20;
     o.iterations = 70;
     o.chains = 3;
     o.seed = 733;
-    o.online = true;
     o.store_predictors = true;
     Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);
     auto path = std::filesystem::temp_directory_path() / "byom-native-sampler-checkpoint.bin";
     std::filesystem::remove(path);
     o.checkpoint = path.string();
-    for (const std::string stage : {"construction", "warmup", "production"}) {
+    for (const std::string stage : {"construction", "warmup", "adaptation", "production"}) {
         Scorer scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
         bool interrupted = false;
         try {
             sample_mcmc(m, scorer, o, [&](const std::string &current, int sweep) {
-                if (current == stage && (stage == "production" ? sweep > 0 :
-                                        sweep == (stage == "construction" ? 1 : 65)))
+                const int stop = stage == "construction" ? 1 :
+                    stage == "warmup" ? 65 : stage == "adaptation" ? 40 : 20;
+                if (current == stage && sweep == stop)
                     throw std::runtime_error("test interruption");
             });
         } catch (const std::runtime_error &e) {
@@ -328,6 +331,8 @@ void checkpoint_continuation() {
     }
     Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto resumed = sample_mcmc(m, resumed_scorer, o);
+    require(resumed.adapt_completed == o.adapt && resumed.local.frozen,
+            "retained sampling did not finish and freeze adaptation");
     require(baseline.draws.fixed.size() == resumed.draws.fixed.size(), "resume draw count differs");
     for (size_t i = 0; i < baseline.draws.fixed.size(); ++i) {
         require(exact(baseline.draws.fixed[i], resumed.draws.fixed[i]),
@@ -347,16 +352,6 @@ void checkpoint_continuation() {
             "resume charged unexplained rows");
     check_cache(m, resumed.state);
     std::filesystem::remove(path);
-    // The same crossed implementation also completes with adaptation frozen after warmup.
-    o.resume = false;
-    o.checkpoint.clear();
-    o.online = false;
-    o.population_sweeps = 0;
-    o.warmup = 4;
-    o.iterations = 4;
-    Scorer frozen_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
-    auto frozen = sample_mcmc(m, frozen_scorer, o);
-    check_cache(m, frozen.state);
 }
 void failed_transition_checkpoint() {
     Model m = gaussian_model(true);
@@ -366,7 +361,9 @@ void failed_transition_checkpoint() {
     o.transport_every = 3;
     o.transport_acceptance = .8;
     o.population_sweeps = 0;
-    o.warmup = 3;
+    o.warmup = 8;
+    o.adapt = 8;
+    o.refit_every = 2;
     o.iterations = 3;
     o.chains = 3;
     o.cores = 8;
