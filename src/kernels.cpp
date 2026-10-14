@@ -509,24 +509,25 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
     if (transport) references.reserve(C);
     auto encode = [&](const Vec& x, int c) {
         const auto& q = conditionals[c];
-        Vec out = q.precision_chol.transpose() * (x - q.mean);
-        transport->transform(out, true, term, g, block_index);
-        return out;
+        return Vec(q.precision_chol.transpose() * (x - q.mean));
     };
-    auto decode = [&](Vec value, int c, bool powered) {
+    auto decode = [&](Vec value, int c, int component) {
         const auto& q = conditionals[c];
-        if (powered) transport->warp(value, false, term, g, block_index);
-        transport->transform(value, false, term, g, block_index);
+        if (component < 2) transport->warp(value, false, term, g, block_index);
+        if (component < 3) transport->transform(value, false, term, g, block_index);
         return Vec(q.mean + q.precision_chol.transpose().triangularView<Eigen::Upper>().solve(value));
     };
     auto mixture_logs = [&](const Vec& value, int c) {
         const auto& ref = references[c];
-        Vec warped = value;
+        Vec sheared = value;
+        transport->transform(sheared, true, term, g, block_index);
+        Vec warped = sheared;
         const double inverse_jacobian = transport->warp(warped, true, term, g, block_index);
-        return std::array<double, 3>{
+        return std::array<double, 4>{
             std::log(ref.weights[0]) + ref.student[0].logpdf(warped) - inverse_jacobian,
             std::log(ref.weights[1]) + ref.student[1].logpdf(warped) - inverse_jacobian,
-            std::log(ref.weights[2]) + ref.student[2].logpdf(value)};
+            std::log(ref.weights[2]) + ref.student[2].logpdf(sheared),
+            std::log(ref.weights[3]) + ref.student[3].logpdf(value)};
     };
     for (int c = 0; c < C; ++c) {
         for (int j = 0; j < d; ++j) current(c, j) = values[c](g, block.columns[j]);
@@ -555,7 +556,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
         auto log_reference = [&](const Vec& x, int c) {
             if (!transport) return student_reference(x, conditionals[c], reference_delta, reference_white);
             const auto logs = mixture_logs(encode(x, c), c);
-            return logadd(logadd(logs[0], logs[1]), logs[2]);
+            return logadd(logadd(logs[0], logs[1]), logadd(logs[2], logs[3]));
         };
         std::vector<int> component(C, 0);
         auto selected_reference = [&](int c) -> const StudentReference& {
@@ -581,10 +582,11 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                 // The selected component is Gaussianized radially; the full
                 // mixture remains in the slice residual.
                 const double largest = *std::max_element(logs.begin(), logs.end());
-                std::array<double, 3> probabilities;
-                for (int j = 0; j < 3; ++j) probabilities[j] = std::exp(logs[j] - largest);
+                std::array<double, 4> probabilities;
+                for (int j = 0; j < 4; ++j) probabilities[j] = std::exp(logs[j] - largest);
                 component[c] = std::discrete_distribution<int>(probabilities.begin(), probabilities.end())(rngs[c]);
                 const auto& ref = selected_reference(c);
+                if (component[c] < 3) transport->transform(mapped, true, term, g, block_index);
                 if (component[c] < 2) transport->warp(mapped, true, term, g, block_index);
                 white = ref.scale_chol.triangularView<Eigen::Lower>().solve(mapped - ref.mean);
                 degrees = ref.degrees;
@@ -626,7 +628,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     const auto& ref = selected_reference(c);
                     const double mixing = gamma(rngs[c], .5 * ref.degrees, 2 / ref.degrees);
                     Vec mapped = ref.mean + ref.scale_chol * k_normal(rngs[c], d) / std::sqrt(mixing);
-                    endpoints.row(r) = decode(std::move(mapped), c, component[c] < 2).transpose();
+                    endpoints.row(r) = decode(std::move(mapped), c, component[c]).transpose();
                     delta.row(r) = endpoints.row(r) - current.row(c);
                     continue;
                 }
@@ -638,7 +640,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     Vec white = centered.row(c).transpose() + change;
                     radial_gaussianize(white, ref.degrees, false);
                     Vec mapped = ref.mean + ref.scale_chol * white;
-                    endpoints.row(r) = decode(std::move(mapped), c, component[c] < 2).transpose();
+                    endpoints.row(r) = decode(std::move(mapped), c, component[c]).transpose();
                     delta.row(r) = endpoints.row(r) - current.row(c);
                 } else {
                     delta.row(r) = conditionals[c].precision_chol.transpose()

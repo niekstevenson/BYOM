@@ -11,7 +11,7 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-10"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt, o.refit_every, o.population_sweeps,
+    a(std::string("BYOM-11"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt, o.refit_every, o.population_sweeps,
       o.seed, o.store_predictors, o.collapsed_every, o.hierarchy_sweeps,
       o.transport_every, o.transport_acceptance);
     a(m.linear_offset);
@@ -210,7 +210,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
         scorer.proposal_order = {phase++, 0, 0};
         Vec p = stage == "warmup" ? Vec::Constant(m.terms[i].dimension(), 1. / m.terms[i].dimension())
                                   : tuning.scale_probabilities[i];
-        out.scalar[i] = scalar_transport(m, scorer, state, rngs, i, geometry[i], p, stage, o.cores);
+        out.scalar[i] = scalar_transport(m, scorer, state, rngs, i, tuning.guidance.guide,
+            geometry[i], p, stage, o.cores);
     }
     out.rows = scorer.cost.factor_rows - before;
     return out;
@@ -439,7 +440,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-7"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-8"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -462,7 +463,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-7" || endian != 0x01020304)
+    if (magic != "BYOM-native-checkpoint-8" || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");

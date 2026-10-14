@@ -103,17 +103,17 @@ struct LocalTransport::Impl {
         bridge_detail::TriangularShear shear;
         bridge_detail::PowerWarp warp;
         StudentReference student;
-        std::array<StudentReference, 2> guided_student;
+        std::array<StudentReference, 3> guided_student;
         Mat design, projection, precision_chol, regression, likelihood_precision, likelihood_weighted;
         Vec center, context_center, likelihood_linear;
         std::vector<int> fixed_limits;
         double ridge = 0, conditional_gain = 0;
-        Vec weights = Vec::Constant(3, 1. / 3);
+        Vec weights = Vec::Constant(4, .25);
         static constexpr double degrees = 5, guided_degrees = 30;
         Map() = default;
         Map(const Mat& rows, int chains) : shear(rows, chains, 1) {}
         template<class A> void serialize(A& a) {
-            a(shear, warp, student, guided_student[0], guided_student[1], design, projection, precision_chol, regression,
+            a(shear, warp, student, guided_student[0], guided_student[1], guided_student[2], design, projection, precision_chol, regression,
               likelihood_precision, likelihood_weighted, center, context_center, likelihood_linear, fixed_limits,
               ridge, conditional_gain, weights);
         }
@@ -154,58 +154,63 @@ struct LocalTransport::Impl {
             student = fit_robust_student(rows, reference, degrees);
             if (selected == 0) regression.resize(0, 0);
         }
-        std::array<Mat, 2> conditional_scales(const Vec& mean, const Mat& precision_factor) const {
-            Vec point = mean;
-            shear.transform(point, false);
-            const Mat derivative = shear.jacobian(std::move(point)) * precision_chol.transpose();
+        std::array<Mat, 3> conditional_scales(const Vec& mean, const Mat& precision_factor) const {
+            const Mat derivative = shear.jacobian(mean) * precision_chol.transpose();
             const Mat root = precision_factor.triangularView<Eigen::Lower>()
                 .solve(derivative.transpose()).transpose();
-            Mat scale = cholesky(root * root.transpose());
+            const Mat affine_root = precision_factor.triangularView<Eigen::Lower>()
+                .solve(precision_chol).transpose();
+            Vec point = mean;
+            shear.transform(point, true);
             // A positive diagonal derivative scales the Cholesky rows directly.
-            return {warp.derivative(mean).asDiagonal() * scale, std::move(scale)};
+            Mat scale = cholesky(root * root.transpose());
+            return {warp.derivative(point).asDiagonal() * scale, std::move(scale),
+                cholesky(affine_root * affine_root.transpose())};
         }
-        void fit_weight(const Mat& rows, const Mat& context, const std::array<Mat, 2>& residual,
+        void fit_weight(const Mat& rows, const Mat& context, const std::array<Mat, 3>& residual,
                         const Mat& log_scale, const Vec& inverse_jacobian, int chains) {
             const int N = rows.rows() / chains, split = N / 2;
-            Mat scores(rows.rows(), 3);
+            Mat scores(rows.rows(), 4);
             const Mat reference = Mat::Identity(rows.cols(), rows.cols());
             for (int direction = 0; direction < 2; ++direction) {
                 const int start = direction ? split : 0, count = direction ? N - split : split,
                           test_start = direction ? 0 : split, test_count = N - count;
                 Mat train(chains * count, rows.cols()), x(chains * count, context.cols());
-                std::array<Mat, 2> guided = {Mat(chains * count, rows.cols()), Mat(chains * count, rows.cols())};
+                std::array<Mat, 3> guided = {Mat(chains * count, rows.cols()), Mat(chains * count, rows.cols()),
+                    Mat(chains * count, rows.cols())};
                 for (int c = 0; c < chains; ++c) {
                     train.middleRows(c * count, count) = rows.middleRows(c * N + start, count);
                     x.middleRows(c * count, count) = context.middleRows(c * N + start, count);
-                    for (int j = 0; j < 2; ++j)
+                    for (int j = 0; j < 3; ++j)
                         guided[j].middleRows(c * count, count) = residual[j].middleRows(c * N + start, count);
                 }
                 Regression fitted(x, train);
                 const Mat coefficient = fitted.coefficient(ridge);
                 const Mat errors = train - (x.rowwise() - fitted.center.transpose()) * coefficient.transpose();
                 const auto learned = fit_robust_student(errors, reference, degrees);
-                const std::array<StudentReference, 2> analytic = {
+                const std::array<StudentReference, 3> analytic = {
                     fit_robust_student(guided[0], reference, guided_degrees),
-                    fit_robust_student(guided[1], reference, guided_degrees)};
+                    fit_robust_student(guided[1], reference, guided_degrees),
+                    fit_robust_student(guided[2], reference, guided_degrees)};
                 for (int c = 0; c < chains; ++c)
                     for (int j = 0; j < test_count; ++j) {
                         const int i = c * N + test_start + j;
                         const Vec mean = coefficient * (context.row(i).transpose() - fitted.center);
                         scores(i, 0) = learned.logpdf(rows.row(i).transpose() - mean) - inverse_jacobian[i];
-                        for (int k = 0; k < 2; ++k)
+                        for (int k = 0; k < 3; ++k)
                             scores(i, k + 1) = analytic[k].logpdf(residual[k].row(i).transpose()) -
                                 log_scale(i, k) - (k == 0 ? inverse_jacobian[i] : 0);
                     }
             }
             for (int iteration = 0; iteration < 200; ++iteration) {
-                Eigen::Vector3d assigned = Eigen::Vector3d::Zero();
+                Eigen::Vector4d assigned = Eigen::Vector4d::Zero();
                 for (int i = 0; i < scores.rows(); ++i) {
                     const double largest = scores.row(i).maxCoeff();
-                    const Eigen::Array3d probability =
+                    const Eigen::Array4d probability =
                         (scores.row(i).transpose().array() - largest).exp() * weights.array();
                     assigned += (probability / probability.sum()).matrix();
                 }
-                const Eigen::Vector3d updated = (assigned.array() + 1) / (scores.rows() + 3);
+                const Eigen::Vector4d updated = (assigned.array() + 1) / (scores.rows() + 4);
                 const double change = (updated - weights).cwiseAbs().maxCoeff();
                 weights = updated;
                 if (change < 1e-8) break;
@@ -213,21 +218,25 @@ struct LocalTransport::Impl {
         }
         void condition_covariance(Mat rows, const Mat& learned, const Vec& inverse_jacobian, const Mat& context,
                                   const std::vector<Mat>& precision_factors, Mat means, int chains) {
-            shear.transform(means, true, 1);
-            std::array<Mat, 2> residual = {learned, std::move(rows)};
-            Mat log_scale(means.rows(), 2);
+            Mat sheared = rows;
+            shear.transform(sheared, true, 1);
+            std::array<Mat, 3> residual = {learned, std::move(sheared), std::move(rows)};
+            Mat log_scale(means.rows(), 3);
             for (int i = 0; i < means.rows(); ++i) {
-                std::array<Vec, 2> mean = {means.row(i).transpose(), means.row(i).transpose()};
-                const auto scale = conditional_scales(mean[1], precision_factors[i]);
+                std::array<Vec, 3> mean = {means.row(i).transpose(), means.row(i).transpose(),
+                    means.row(i).transpose()};
+                const auto scale = conditional_scales(mean[2], precision_factors[i]);
+                shear.transform(mean[1], true);
+                mean[0] = mean[1];
                 warp.transform(mean[0], true);
-                for (int j = 0; j < 2; ++j) {
+                for (int j = 0; j < 3; ++j) {
                     log_scale(i, j) = scale[j].diagonal().array().log().sum();
                     residual[j].row(i) = scale[j].triangularView<Eigen::Lower>()
                         .solve(Vec(residual[j].row(i).transpose() - mean[j])).transpose();
                 }
             }
             fit_weight(learned, context, residual, log_scale, inverse_jacobian, chains);
-            for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < 3; ++j)
                 guided_student[j] = fit_robust_student(residual[j],
                     Mat::Identity(means.cols(), means.cols()), guided_degrees);
         }
@@ -285,7 +294,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
                 }
             }
     }
-    impl->diagnostics.resize(tasks.size(), 12);
+    impl->diagnostics.resize(tasks.size(), 13);
     parallel_for(cores, tasks.size(), [&](int task) {
         const auto [term, level, block_index] = tasks[task];
         const auto& t = model.terms[term];
@@ -376,9 +385,9 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
         rows = residual * affine;
         means = (means.rowwise() - center.transpose()) * affine;
         Impl::Map map(rows, C);
-        map.shear.transform(rows, true, 1);
-        map.warp = bridge_detail::PowerWarp(rows, 1);
         Mat learned = rows;
+        map.shear.transform(learned, true, 1);
+        map.warp = bridge_detail::PowerWarp(learned, 1);
         Vec inverse_jacobian;
         map.warp.transform(learned, true, 1, &inverse_jacobian);
         map.condition(learned, contexts, C);
@@ -394,8 +403,8 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
                                  precision_factors, std::move(means), C);
         impl->diagnostics.row(task) << term + 1, level + 1, block_index + 1,
             map.shear.nonlinear_components(), map.ridge, map.conditional_gain,
-            map.weights[1] + map.weights[2], map.weights[1], map.weights[2],
-            map.student.degrees, map.guided_student[0].degrees, map.guided_student[1].degrees;
+            map.weights.tail(3).sum(), map.weights[1], map.weights[2],
+            map.student.degrees, map.guided_student[0].degrees, map.guided_student[1].degrees, map.weights[3];
         impl->maps[term][level][block_index] = std::move(map);
     });
 }
@@ -436,8 +445,10 @@ LocalTransport::Reference LocalTransport::reference(const Vec& current, const Ma
     const Vec local = precision_factor.transpose().triangularView<Eigen::Upper>()
         .solve(precision_factor.triangularView<Eigen::Lower>().solve(linear));
     Vec mean = map.precision_chol.transpose() * (local + projected - map.center);
-    map.shear.transform(mean, true);
     const auto scale = map.conditional_scales(mean, precision_factor);
+    result.student[3] = {mean + scale[2] * map.guided_student[2].mean,
+        scale[2] * map.guided_student[2].scale_chol, map.guided_student[2].degrees};
+    map.shear.transform(mean, true);
     result.student[2] = {mean + scale[1] * map.guided_student[1].mean,
         scale[1] * map.guided_student[1].scale_chol, map.guided_student[1].degrees};
     map.warp.transform(mean, true);

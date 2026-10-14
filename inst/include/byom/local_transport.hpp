@@ -19,7 +19,7 @@ class LocalTransport {
 public:
     struct Reference {
         Conditional affine;
-        std::array<StudentReference, 3> student;
+        std::array<StudentReference, 4> student;
         Vec weights;
     };
     LocalTransport();

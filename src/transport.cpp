@@ -50,83 +50,15 @@ Mat conditioned_effects(const Mat &current, const GaussianConditional &old,
     }
     return out;
 }
-struct ScalarReference {
-    Mat q, v, y;
-    std::vector<bool> varying;
-    double log_calibration, log_prior_scale, prior_power;
-    double value(double log_scale, Vec& w, Vec& direction, Vec& residual) const {
-        double value = log_scale - prior_power * logadd(0., 2 * log_scale - log_prior_scale),
-               lr = log_scale - log_calibration;
-        for (int g = 0; g < q.rows(); ++g) {
-            const bool changing = varying[g];
-            double shift = changing ? std::max(0., lr) : 0.;
-            w = q.row(g).transpose() * std::exp(-shift) +
-                    v.row(g).transpose() * std::exp(changing ? lr - shift : 0.);
-            double norm = w.stableNorm();
-            if (norm > 0)
-                direction = w / norm;
-            else
-                direction.setZero();
-            double determinant = logadd(0., 2 * (std::log(norm) + shift));
-            double parallel = y.row(g).dot(direction);
-            residual = y.row(g).transpose() - parallel * direction;
-            double damped = parallel * std::exp(-.5 * determinant);
-            value -= .5 * (determinant + residual.squaredNorm() + damped * damped);
-        }
-        return value;
-    }
-};
-ScalarReference scalar_reference(const TransportGeometry &geometry, const Mat &observation,
-                                 const Mat &factor, const Mat &correlation, int coordinate,
-                                 double calibration, double degrees) {
-    const int d = factor.rows(), G = observation.rows();
-    Vec basis = Vec::Zero(d);
-    basis[coordinate] = 1;
-    Vec row = correlation.row(coordinate).transpose();
-    double rownorm = row.stableNorm();
-    Vec unit = row / rownorm, householder = unit + basis;
-    householder /= householder.stableNorm();
-    Mat reflect = Mat::Identity(d, d) - 2 * householder * householder.transpose(),
-        perpendicular(d, d - 1);
-    for (int j = 0, k = 0; j < d; ++j)
-        if (j != coordinate)
-            perpendicular.col(k++) = reflect.col(j);
-    Mat without = factor;
-    without.row(coordinate).setZero();
-    ScalarReference out;
-    out.q.resize(G, d);
-    out.v.resize(G, d);
-    out.y.resize(G, d);
-    out.varying.resize(G);
-    for (int g = 0; g < G; ++g) {
-        const Mat &noise = geometry.noise[g];
-        Mat product = noise.transpose() * without, projected = product * perpendicular,
-            base = cholesky(Mat::Identity(d, d) + projected * projected.transpose());
-        out.q.row(g) = base.triangularView<Eigen::Lower>().solve(product * unit).transpose();
-        out.v.row(g) = base.triangularView<Eigen::Lower>()
-                           .solve(calibration * rownorm * noise.row(coordinate).transpose())
-                           .transpose();
-        out.y.row(g) =
-            base.triangularView<Eigen::Lower>().solve(observation.row(g).transpose()).transpose();
-        out.varying[g] = (out.v.row(g).array() != 0).any();
-    }
-    Vec inverse_column = correlation.triangularView<Eigen::Lower>().solve(basis);
-    out.log_calibration = std::log(calibration);
-    out.log_prior_scale =
-        std::log(degrees) + 2 * std::log(inverse_column.stableNorm()) + 2 * out.log_calibration;
-    out.prior_power = .5 * (degrees + d);
-    return out;
-}
-std::pair<double, std::uint64_t> slice_scale(RNG &rng, double current,
-                                             const ScalarReference &reference) {
+template<class Density>
+std::pair<double, std::uint64_t> slice_scale(RNG &rng, double current, double start,
+                                             const Density &density) {
     std::uint64_t evaluations = 0;
-    Vec w(reference.q.cols()), direction(reference.q.cols()), residual(reference.q.cols());
     auto value = [&](double x) {
         ++evaluations;
-        double y = reference.value(x, w, direction, residual);
-        return y;
+        const double result = density(x);
+        return std::isfinite(result) ? result : neg_inf;
     };
-    double start = value(current);
     double height = start + std::log(uniform(rng)), left = current - uniform(rng), right = left + 1;
     int lb = std::uniform_int_distribution<int>(0, 31)(rng), rb = 31 - lb;
     while (lb > 0 && value(left) > height) {
@@ -231,50 +163,72 @@ TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide)
     }
     return out;
 }
-// The scalar slice is reversible for the held Gaussian-data marginal. Its
-// density and the effect transport Jacobian cancel, leaving only the true likelihood ratio.
+// Slice the covariance marginal of the frozen quadratic likelihood guide.
+// Transporting Gaussian conditional residuals leaves only the likelihood residual correction.
 KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
-                             std::vector<RNG> &rngs, int term, const TransportGeometry &geometry,
-                             const Vec &probabilities, const std::string &stage, int cores) {
+                             std::vector<RNG> &rngs, int term, const Guide &guide,
+                             const TransportGeometry &geometry, const Vec &probabilities,
+                             const std::string &stage, int cores) {
     const auto &t = model.terms[term];
+    const auto &chart = guide.first_chart();
     const int C = state.chains(), d = t.dimension(), G = t.levels();
     auto before = scorer.cost.factor_rows;
     std::vector<Mat> candidate(C);
     Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
     std::vector<std::uint64_t> cheap(C, 0);
-    Vec invalid = Vec::Zero(C);
+    Vec invalid = Vec::Zero(C), quadratic_change = Vec::Zero(C);
     parallel_for(cores, C, [&](int c) {
         RNG &rng = rngs[c];
-        Mat current = effects_for(state, t, c), observation(G, d), natural(G, d);
-        for (int g = 0; g < G; ++g) {
-            observation.row(g) =
-                (geometry.noise[g].transpose() * current.row(g).transpose() + normal_vector(rng, d))
-                    .transpose();
-            natural.row(g) = (geometry.noise[g] * observation.row(g).transpose()).transpose();
-        }
+        const Mat current = effects_for(state, t, c);
+        candidate[c] = current;
+        Mat natural = Mat::Zero(G, d);
+        for (int g = 0; g < G; ++g)
+            for (int f : t.level_factors[g]) {
+                const Vec complement = state.predictors[f].row(c).transpose() -
+                    t.design[f] * current.row(g).transpose() - chart.anchors[f];
+                natural.row(g) += (t.design[f].transpose() *
+                    (chart.gradients[f] - chart.precisions[f] * complement)).transpose();
+            }
         Vec packed = covariance.row(c).transpose();
-        Mat oldfactor = unpack_covariance(packed, d), corr = oldfactor;
-        for (int i = 0; i < d; ++i)
-            corr.row(i) /= std::exp(packed[i]);
-        int coordinate = probabilities.size() == 0
-                             ? std::uniform_int_distribution<int>(0, d - 1)(rng)
-                             : std::discrete_distribution<int>(probabilities.data(),
-                                                               probabilities.data() + d)(rng);
-        ScalarReference reference = scalar_reference(geometry, observation, oldfactor, corr,
-                                                     coordinate, t.scale[coordinate], t.df);
-        auto result = slice_scale(rng, packed[coordinate], reference);
-        cheap[c] = result.second;
+        const Mat oldfactor = unpack_covariance(packed, d);
+        const int coordinate = probabilities.size() == 0
+            ? std::uniform_int_distribution<int>(0, d - 1)(rng)
+            : std::discrete_distribution<int>(probabilities.data(), probabilities.data() + d)(rng);
+        const double start = collapsed_value_gradient(packed, natural, geometry.curvature, t.scale, t.df).first;
+        cheap[c] = 1;
+        if (!std::isfinite(start)) {
+            invalid[c] = 1;
+            return;
+        }
+        const double current_scale = packed[coordinate];
+        auto density = [&](double value) {
+            packed[coordinate] = value;
+            return collapsed_value_gradient(packed, natural, geometry.curvature, t.scale, t.df).first;
+        };
+        const auto result = slice_scale(rng, current_scale, start, density);
+        cheap[c] += result.second;
         packed[coordinate] = result.first;
-        Mat newfactor = unpack_covariance(packed, d);
-        candidate[c] = conditioned_effects(current, conditional(natural, geometry.curvature, oldfactor),
-                                conditional(natural, geometry.curvature, newfactor));
-        invalid[c] = !candidate[c].allFinite() || !newfactor.allFinite() ||
-                     (newfactor.diagonal().array() <= 0).any();
+        const Mat newfactor = unpack_covariance(packed, d);
+        Mat transported = conditioned_effects(current,
+            conditional(natural, geometry.curvature, oldfactor),
+            conditional(natural, geometry.curvature, newfactor));
+        double quadratic = 0;
+        for (int g = 0; g < G; ++g) {
+            const Vec delta = (transported.row(g) - current.row(g)).transpose(),
+                      sum = (transported.row(g) + current.row(g)).transpose();
+            quadratic += delta.dot(natural.row(g).transpose() - .5 * geometry.curvature[g] * sum);
+        }
+        if (!transported.allFinite() || !std::isfinite(quadratic) || !newfactor.allFinite() ||
+            (newfactor.diagonal().array() <= 0).any()) {
+            invalid[c] = 1;
+            return;
+        }
+        candidate[c] = std::move(transported);
         covariance.row(c) = packed.transpose();
+        quadratic_change[c] = quadratic;
     });
-    KernelStats out =
-        finish_transport(model, scorer, state, rngs, t, candidate, covariance, Vec::Zero(C),
-                         Vec::Zero(C), invalid, "surrogate_scale:" + t.name, stage, true);
+    KernelStats out = finish_transport(model, scorer, state, rngs, t, candidate, covariance,
+        Vec::Zero(C), quadratic_change, invalid, "surrogate_scale:" + t.name, stage, true);
     out.rows = scorer.cost.factor_rows - before;
     out.cheap_evaluations = std::accumulate(cheap.begin(), cheap.end(), std::uint64_t(0));
     return out;

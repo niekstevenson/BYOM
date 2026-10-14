@@ -205,7 +205,7 @@ int main() {
         stationary_transition("conditional with collapsed and hierarchy refresh", m, start, next);
     }
     next = start;
-    scalar_transport(m, scorer, next, rngs, 0, transport_geometry(m.terms[0], guide), Vec(), "audit");
+    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m.terms[0], guide), Vec(), "audit");
     stationary_transition("scalar transport", m, start, next);
     next = start;
     hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m.terms[0], guide), .3, "audit");

@@ -186,9 +186,10 @@ and tuning. Maps are refitted every `refit_every` sweeps before the final
 adaptation boundary. With the defaults, refits occur every 125 sweeps through
 sweep 875 of the 1,000 discarded adaptation sweeps.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
-learned Student-t reference with five degrees of freedom and two guided references
+learned Student-t reference with five degrees of freedom and three guided references
 with 30. The learned and one guided reference use Yeo–Johnson-transformed shear
-coordinates; the other guided reference uses the shear coordinates directly.
+coordinates. The other guided references use the shear coordinates and the
+original affine coordinates, retaining a route around the nonlinear map.
 Cross-validation sets their mixture weights during fitting. Each update first tries
 an independent mixture draw. If it falls outside the slice, radial Gaussianization
 of a component selected at the incumbent allows full-block elliptical slice at the
@@ -197,6 +198,10 @@ mixture density, including the Jacobian in each powered component.
 Recomputing a reference from the held hierarchy and other coefficients is part
 of this fixed conditional kernel. Fixed-only models skip map fitting and the
 extra adaptation phase. Models with random effects require at least eight warmup sweeps.
+
+Covariance-scale slices use the full frozen quadratic likelihood guide and move
+the random coefficients through its Gaussian conditionals. The final acceptance
+step corrects the true likelihood change by subtracting the guide change.
 
 `iterations` counts retained draws per chain. Construction is additional work;
 `population_sweeps = NULL` uses the existing empirical stability rule and zero

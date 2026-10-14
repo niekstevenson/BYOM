@@ -1543,3 +1543,66 @@ estimated standard errors, with 500 warm-up, 1,000 discarded adaptation and
 likelihood-block and bridge tests, and the R API tests, passed. The empirical
 comparisons use one seed per model; the consolidation check repeats DDM25's
 original seed.
+
+
+## Frozen chart mixture with guided covariance slices (2026-10-14)
+
+The selected configuration is `four-guided-scalar`. It retains the learned
+powered Student reference and all three guided references: powered shear,
+shear, and affine coordinates. Their weights are fitted on discarded states.
+The affine component supplements the earlier charts instead of replacing one.
+Scalar covariance updates now slice the full collapsed quadratic guide,
+including its linear term, transport the Gaussian conditional residuals, and
+correct the true likelihood change minus the guide change. The population-mean
+proposal is unchanged. All fitting and tuning stop before retained sampling.
+
+These runs use the same four chains, eight cores, seeds and 500/1,000/3,500
+warmup/adaptation/retained schedule as the preceding comparison. Ratios use
+minimum bulk ESS per total paid row against `8080280`. Every diagnostic family
+has bulk ESS above 100 and maximum Rhat below 1.05.
+
+| Model | Seconds | Likelihood rows | Min bulk ESS | Max Rhat | ESS per row ratio | Rows per callback / grouped fraction |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 | 12.662 | 2,302,472 | 752.81 | 1.00656 | 1.578 | 1.146 / 13.71% |
+| DDM100 | 45.890 | 8,950,522 | 532.25 | 1.00822 | 2.029 | 1.135 / 12.78% |
+| LNR | 23.056 | 2,471,815 | 406.16 | 1.01545 | 2.079 | 1.373 / 29.60% |
+| LBA | 25.655 | 2,804,860 | 447.57 | 1.01064 | 7.909 | 1.322 / 26.09% |
+| Crossed 8 x 5 | 7.450 | 6,671,852 | 967.68 | 1.00415 | 1.285 | 1.174 / 16.04% |
+| Crossed 32 x 20 | 51.471 | 97,457,840 | 522.96 | 1.01188 | 1.343 | 1.131 / 12.53% |
+
+The overall minimum improves on all six online baselines, but some families
+remain slower. DDM25 and DDM100 population-mean ESS per row are 28.5% and 40.5%
+lower. Large-cross participant-scale ESS per row is 37.9% lower. Its `log_sv`
+scale draws have 27.9% greater SD than the online run, while the means differ by
+1.41 combined Monte Carlo errors; the observed tail coverage differs. Small-cross
+mean and item families lose about 10–13%, mostly from preliminary cost. The full
+[family comparison](build/frozen-efficiency-20261013/candidate-family-comparison.csv)
+also records production-only ratios, phase costs, callbacks and batching.
+
+The affine replacement alone improved LBA and crossed models but lost DDM100
+scale efficiency. Conditional shear/power fits, separate learned/guided maps,
+smoothed coordinate allocation, and restricted slice fallback did not provide
+a better broad configuration. Adding an auxiliary Gaussian observation to the
+new covariance slice recovered large-cross scale movement but reduced overall
+ESS per row on all six models relative to the selected method, including a
+65.3% LBA reduction. Those auxiliary-run wall times include execution suspension
+and are not usable timing comparisons. A partial-centering prototype failed
+bitwise continuation across core counts; its proposed repair was not retested
+and is not included in the sampler.
+
+The guided covariance transition passed the existing native transition and
+sampler checks and an analytic Huang–Wand/Gaussian probe (164,944 likelihood
+rows; largest moment discrepancy 1.955 estimated ensemble-batch standard
+errors). The four-component conditional-map probe checks Gaussian, banana and
+skew-banana targets, both directions of the maps, and their Jacobians. Its
+sources and outputs are retained with the experiments. The consolidated native
+sampler/checkpoint and transition checks passed. Checkpoints now use format 8.
+
+The [runner](build/frozen-efficiency-20261013/run.R) and compact
+`four-guided-scalar-*.rds` records retain the selected runs. Experimental source
+variants and per-run paid-row records remain under
+`build/frozen-efficiency-20261013/`; compiled experimental artifacts are removed.
+Five accidentally repeated runs of the damped-allocation binary are labelled
+`stale-damped-repeat`, excluded from method comparisons, and retained in cost
+accounting. No model-specific selection rule or additional public tuning option
+was introduced.

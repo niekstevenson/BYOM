@@ -575,8 +575,8 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         NumericMatrix fit = wrap_matrix(run.local_transport.diagnostics());
         colnames(fit) = CharacterVector::create("term", "level", "block", "nonlinear_components",
             "context_ridge", "context_gain", "guided_weight",
-                "powered_guided_weight", "unpowered_guided_weight",
-                "learned_df", "powered_guided_df", "unpowered_guided_df");
+                "powered_guided_weight", "sheared_guided_weight",
+                "learned_df", "powered_guided_df", "sheared_guided_df", "affine_guided_weight");
         result["local_transport_fit"] = fit;
     }
     return result;

@@ -186,7 +186,7 @@ void transition_and_cost() {
                                       guide, guide, "probe");
         require((slice.accepted.array() == 1).all(), "slice endpoint was not accepted");
         check_cache(m, state);
-        scalar_transport(m, scorer, state, rngs, term, transport_geometry(m.terms[term], guide), Vec(), "probe");
+        scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), Vec(), "probe");
         check_cache(m, state);
         hamiltonian_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), .05, "probe");
         check_cache(m, state);

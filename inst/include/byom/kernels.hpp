@@ -61,7 +61,7 @@ struct TransportGeometry {
 };
 TransportGeometry transport_geometry(const RandomTerm &, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
-                             const TransportGeometry &, const Vec &probabilities,
+                             const Guide &, const TransportGeometry &, const Vec &probabilities,
                              const std::string &stage, int cores = 1);
 KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, double step_size,
