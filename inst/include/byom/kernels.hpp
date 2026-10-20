@@ -46,7 +46,8 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs,
                  int maximum_attempts = 64);
 void update_covariances(const Model &, State &, std::vector<RNG> &, int scans = 1, int cores = 1);
 KernelStats fixed_update(const Model &, Scorer &, State &, std::vector<RNG> &, int block,
-                         double scale, const FixedGuide &, const std::string &stage);
+                         double scale, const FixedGuide &, const std::string &stage,
+                         const LocalTransport* transport = nullptr);
 KernelStats collapsed_update(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                              const Vec &scales, const std::vector<int> &methods,
                              const Guide &, const Guide &independent, const std::string &stage,
@@ -57,7 +58,7 @@ void gibbs_sweeps(const Model &, State &, std::vector<RNG> &, int scans,
                   bool include_invariant, int cores = 1);
 Mat density_components(const Model &, const State &);
 struct TransportGeometry {
-    std::vector<Mat> curvature, noise;
+    std::vector<Mat> curvature;
 };
 TransportGeometry transport_geometry(const RandomTerm &, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,

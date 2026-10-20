@@ -2,6 +2,9 @@
 #include <byom/api.hpp>
 #include <byom/diagnostics.hpp>
 #include <byom/sampler.hpp>
+#include <byom/parallel.hpp>
+#include <tbb/global_control.h>
+#include <thread>
 #include "r_api.hpp"
 #include <set>
 #include <unordered_map>
@@ -419,10 +422,11 @@ List controller_list(const Model &m, const SamplerRun &run) {
             _["seen"] = double(h.seen), _["checked"] = double(h.checked),
             _["unsupported"] = double(h.unsupported), _["attempts"] = double(h.attempts),
             _["accepted"] = double(h.accepted), _["promoted"] = double(h.promoted),
-            _["archive_pairs"] = double(h.archive.size()),
+            _["archive_pairs"] = double(h.archived_pairs),
             _["prospective_rows"] = double(h.prospective_rows));
     }
-    return List::create(_["windows"] = run.local.completed_windows, _["window"] = run.local.window,
+    return List::create(_["windows"] = run.windows.completed, _["window"] = run.windows.length,
+                        _["warmup_windows"] = run.local.completed_windows,
                         _["frozen"] = run.local.frozen, _["terms"] = terms,
                         _["guide_updates"] = run.guidance.updates, _["factors"] = factors);
 }
@@ -468,7 +472,8 @@ SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector
         stop("normal likelihood requires finite observations and positive scales");
     NormalLikelihood prepared{std::move(y), std::move(sd)};
     auto callback = new byom::Likelihood{prepared, {},
-        [prepared](int index, const byom::Mat& rows, int) { return prepared(index, rows); }};
+        [prepared](int index, const byom::Mat& rows, int) { return prepared(index, rows); },
+        [prepared](int index, const byom::Mat& rows, int) -> byom::Mat { return prepared(index, rows); }};
     return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
 }
 // [[Rcpp::export]]
@@ -489,10 +494,13 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
     return List::create(_["rhat"] = wrap_vector(byom::rank_rhat(trace)),
                         _["bulk_ess"] = wrap_vector(byom::bulk_ess(trace)));
 }
-// [[Rcpp::export]]
-Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
-    auto model = model_value(graph);
-    byom::Scorer scorer(model, likelihood_values(model, likelihoods));
+namespace {
+uint64_t sampler_seed(double seed) {
+    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.0)
+        stop("seed must be a nonnegative exactly represented integer");
+    return uint64_t(seed);
+}
+byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     byom::SamplerOptions o;
     auto integer_option = [&](const char *name, int fallback) {
         double x = option<double>(options, name, fallback);
@@ -507,12 +515,10 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     o.warmup = integer_option("warmup", o.warmup);
     o.population_sweeps = integer_option("population_sweeps", -1);
     o.checkpoint_every = integer_option("checkpoint_every", 1000);
-    double seed = option<double>(options, "seed", 20260812);
-    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.0)
-        stop("seed must be a nonnegative exactly represented integer");
-    o.seed = uint64_t(seed);
+    o.seed = sampler_seed(option<double>(options, "seed", 20260812));
     o.adapt = integer_option("adapt", o.adapt);
     o.refit_every = integer_option("refit_every", o.refit_every);
+    o.early_stop = option<bool>(options, "early_stop", o.early_stop);
     o.collapsed_every = integer_option("collapsed_every", o.collapsed_every);
     o.hierarchy_sweeps = integer_option("hierarchy_sweeps", o.hierarchy_sweeps);
     o.transport_every = integer_option("transport_every", o.transport_every);
@@ -520,12 +526,10 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     o.store_predictors = option<bool>(options, "store_predictors", false);
     o.resume = option<bool>(options, "resume", false);
     o.checkpoint = option<std::string>(options, "checkpoint", "");
-    bool progress = option<bool>(options, "progress", false);
-    auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string &stage, int iteration) {
-        Rcpp::checkUserInterrupt();
-        if (progress && (stage == "production" || iteration % 100 == 0))
-            Rcpp::Rcout << stage << ": " << iteration << "\n";
-    });
+    return o;
+}
+Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& o,
+                          const byom::SamplerRun& run) {
     std::vector<std::string> factor_names;
     for (const auto &f : model.factors)
         factor_names.push_back(f.name);
@@ -551,21 +555,37 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         tuning[model.terms[i].name] =
             List::create(_["step_size"] = run.transport[i].step_size,
                          _["counts"] = wrap(run.transport[i].diagnostics));
+    const Vec& frequency = run.fixed_allocation.probability;
+    NumericVector fixed_frequency(frequency.data(), frequency.data() + frequency.size());
+    CharacterVector fixed_blocks;
+    for (const auto& b : model.fixed) fixed_blocks.push_back(b.name);
+    fixed_frequency.names() = fixed_blocks;
     List stability(run.stability.history.size());
     for (size_t i = 0; i < run.stability.history.size(); ++i) {
         const auto &s = run.stability.history[i];
         stability[i] = List::create(_["sweep"] = s.sweep, _["regret"] = s.regret,
                                     _["tail"] = s.tail, _["stopped"] = s.stop);
     }
+    auto learning = [](const byom::PhaseLearning& phase, int iterations, int limit) {
+        NumericMatrix history(phase.history.size(), 6);
+        for (size_t i = 0; i < phase.history.size(); ++i)
+            for (int j = 0; j < 6; ++j) history(i,j) = phase.history[i][j];
+        colnames(history) = CharacterVector::create("iteration", "rhat", "bulk_ess", "folded_ess", "tuning_change", "stable_windows");
+        return List::create(_["iterations"] = iterations, _["limit"] = limit, _["check_seconds"] = phase.seconds,
+                            _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
+    };
     List result = List::create(
         _["draws"] = draw_values, _["cost"] = cost_list(run.cost),
         _["stage_cost"] = cost_list(run.stage_cost), _["kernel_cost"] = cost_list(run.kernel_cost),
         _["factor_cost"] = cost_list(run.factor_cost),
         _["evaluator_cost"] = cost_list(run.evaluator_cost),
         _["fixed_acceptance"] = movement_list(run.fixed_movement),
+        _["fixed_frequency"] = fixed_frequency,
         _["term_acceptance"] = movement_list(run.term_movement),
         _["mechanism_diagnostics"] = controller_list(model, run),
         _["transport_diagnostics"] = tuning,
+        _["learning"] = List::create(_["warmup"] = learning(run.warmup_learning, run.warmup_completed, o.warmup),
+                                    _["adapt"] = learning(run.adapt_learning, run.adapt_completed, o.adapt)),
         _["construction"] = List::create(
             _["sweeps"] = run.population_sweeps,
             _["reference_fits"] = double(run.population_reference_fits),
@@ -580,4 +600,82 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
         result["local_transport_fit"] = fit;
     }
     return result;
+}
+
+} // namespace
+
+// [[Rcpp::export]]
+Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
+    auto model = model_value(graph);
+    byom::Scorer scorer(model, likelihood_values(model, likelihoods));
+    auto o = sampler_options(options);
+    bool progress = option<bool>(options, "progress", false);
+    auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string& stage, int iteration) {
+        Rcpp::checkUserInterrupt();
+        if (progress && (stage == "production" || iteration % 100 == 0))
+            Rcpp::Rcout << stage << ": " << iteration << "\n";
+    });
+    return sampler_result(model, o, run);
+}
+
+// [[Rcpp::export]]
+Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
+                            Rcpp::List options, Rcpp::NumericVector seeds) {
+    const int count = graphs.size();
+    auto o = sampler_options(options);
+    if (o.cores < 1 || o.chains < 1 || likelihoods.size() != count || seeds.size() != count)
+        stop("invalid refit counts");
+    std::vector<uint64_t> seed_values;
+    for (double seed : seeds) seed_values.push_back(sampler_seed(seed));
+    std::vector<byom::Model> models;
+    std::vector<std::vector<byom::Likelihood>> providers;
+    bool native = true;
+    for (int i = 0; i < count; ++i) {
+        models.push_back(model_value(graphs[i]));
+        providers.push_back(likelihood_values(models.back(), likelihoods[i]));
+        for (const auto& p : providers.back()) native = native && bool(p.evaluate_worker);
+    }
+    // Prepare providers on the calling thread before any worker starts. Each refit
+    // has disjoint scratch slots; the total thread budget stays at o.cores.
+    if (native && count > 1 && o.cores > 1) {
+        const int slots = o.cores * std::min(o.chains, o.cores);
+        for (auto& group : providers) for (auto& p : group)
+            if (p.prepare) p.prepare(count * slots);
+        for (int i = 0; i < count; ++i) for (auto& p : providers[i]) {
+            auto evaluate = p.evaluate_worker;
+            const int offset = i * slots, cores = o.cores;
+            p.prepare = {};
+            p.evaluate_worker = [evaluate, offset](int f, const byom::Mat& rows, int worker) {
+                return evaluate(f, rows, offset + worker);
+            };
+            p.evaluate = [evaluate, offset, cores](int f, const byom::Mat& rows) -> byom::Vec {
+                byom::Vec values(rows.rows());
+                const int workers = std::min(cores, int(rows.rows()));
+                byom::parallel_for(cores, workers, [&](int worker) {
+                    const int begin = rows.rows() * worker / workers, end = rows.rows() * (worker + 1) / workers;
+                    values.segment(begin, end - begin) = evaluate(f, rows.middleRows(begin, end - begin), offset + worker);
+                });
+                return values;
+            };
+        }
+    }
+    std::vector<byom::SamplerRun> runs(count);
+    // R calls, including interrupt handling, stay on the calling thread.
+    const auto caller = std::this_thread::get_id();
+    tbb::global_control pool(tbb::global_control::max_allowed_parallelism, o.cores);
+    byom::parallel_for(native ? o.cores : 1, count, [&](int i) {
+        auto settings = o;
+        settings.seed = seed_values[i];
+        byom::Scorer scorer(models[i], providers[i]);
+        runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](const std::string&, int) {
+            if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
+        });
+    });
+    Rcpp::checkUserInterrupt();
+    Rcpp::List results(count);
+    for (int i = 0; i < count; ++i) {
+        results[i] = sampler_result(models[i], o, runs[i]);
+        runs[i] = byom::SamplerRun(); // Release native draws as each R result is constructed.
+    }
+    return results;
 }

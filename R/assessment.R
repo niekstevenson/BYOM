@@ -1,0 +1,544 @@
+#' Assess a fitted model for a declared prediction task
+#' @export
+assess <- function(x, ...) UseMethod("assess")
+
+.assessment_methods <- c("loo", "waic", "dic", "bpic_approx", "kfold", "lfo", "evidence")
+
+.assessment_draws <- function(x) {
+  do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance")], function(a) {
+    matrix(a, prod(dim(a)[1:2]), dim(a)[3L])
+  }))
+}
+
+.assessment_observations <- function(x) {
+  graph <- x$model
+  provider_rows <- lapply(x$likelihoods, function(p) {
+    if (is.null(p$observations)) NULL else split(seq_len(nrow(p$observations)), p$observations$.factor)
+  })
+  parts <- lapply(seq_along(graph$factors), function(f) {
+    factor <- graph$factors[[f]]
+    data <- x$likelihoods[[factor$evaluator]]$observations
+    if (is.null(data)) {
+      data <- data.frame(.factor = factor$data_index, .observation = 1L)
+      data$.opaque <- factor$observation_count > 1L
+    } else {
+      data <- data[provider_rows[[factor$evaluator]][[as.character(factor$data_index)]], , drop = FALSE]
+      if (!nrow(data)) stop("Likelihood observation metadata omit factor ", factor$name)
+      data$.opaque <- FALSE
+    }
+    data$.factor <- f
+    labels <- graph$design_data
+    if (nrow(labels)) for (name in setdiff(names(labels), names(data)))
+      data[[name]] <- labels[[name]][f]
+    data
+  })
+  columns <- unique(unlist(lapply(parts, names)))
+  parts <- lapply(parts, function(d) {
+    for (name in setdiff(columns, names(d))) d[[name]] <- NA
+    d[columns]
+  })
+  data <- do.call(rbind, parts)
+  rownames(data) <- NULL
+  if (!".id" %in% names(data)) data$.id <- seq_len(nrow(data))
+  if (anyDuplicated(data$.id)) stop("Observation identities must be unique across likelihood factors")
+  attr(data, "factor_counts") <- tabulate(data$.factor, length(graph$factors))
+  attr(data, "level_counts") <- lapply(graph$random, function(t)
+    tabulate(t$membership[data$.factor], length(t$level_names)))
+  attr(data, "ordered_factors") <- which(vapply(graph$factors, function(f)
+    isTRUE(attr(x$likelihoods[[f$evaluator]]$observations, "ordered")), logical(1)))
+  data
+}
+
+.assessment_key <- function(data, variables) {
+  if (!length(variables)) return(rep("all", nrow(data)))
+  if (!all(variables %in% names(data)) || anyNA(data[variables]))
+    stop("Grouping columns must be present and complete: ", paste(variables, collapse = ", "))
+  if (length(variables) == 1L) return(factor(data[[variables]], levels = unique(data[[variables]])))
+  # Integer grouping avoids collisions in user labels containing separators.
+  do.call(interaction, c(lapply(data[variables], function(x) match(x, unique(x))),
+                         list(drop = TRUE, lex.order = TRUE)))
+}
+
+.assessment_target <- function(holdout, data) {
+  if (identical(holdout, "all")) return(list(variables = character(), crossed = FALSE,
+      key = rep(1L, nrow(data)), label = "all"))
+  if (identical(holdout, "observation")) return(list(variables = character(), crossed = FALSE,
+      key = seq_len(nrow(data)), label = "observation"))
+  if (!inherits(holdout, "formula") || length(holdout) != 2L)
+    stop("holdout must be 'observation' or a one-sided grouping formula")
+  terms <- stats::terms(holdout)
+  labels <- attr(terms, "term.labels")
+  variables <- all.vars(holdout)
+  if (!length(variables) || any(!grepl("^[[:alnum:]_.`]+(:[[:alnum:]_.`]+)*$", labels)))
+    stop("Use grouping names, + for unseen levels on each axis, or : for combinations")
+  list(variables = variables, crossed = length(labels) > 1L,
+       key = .assessment_key(data, variables), label = paste(deparse(holdout), collapse = " "))
+}
+
+.assessment_plan <- function(x, data, rows, training = NULL, integrate = TRUE) {
+  parts <- lapply(split(rows, data$.factor[rows]), function(indices) {
+    f <- data$.factor[indices[1L]]
+    columns <- sort(unique(data$.observation[indices]))
+    weights <- tabulate(match(data$.observation[indices], columns), length(columns))
+    list(factor = f, columns = as.integer(columns), weights = as.numeric(weights),
+         full = length(indices) == attr(data, "factor_counts")[f])
+  })
+  levels <- matrix(integer(), 0L, 2L)
+  if (integrate) for (t in seq_along(x$model$random)) {
+    membership <- x$model$random[[t]]$membership
+    labels <- membership[data$.factor[rows]]
+    test_levels <- unique(labels[!is.na(labels)])
+    if (is.null(training)) {
+      counts <- tabulate(labels, length(x$model$random[[t]]$level_names))
+      unseen <- test_levels[counts[test_levels] == attr(data, "level_counts")[[t]][test_levels]]
+    } else {
+      seen <- if (is.list(training)) training[[t]] else membership[data$.factor[training]]
+      unseen <- setdiff(test_levels, seen)
+    }
+    if (length(unseen)) levels <- rbind(levels, cbind(t, unseen))
+  }
+  list(parts = unname(parts), levels = levels)
+}
+
+.assessment_call <- function(x, packed, plans, reference, integration_draws, seed, cores) {
+  cpp_assessment_scores(x$model, lapply(x$likelihoods, `[[`, "pointer"),
+    packed, reference, plans, as.integer(integration_draws), seed, as.integer(cores))
+}
+
+.assessment_units <- function(data, groups) {
+  if (all(lengths(groups) == 1L)) {
+    out <- data[unlist(groups, use.names = FALSE), , drop = FALSE]
+    out$.unit <- seq_along(groups)
+    out$.observations <- 1L
+    rownames(out) <- NULL
+    return(out)
+  }
+  labels <- lapply(groups, function(i) {
+    keep <- vapply(data, function(v) length(unique(v[i])) == 1L, logical(1))
+    data[i[1L], keep, drop = FALSE]
+  })
+  columns <- Reduce(intersect, lapply(labels, names))
+  out <- do.call(rbind, lapply(labels, `[`, columns))
+  out$.unit <- seq_along(groups)
+  out$.observations <- lengths(groups)
+  rownames(out) <- NULL
+  out
+}
+
+.log_mean_exp <- function(x) {
+  maximum <- max(x)
+  if (!is.finite(maximum)) return(maximum)
+  maximum + log(mean(exp(x - maximum)))
+}
+
+.assessment_estimates <- function(pointwise) {
+  cbind(Estimate = colSums(pointwise),
+        SE = sqrt(nrow(pointwise) * apply(pointwise, 2L, stats::var)))
+}
+
+.assessment_loo <- function(ll, chains, cores, index = seq_len(ncol(ll))) {
+  out <- cpp_loo(ll, chains, cores)
+  pointwise <- out$pointwise[index, , drop = FALSE]
+  estimates <- .assessment_estimates(pointwise[, c(1L, 3L, 4L), drop = FALSE])
+  result <- structure(c(list(estimates = estimates, pointwise = pointwise,
+    diagnostics = list(pareto_k = pointwise[, 5L], n_eff = out$n_eff[index], r_eff = out$r_eff[index]),
+    psis_object = NULL), stats::setNames(as.list(estimates),
+      c("elpd_loo", "p_loo", "looic", "se_elpd_loo", "se_p_loo", "se_looic"))),
+    dims = c(nrow(ll), length(index)), class = c("psis_loo", "importance_sampling_loo", "loo"))
+  if (nrow(ll) <= 20L)
+    warning("Not enough tail samples to fit the generalized Pareto distribution.", call. = FALSE)
+  else if (any(is.infinite(out$pointwise[, 5L])))
+    warning("Can't fit generalized Pareto distribution because all tail values are the same.", call. = FALSE)
+  if (length(loo::pareto_k_ids(result)))
+    warning("Some Pareto k diagnostic values are too high. See help('pareto-k-diagnostic') for details.", call. = FALSE)
+  result
+}
+
+.assessment_waic <- function(moments, draws, index = seq_len(nrow(moments))) {
+  p <- moments[index, "variance"]
+  elpd <- moments[index, "log_mean_exp"] - p
+  pointwise <- cbind(elpd_waic = elpd, p_waic = p, waic = -2 * elpd)
+  estimates <- .assessment_estimates(pointwise)
+  bad <- sum(p > .4)
+  if (bad) warning(sprintf("\n%d (%.1f%%) p_waic estimates greater than 0.4. We recommend trying loo instead.",
+                           bad, 100 * bad / length(p)), call. = FALSE)
+  structure(c(list(estimates = estimates, pointwise = pointwise),
+    stats::setNames(as.list(estimates), c("elpd_waic", "p_waic", "waic", "se_elpd_waic", "se_p_waic", "se_waic"))),
+    dims = c(draws, length(index)), class = c("waic", "loo"))
+}
+
+.assessment_refit_model <- function(x, data, training) {
+  plan <- .assessment_plan(x, data, training, integrate = FALSE)
+  pointer <- cpp_assessment_mask(x$model, lapply(x$likelihoods, `[[`, "pointer"), plan)
+  graph <- x$model
+  active <- sort(unique(data$.factor[training]))
+  if (!length(active)) stop("A holdout split must leave training observations")
+  for (f in seq_along(graph$factors)) {
+    graph$factors[[f]]$evaluator <- 1L
+    graph$factors[[f]]$data_index <- f
+  }
+  graph$factors <- graph$factors[active]
+  graph$fixed <- lapply(graph$fixed, function(b) { b$design <- b$design[active]; b })
+  graph$random <- lapply(graph$random, function(t) {
+    t$design <- t$design[active]; t$membership <- t$membership[active]; t
+  })
+  if (nrow(graph$design_data)) graph$design_data <- graph$design_data[active, , drop = FALSE]
+  if (nrow(graph$linear_offset)) graph$linear_offset <- graph$linear_offset[active, , drop = FALSE]
+  structure(list(graph = graph, likelihoods = list(native_likelihood(pointer))), class = "byom_model")
+}
+
+.assessment_refit_settings <- function(x, options, cores) {
+  settings <- utils::modifyList(x$sampling, options)
+  if (is.null(settings$iterations)) stop("Supply refit sampling settings for a fit created without them")
+  settings[c("checkpoint", "checkpoint_every", "resume", "store_predictors")] <- NULL
+  settings$progress <- FALSE
+  settings$cores <- cores
+  unknown <- setdiff(names(settings), names(formals(sample_mcmc)))
+  if (length(unknown)) stop("Unknown refit arguments: ", paste(unknown, collapse = ", "))
+  if (is.null(settings$population_sweeps)) settings$population_sweeps <- -1L
+  settings
+}
+
+.assessment_refits <- function(x, data, training, settings, seeds) {
+  models <- lapply(training, function(rows) .assessment_refit_model(x, data, rows))
+  fitted <- cpp_sample_refits(lapply(models, `[[`, "graph"),
+    lapply(models, function(m) lapply(m$likelihoods, `[[`, "pointer")), settings, seeds)
+  lapply(seq_along(fitted), function(i) {
+    fit <- fitted[[i]]
+    fit$model <- models[[i]]$graph
+    fit$likelihoods <- models[[i]]$likelihoods
+    fit$sampling <- settings
+    class(fit) <- "byom_fit"
+    fit
+  })
+}
+
+.assessment_refit_diagnostics <- function(x) {
+  shape <- dim(x$draws$fixed)
+  values <- if (shape[1L] >= 2L && shape[2L] >= 6L) diagnostics(x) else
+    lapply(x$draws[c("fixed", "effects", "covariance", "log_likelihood")],
+           function(a) list(rhat = NA_real_, bulk_ess = NA_real_))
+  data.frame(family = names(values),
+    max_rhat = vapply(values, function(z) if (length(z$rhat)) max(z$rhat) else NA_real_, numeric(1)),
+    min_bulk_ess = vapply(values, function(z) if (length(z$bulk_ess)) min(z$bulk_ess) else NA_real_, numeric(1)))
+}
+
+#' @export
+assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
+    score = c("joint", "observation"), integration_draws = 2048L,
+    cores = 1L, seed = 20261018, refit = list(), reloo = FALSE, horizon = 1L, initial = NULL,
+    model = NULL, bridge = NULL, repetitions = 1L, ...) {
+  method <- match.arg(method, .assessment_methods, several.ok = TRUE)
+  score <- match.arg(score)
+  if (length(list(...))) stop("Unused assessment arguments")
+  evidence <- "evidence" %in% method
+  if (is.null(holdout)) holdout <- if (evidence) "all" else "observation"
+  if (evidence) {
+    if (length(method) != 1L || !identical(holdout, "all") || score != "joint")
+      stop("Evidence must be assessed separately with holdout = 'all' and score = 'joint'")
+    if (!missing(folds) || !missing(integration_draws) || length(refit) || reloo ||
+        !missing(horizon) || !is.null(initial))
+      stop("Evidence does not use folds, random-effect integration, refits, reloo or forecast settings")
+    if (!is.null(bridge) && !missing(repetitions)) stop("repetitions does not apply to a cached bridge")
+  } else {
+    if (identical(holdout, "all")) stop("holdout = 'all' is only available for evidence")
+    if (!is.null(bridge) || !missing(repetitions)) stop("bridge and repetitions require method = 'evidence'")
+  }
+  if (!is.null(model)) {
+    if (!inherits(model, "byom_model") || !identical(model$graph, x$model))
+      stop("model must be the original fitted BYOM model")
+    x$likelihoods <- model$likelihoods
+  }
+  if (length(cores) != 1L || !is.finite(cores) || cores < 1 || cores != floor(cores) ||
+      length(integration_draws) != 1L || !is.finite(integration_draws) || integration_draws < 2 || integration_draws != floor(integration_draws) ||
+      length(seed) != 1L || !is.finite(seed) || seed < 0 || seed != floor(seed) || seed > 2^53 - 1)
+    stop("cores and integration_draws must be positive integers (at least two integration draws); seed must be a nonnegative integer")
+  start <- proc.time()[[3L]]
+  data <- .assessment_observations(x)
+  target <- .assessment_target(holdout, data)
+  if (evidence) {
+    cached <- !is.null(bridge)
+    bridge <- if (cached) .bridge_check(bridge, x) else
+      bridge_sampling(x, cores = cores, repetitions = repetitions, seed = seed)
+    logml <- mean(bridge$logml)
+    estimates <- rbind(evidence = c(elpd = NA_real_, ic = -2 * logml, p = NA_real_,
+                                    log_evidence = logml, mcse_ic = 2 * mean(bridge$mcse)))
+    cost <- bridge$cost
+    if (cached) cost[] <- lapply(cost, function(value) 0 * value)
+    return(structure(list(estimates = estimates, pointwise = data.frame(evidence = logml),
+      units = data.frame(.unit = 1L, .observations = nrow(data)), observations = data,
+      groups = list(seq_len(nrow(data))), target = target, score = score,
+      results = list(bridge = bridge), integration = list(), cost = cost, fit = x,
+      wall_seconds = proc.time()[[3L]] - start), class = "byom_assessment"))
+  }
+  if ((!length(target$variables) || score == "observation") && any(data$.opaque))
+    stop("Observation scoring requires observation metadata and a native pointwise callback")
+  if (target$crossed && !identical(method, "kfold"))
+    stop("Holding out new levels on multiple crossed axes requires method = 'kfold'")
+  if (any(method %in% c("kfold", "lfo")) && length(method) > 1L)
+    stop("Request refitted cross-validation separately from full-posterior criteria")
+  ordered <- data$.factor %in% attr(data, "ordered_factors")
+  if (any(ordered) && any(vapply(split(target$key[ordered], data$.factor[ordered]),
+                                function(keys) length(unique(keys)) != 1L, logical(1))))
+    stop(if (identical(method, "lfo"))
+      "LFO grouping must keep each response-dependent likelihood sequence intact" else
+      "Response-dependent histories require complete-sequence holdouts or method = 'lfo'")
+  groups <- unname(split(seq_len(nrow(data)), target$key))
+  packed <- .assessment_draws(x)
+  cost <- as.list(stats::setNames(rep(0, 6L), c("factor_rows", "observation_rows",
+    "physical_callbacks", "logical_factor_calls", "same_factor_grouped_rows", "callback_seconds")))
+  add_cost <- function(used) {
+    for (name in names(cost)) cost[[name]] <<- cost[[name]] + used[[name]]
+  }
+  refitted <- any(method %in% c("kfold", "lfo"))
+  if (refitted) refit <- .assessment_refit_settings(x, refit, cores)
+  integration <- list()
+  estimates <- list()
+  pointwise <- list()
+  results <- list()
+  fold_id <- NULL
+  if (!refitted) {
+    if (score == "observation" && length(target$variables))
+      stop("Observation scores with group holdouts require method = 'kfold'")
+    scoring_groups <- groups
+    score_index <- seq_along(groups)
+    if (!length(target$variables)) {
+      # Compressed duplicates share scores, but remain separate holdout units.
+      key <- .assessment_key(data, c(".factor", ".observation"))
+      first <- which(!duplicated(key))
+      score_index <- match(key, key[first])
+      scoring_groups <- groups[first]
+    }
+    plans <- lapply(scoring_groups, function(i) .assessment_plan(x, data, i))
+    anchor <- if (any(method %in% c("dic", "bpic_approx"))) matrix(colMeans(packed), 1L) else NULL
+    cached <- vapply(plans, function(p) !nrow(p$levels) &&
+      all(vapply(p$parts, `[[`, logical(1), "full")), logical(1))
+    if (is.null(x$draws$log_likelihood)) cached[] <- FALSE
+    evaluated <- list()
+    if (any(cached)) {
+      evaluated$log_likelihood <- matrix(0, nrow(packed) + !is.null(anchor), length(plans))
+      cache <- matrix(x$draws$log_likelihood, nrow(packed))
+      for (i in which(cached)) {
+        factors <- vapply(plans[[i]]$parts, `[[`, integer(1), "factor")
+        evaluated$log_likelihood[seq_len(nrow(packed)), i] <- rowSums(cache[, factors, drop = FALSE])
+      }
+      if (!is.null(anchor)) {
+        value <- .assessment_call(x, anchor, plans[cached], packed[1:2, , drop = FALSE],
+                                  integration_draws, seed, cores)
+        evaluated$log_likelihood[nrow(packed) + 1L, cached] <- value$log_likelihood
+        add_cost(value$cost)
+      }
+    }
+    if (any(!cached)) {
+      value <- .assessment_call(x, rbind(packed, anchor), plans[!cached], packed,
+                                integration_draws, seed, cores)
+      if (!any(cached)) evaluated <- value else {
+        evaluated$log_likelihood[, !cached] <- value$log_likelihood
+        for (name in c("integration_mcse", "integration_ess")) if (ncol(value[[name]])) {
+          evaluated[[name]] <- matrix(0, nrow(evaluated$log_likelihood), length(plans))
+          evaluated[[name]][, !cached] <- value[[name]]
+        }
+      }
+      add_cost(value$cost)
+    }
+    ll <- evaluated$log_likelihood
+    if ("loo" %in% method && !is.null(anchor)) ll <- ll[seq_len(nrow(packed)), , drop = FALSE]
+    integration <- Filter(function(v) !is.null(v) && ncol(v) > 0L, evaluated[c("integration_mcse", "integration_ess")])
+    if (any(method %in% c("waic", "dic", "bpic_approx")))
+      moments <- cpp_assessment_moments(evaluated$log_likelihood, nrow(packed), "waic" %in% method, cores)
+    if ("loo" %in% method) {
+      results$loo <- .assessment_loo(ll, dim(x$draws$fixed)[1L], cores, score_index)
+      if (reloo) {
+        flagged <- loo::pareto_k_ids(results$loo)
+        if (length(flagged)) refit <- .assessment_refit_settings(x, refit, cores)
+        for (i in flagged) {
+          training <- list(setdiff(seq_len(nrow(data)), groups[[i]]))
+          fitted <- .assessment_refits(x, data, training, refit, seed + i)[[1L]]
+          results$refits[[as.character(i)]] <- .assessment_refit_diagnostics(fitted)
+          add_cost(fitted$cost)
+          corrected <- .assessment_call(x, .assessment_draws(fitted), plans[score_index[i]], packed,
+                                        integration_draws, seed + i, cores)
+          add_cost(corrected$cost)
+          value <- .log_mean_exp(corrected$log_likelihood[, 1L])
+          result <- results$loo$pointwise
+          result[i, "elpd_loo"] <- value
+          result[i, "p_loo"] <- .log_mean_exp(ll[, score_index[i]]) - value
+          result[i, "looic"] <- -2 * value
+          result[i, "mcse_elpd_loo"] <- NA_real_
+          results$loo$pointwise <- result
+          results$loo$diagnostics$pareto_k[i] <- 0
+          results$loo$diagnostics$n_eff[i] <- NA_real_
+          integration[[paste0("refit_", i)]] <- corrected[c("integration_mcse", "integration_ess")]
+        }
+        if (length(flagged)) {
+          for (name in c("elpd_loo", "p_loo", "looic")) {
+            values <- results$loo$pointwise[, name]
+            results$loo$estimates[name, ] <- c(sum(values), sqrt(length(values) * stats::var(values)))
+          }
+          results$reloo <- flagged
+        }
+      }
+      pointwise$loo <- results$loo$pointwise[, "elpd_loo"]
+      estimates$loo <- c(elpd = sum(pointwise$loo), ic = -2 * sum(pointwise$loo),
+                        p = results$loo$estimates["p_loo", "Estimate"])
+    }
+    if ("waic" %in% method) {
+      results$waic <- .assessment_waic(moments, nrow(packed), score_index)
+      pointwise$waic <- results$waic$pointwise[, "elpd_waic"]
+      estimates$waic <- c(elpd = sum(pointwise$waic), ic = -2 * sum(pointwise$waic),
+                         p = results$waic$estimates["p_waic", "Estimate"])
+    }
+    if (!is.null(anchor)) {
+      mean_deviance <- -2 * moments[score_index, "mean"]
+      anchor_deviance <- -2 * moments[score_index, "at_mean"]
+      effective <- mean_deviance - anchor_deviance
+      if ("dic" %in% method) {
+        pointwise$dic <- -(mean_deviance + effective) / 2
+        estimates$dic <- c(elpd = NA_real_, ic = -2 * sum(pointwise$dic), p = sum(effective))
+      }
+      if ("bpic_approx" %in% method) {
+        pointwise$bpic_approx <- -(mean_deviance + 2 * effective) / 2
+        estimates$bpic_approx <- c(elpd = NA_real_, ic = -2 * sum(pointwise$bpic_approx), p = sum(effective))
+      }
+      results$deviance <- data.frame(mean = mean_deviance, at_mean = anchor_deviance, p = effective)
+    }
+  } else {
+    splits <- .assessment_splits(data, target, method, folds, horizon, initial, seed)
+    groups <- list()
+    scores <- numeric()
+    fold_id <- integer()
+    # Bound live sampler states and draws independently of the number of folds.
+    batches <- split(seq_along(splits), ceiling(seq_along(splits) / min(2L, cores)))
+    for (batch in batches) {
+      fits <- .assessment_refits(x, data, lapply(splits[batch], `[[`, "train"), refit, seed + batch)
+      for (position in seq_along(batch)) {
+        k <- batch[position]
+        fold <- splits[[k]]
+        fitted <- fits[[position]]
+        results$refits[[as.character(k)]] <- .assessment_refit_diagnostics(fitted)
+        add_cost(fitted$cost)
+        test <- if (score == "observation") as.list(fold$test) else
+          unname(split(fold$test, target$key[fold$test], drop = TRUE))
+        plan_rows <- test
+        if (method == "lfo" && score == "observation") {
+          sequences <- split(fold$test, target$key[fold$test], drop = TRUE)
+          for (sequence in sequences) for (j in seq_along(sequence))
+            plan_rows[[match(sequence[j], fold$test)]] <- sequence[seq_len(j)]
+        }
+        seen <- lapply(x$model$random, function(t) unique(t$membership[data$.factor[fold$train]]))
+        plans <- lapply(plan_rows, function(i) .assessment_plan(x, data, i, seen))
+        evaluated <- .assessment_call(x, .assessment_draws(fitted), plans, packed,
+                                      integration_draws, seed + k, cores)
+        add_cost(evaluated$cost)
+        values <- apply(evaluated$log_likelihood, 2L, .log_mean_exp)
+        if (method == "lfo" && score == "observation") for (sequence in sequences) {
+          indices <- match(sequence, fold$test)
+          values[indices] <- diff(c(0, values[indices]))
+        }
+        scores <- c(scores, values)
+        integration[[k]] <- evaluated[c("integration_mcse", "integration_ess")]
+        groups <- c(groups, test)
+        fold_id <- c(fold_id, rep(k, length(test)))
+        fits[position] <- list(NULL)
+        rm(fitted, evaluated)
+      }
+    }
+    pointwise[[method]] <- scores
+    estimates[[method]] <- c(elpd = sum(scores), ic = -2 * sum(scores), p = NA_real_)
+    results$folds <- splits
+  }
+  units <- .assessment_units(data, groups)
+  if (!is.null(fold_id)) units$.fold <- fold_id
+  cost$mean_rows_per_same_factor_call <- if (cost$logical_factor_calls) cost$factor_rows / cost$logical_factor_calls else 0
+  cost$grouped_row_fraction <- if (cost$factor_rows) cost$same_factor_grouped_rows / cost$factor_rows else 0
+  structure(list(estimates = do.call(rbind, estimates), pointwise = as.data.frame(pointwise),
+    units = units, observations = data, groups = groups, target = target, score = score,
+    results = results, integration = integration, cost = cost, fit = x,
+    wall_seconds = proc.time()[[3L]] - start), class = "byom_assessment")
+}
+
+.assessment_splits <- function(data, target, method, folds, horizon, initial, seed) {
+  n <- nrow(data)
+  if (method == "lfo") {
+    if (length(target$variables) != 1L) stop("LFO needs one sequence grouping column in holdout")
+    if (length(horizon) != 1L || !is.finite(horizon) || horizon < 1 || horizon != as.integer(horizon))
+      stop("horizon must be a positive integer")
+    sequences <- unname(split(seq_len(n), target$key))
+    if (is.null(initial)) initial <- max(1L, floor(min(lengths(sequences)) / 2L))
+    maximum <- max(lengths(sequences))
+    if (length(initial) != 1L || !is.finite(initial) || initial < 1 || initial != as.integer(initial) || initial >= maximum)
+      stop("initial must be a positive integer leaving future observations")
+    return(lapply(seq.int(initial, maximum - 1L, by = horizon), function(end) {
+      list(train = unlist(lapply(sequences, head, end), use.names = FALSE),
+           test = unlist(lapply(sequences, function(i)
+             if (length(i) > end) i[seq.int(end + 1L, min(length(i), end + horizon))] else integer()), use.names = FALSE))
+    }))
+  }
+  set.seed(seed)
+  if (target$crossed) {
+    if (length(folds) != 1L || folds < 2 || folds != as.integer(folds)) stop("Crossed folds must be an integer >= 2")
+    assignment <- lapply(data[target$variables], function(v) {
+      levels <- unique(v)
+      if (length(levels) < folds) stop("Each crossed grouping axis needs at least folds distinct levels")
+      sample(rep(seq_len(folds), length.out = length(levels)))[match(v, levels)]
+    })
+    grid <- expand.grid(rep(list(seq_len(folds)), length(assignment)))
+    return(Filter(function(x) length(x$test) > 0L, lapply(seq_len(nrow(grid)), function(k) {
+      held <- Map(function(a, b) a == b, assignment, as.list(grid[k, ]))
+      list(train = which(!Reduce(`|`, held)), test = which(Reduce(`&`, held)))
+    })))
+  }
+  ids <- match(target$key, unique(target$key))
+  if (length(folds) == 1L) {
+    if (folds < 2 || folds > max(ids) || folds != as.integer(folds)) stop("folds must be between two and the number of holdout units")
+    assignment <- sample(rep(seq_len(folds), length.out = max(ids)))[ids]
+  } else {
+    if (length(folds) != n || anyNA(folds)) stop("Custom folds must assign every observation")
+    assignment <- folds
+    if (any(vapply(split(assignment, ids), function(z) length(unique(z)) > 1L, logical(1))))
+      stop("A holdout unit cannot span folds")
+  }
+  lapply(unique(assignment), function(k) list(train = which(assignment != k), test = which(assignment == k)))
+}
+
+#' @export
+summary.byom_assessment <- function(object, ...) {
+  out <- as.data.frame(object$estimates)
+  if (identical(rownames(out), "evidence")) {
+    out <- out[c("ic", "log_evidence", "mcse_ic")]
+    out$units <- 1L
+    return(out)
+  }
+  out$se_elpd <- vapply(rownames(out), function(method) {
+    if (method %in% c("dic", "bpic_approx")) return(NA_real_)
+    .comparison_se(object$pointwise[[method]], object$units,
+      object$target$variables, rep(1, nrow(object$units)))
+  }, numeric(1))
+  out$units <- nrow(object$units)
+  out
+}
+
+#' @export
+print.byom_assessment <- function(x, ...) {
+  cat("BYOM assessment, holdout ", x$target$label, ", ", x$score, " score\n", sep = "")
+  print(summary(x))
+  if (!is.null(x$results$loo)) print(loo::pareto_k_table(x$results$loo))
+  if (length(x$results$reloo)) cat(length(x$results$reloo), "LOO units evaluated by refitting\n")
+  errors <- unlist(c(list(x$integration$integration_mcse),
+                    lapply(Filter(is.list, x$integration), `[[`, "integration_mcse")))
+  if (length(errors) && any(errors > 0))
+    cat("Maximum integration log MCSE:", format(max(errors), digits = 3), "\n")
+  cat(format(x$cost$factor_rows, big.mark = ","), "added likelihood rows;",
+      format(x$wall_seconds, digits = 3), "seconds\n")
+  invisible(x)
+}
+
+#' @export
+plot.byom_assessment <- function(x, method = names(x$pointwise)[1L], ...) {
+  if (!method %in% names(x$pointwise)) stop("Criterion is absent from this assessment")
+  if (method == "loo") return(plot(x$results$loo, ...))
+  if (method == "evidence") return(graphics::plot(1L, x$estimates["evidence", "ic"],
+      xlab = "Dataset", ylab = "-2 log evidence", ...))
+  graphics::plot(seq_len(nrow(x$units)), x$pointwise[[method]], xlab = "Scoring unit",
+                 ylab = paste(method, "contribution"), ...)
+}

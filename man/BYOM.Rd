@@ -21,17 +21,19 @@ byom_graph(response_names, factors, fixed = list(), random = list(),
   offset = 0, multiplier = 1)
 design_matrix(formula, data, contrasts = list())
 normal_likelihood(y, sd = 1)
-native_likelihood(pointer)
+native_likelihood(pointer, observations = NULL)
 sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   seed = 20260812, population_sweeps = NULL,
   adapt = 1000L, refit_every = 125L, store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
   collapsed_every = 1L, hierarchy_sweeps = 4L,
-  transport_every = 2L, transport_acceptance = 0.65)
+  transport_every = 2L, transport_acceptance = 0.65, early_stop = TRUE)
 diagnostics(x)
 }
 \arguments{
+\item{observations}{Optional original observation metadata for assessment. Columns \code{.factor} and \code{.observation} give the provider data index and unweighted pointwise column. Compressed duplicates repeat these indices. Additional columns retain grouping labels; \code{.response} columns identify observed outcomes. Set attribute \code{ordered = TRUE} for response-dependent histories contained within each factor.}
+
 \item{collapsed_every}{Positive integer interval between collapsed random-effect
 sweeps. Each replaces the conditional sweep when due; the default is every sweep.
 Intervening conditional sweeps can update levels in parallel.}
@@ -74,16 +76,20 @@ A single grouping column is inferred.}
 \item{pointer}{Owning external pointer to a compiled byom::Likelihood callback.}
 \item{model}{A compiled byom_model object.}
 \item{iterations}{Total retained horizon per chain, including existing draws on resume.}
-\item{chains, warmup}{Chain count and discarded warmup sweeps. Models with random
-effects require at least eight warmup sweeps.}
+\item{chains, warmup}{Chain count and upper bound on discarded warmup sweeps.
+Models with random effects require at least eight warmup sweeps.}
 \item{cores}{Maximum threads in the shared native pool, used across chains,
 candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{population_sweeps}{Construction sweeps; NULL uses empirical geometry stability, zero skips population construction.}
-\item{adapt}{Nonnegative number of discarded adaptation sweeps after warmup.
+\item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
 These use full-block mapped slice and refine guides and tuning. Fixed-only models
 skip this phase. All learning ends before retained sampling.}
+\item{early_stop}{End warmup or adaptation early when two successive learning
+windows meet the phase's readiness criterion. Checks reuse stored coefficient
+states and spend no likelihood evaluations. FALSE uses the specified phase
+lengths. Actual lengths and readiness history are returned in \code{learning}.}
 \item{refit_every}{Nonnegative map-refit interval during adaptation. Zero keeps
 the map fitted at the end of warmup. Refits occur before, but not at, the final
 adaptation boundary.}
@@ -125,7 +131,9 @@ C++ mapping extensions support ordered premap,
 pretransform and posttransform operations; no EMC2 dependency is required.}
 \value{Model constructors return a byom_model. design_matrix returns a list with
 matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,
-costs and adaptation diagnostics. Draw arrays place chain and iteration first.
+costs and adaptation diagnostics. \code{fixed_frequency} gives the learned
+fraction of scheduled opportunities used by each fixed population-mean proposal.
+It is frozen after warmup and adaptation. Draw arrays place chain and iteration first.
 Use \code{\link{draws}} for parameter selections and ordinary covariance matrices.
 diagnostics returns rank-normalized split Rhat and bulk effective sample sizes.}
 \examples{

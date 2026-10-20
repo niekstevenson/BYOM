@@ -43,7 +43,8 @@ double correlation(const SignedLogValue& covariance, const SignedLogValue& first
 std::vector<Mat> coefficient_values(const Model& model, DrawSelection selection,
                                     const Vec& fixed, const Vec& other) {
     std::vector<Mat> out;
-    if (selection == DrawSelection::Mean) {
+    if (selection == DrawSelection::Mean ||
+        (selection == DrawSelection::Individual && model.terms.empty())) {
         out.push_back(fixed.transpose());
         return out;
     }

@@ -11,6 +11,64 @@ Rcpp::Rostream<true>&  Rcpp::Rcout = Rcpp::Rcpp_cout_get();
 Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
+// cpp_assessment_scores
+Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers, Rcpp::NumericMatrix draws, Rcpp::NumericMatrix reference, Rcpp::List plans, int integration_draws, double seed, int cores);
+RcppExport SEXP _BYOM_cpp_assessment_scores(SEXP graphSEXP, SEXP pointersSEXP, SEXP drawsSEXP, SEXP referenceSEXP, SEXP plansSEXP, SEXP integration_drawsSEXP, SEXP seedSEXP, SEXP coresSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type pointers(pointersSEXP);
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type draws(drawsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type reference(referenceSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type plans(plansSEXP);
+    Rcpp::traits::input_parameter< int >::type integration_draws(integration_drawsSEXP);
+    Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< int >::type cores(coresSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_assessment_scores(graph, pointers, draws, reference, plans, integration_draws, seed, cores));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_assessment_mask
+SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan);
+RcppExport SEXP _BYOM_cpp_assessment_mask(SEXP graphSEXP, SEXP pointersSEXP, SEXP planSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type pointers(pointersSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type plan(planSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_assessment_mask(graph, pointers, plan));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_loo
+Rcpp::List cpp_loo(Rcpp::NumericMatrix log_likelihood, int chains, int cores);
+RcppExport SEXP _BYOM_cpp_loo(SEXP log_likelihoodSEXP, SEXP chainsSEXP, SEXP coresSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type log_likelihood(log_likelihoodSEXP);
+    Rcpp::traits::input_parameter< int >::type chains(chainsSEXP);
+    Rcpp::traits::input_parameter< int >::type cores(coresSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_loo(log_likelihood, chains, cores));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_assessment_moments
+Rcpp::NumericMatrix cpp_assessment_moments(Rcpp::NumericMatrix log_likelihood, int draws, bool waic, int cores);
+RcppExport SEXP _BYOM_cpp_assessment_moments(SEXP log_likelihoodSEXP, SEXP drawsSEXP, SEXP waicSEXP, SEXP coresSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type log_likelihood(log_likelihoodSEXP);
+    Rcpp::traits::input_parameter< int >::type draws(drawsSEXP);
+    Rcpp::traits::input_parameter< bool >::type waic(waicSEXP);
+    Rcpp::traits::input_parameter< int >::type cores(coresSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_assessment_moments(log_likelihood, draws, waic, cores));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_compile_formula
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data, Rcpp::IntegerVector observations, Rcpp::List options, std::string target_id);
 RcppExport SEXP _BYOM_cpp_compile_formula(SEXP formulasSEXP, SEXP dataSEXP, SEXP observationsSEXP, SEXP optionsSEXP, SEXP target_idSEXP) {
@@ -71,6 +129,20 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< Rcpp::List >::type likelihoods(likelihoodsSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type options(optionsSEXP);
     rcpp_result_gen = Rcpp::wrap(cpp_sample(graph, likelihoods, options));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_sample_refits
+Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods, Rcpp::List options, Rcpp::NumericVector seeds);
+RcppExport SEXP _BYOM_cpp_sample_refits(SEXP graphsSEXP, SEXP likelihoodsSEXP, SEXP optionsSEXP, SEXP seedsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graphs(graphsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type likelihoods(likelihoodsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type options(optionsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type seeds(seedsSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_sample_refits(graphs, likelihoods, options, seeds));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -177,8 +249,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_draws
-SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula);
-RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP) {
+SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula, SEXP mapping, SEXP coefficients);
+RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP, SEXP mappingSEXP, SEXP coefficientsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -187,30 +259,39 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type selection(selectionSEXP);
     Rcpp::traits::input_parameter< std::string >::type scale(scaleSEXP);
     Rcpp::traits::input_parameter< SEXP >::type formula(formulaSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_draws(graph, draws, selection, scale, formula));
+    Rcpp::traits::input_parameter< SEXP >::type mapping(mappingSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type coefficients(coefficientsSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_draws(graph, draws, selection, scale, formula, mapping, coefficients));
     return rcpp_result_gen;
 END_RCPP
 }
 // cpp_new_effects
-Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covariance, double seed);
-RcppExport SEXP _BYOM_cpp_new_effects(SEXP graphSEXP, SEXP covarianceSEXP, SEXP seedSEXP) {
+Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covariance, Rcpp::Nullable<Rcpp::NumericVector> effects, Rcpp::IntegerVector selected, double seed);
+RcppExport SEXP _BYOM_cpp_new_effects(SEXP graphSEXP, SEXP covarianceSEXP, SEXP effectsSEXP, SEXP selectedSEXP, SEXP seedSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
     Rcpp::traits::input_parameter< Rcpp::NumericVector >::type covariance(covarianceSEXP);
+    Rcpp::traits::input_parameter< Rcpp::Nullable<Rcpp::NumericVector> >::type effects(effectsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::IntegerVector >::type selected(selectedSEXP);
     Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_new_effects(graph, covariance, seed));
+    rcpp_result_gen = Rcpp::wrap(cpp_new_effects(graph, covariance, effects, selected, seed));
     return rcpp_result_gen;
 END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
+    {"_BYOM_cpp_assessment_scores", (DL_FUNC) &_BYOM_cpp_assessment_scores, 8},
+    {"_BYOM_cpp_assessment_mask", (DL_FUNC) &_BYOM_cpp_assessment_mask, 3},
+    {"_BYOM_cpp_loo", (DL_FUNC) &_BYOM_cpp_loo, 3},
+    {"_BYOM_cpp_assessment_moments", (DL_FUNC) &_BYOM_cpp_assessment_moments, 4},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
     {"_BYOM_cpp_normal_likelihood", (DL_FUNC) &_BYOM_cpp_normal_likelihood, 2},
     {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 1},
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
+    {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 4},
     {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 6},
     {"_BYOM_cpp_parameter_designs", (DL_FUNC) &_BYOM_cpp_parameter_designs, 2},
     {"_BYOM_cpp_coefficient_model", (DL_FUNC) &_BYOM_cpp_coefficient_model, 11},
@@ -218,8 +299,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},
     {"_BYOM_cpp_hypothesis_normal", (DL_FUNC) &_BYOM_cpp_hypothesis_normal, 5},
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
-    {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 5},
-    {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 3},
+    {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 7},
+    {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {NULL, NULL, 0}
 };
 

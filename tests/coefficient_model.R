@@ -34,4 +34,13 @@ stopifnot(identical(names(flat), "composite"),
           max(abs(flat[[1]] - cbind(D * composite[, 1], adjustment = 1))) == 0,
           is.null(attr(flat[[1]], "parameter_design")))
 stopifnot(identical(unname(design_matrix(~ 1, d[FALSE])$matrix), matrix(1, nrow(d), 1)))
+single <- coefficient_model(list(location = D, zero = zero), d,
+                            constants = c(log_zero = -Inf), links = "exp")
+p <- sample_prior(single, 2, seed = 31)
+p$draws$fixed[] <- c(.2, .2, -.1, -.1)
+stopifnot(length(single$graph$random) == 0L, length(single$graph$factors) == 1L,
+          identical(draws(p, "individual", "coefficient"), draws(p, "mean", "coefficient")),
+          max(abs(draws(p)[1, 1, , 1] - exp(.2 - .1 * d$condition))) < 1e-13,
+          all(draws(p)[, , , 2] == 0),
+          max(abs(as.numeric(coefficient_draws(p)) - as.numeric(p$draws$fixed))) < 1e-13)
 cat("coefficient-model construction, mapped reporting and linear design composition passed\n")

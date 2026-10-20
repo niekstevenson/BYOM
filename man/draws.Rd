@@ -15,7 +15,7 @@ sample_prior(model, iterations = 1000L, seed = 20260812, effects = TRUE)
 \item{selection}{Individual parameters, or a population mean, variance, covariance
 or correlation conditional on each joint population draw.}
 \item{scale}{Natural applies the links, offsets and multipliers declared in the
-model; linear returns Gaussian predictors; coefficient returns the model's
+model; linear returns parameters before the final link; coefficient returns the model's
 fixed coefficients or separate random-term quantities.}
 \item{formula}{Optional one-sided reporting formula on existing model rows.
 For example, \code{~ A} retains A, \code{~ A * B} retains A and B, and \code{~ 1}
@@ -38,9 +38,14 @@ Individual selections require the level effects.}
 \details{
 On the coefficient scale, mean returns fixed coefficients beta, individual
 returns random deviations by term and level, and variance/covariance/correlation
-return each random term's population covariance quantities. Covariance matrices
-are ordinary Sigma, not packed sampler coordinates. On linear and natural
+return each random term's population covariance quantities as ordinary Sigma,
+not packed sampler coordinates. Without random effects, individual returns the
+fixed coefficients directly and there are no population covariance matrices.
+On linear and natural
 scales, individual parameters include fixed and all present random effects.
+When a native mapping factory is supplied, individual extraction executes its
+operations on the original observation rows before formula averaging. Natural
+outputs include posttransform operations; linear outputs stop before the link.
 Population selections instead integrate all present Gaussian random terms;
 they measure population heterogeneity, not posterior uncertainty in the means.
 

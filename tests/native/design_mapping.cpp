@@ -232,15 +232,23 @@ int main() {
     learning.phase = MappingPhase::Premap;
     learning.inputs = {"coef:b", "rate", "reward"};
     learning.outputs = {"coef:b"};
-    learning.apply = [](const Mat &inputs, Eigen::Ref<Mat> outputs, MappingScratch &scratch) {
-        // A stale cache would change the next candidate's trajectory.
-        check(scratch.matrices.empty());
+    learning.prepare = [] { return std::make_shared<Mat>(3, 1); };
+    learning.reset = [](void* state) { static_cast<Mat*>(state)->setZero(); };
+    learning.step = [](const Mat& in, Eigen::Ref<Mat> out, void* state, int) {
+        out(0,0) = in(0,0) + (*static_cast<Mat*>(state))(0,0);
+    };
+    learning.advance = [](const Mat& in, void* state, int) {
+        double& q = (*static_cast<Mat*>(state))(0,0);
+        q += in(0,1)*(in(0,2)-q);
+    };
+    learning.apply = [](const Mat &inputs, Eigen::Ref<Mat> outputs, void *scratch) {
+        // Candidate evaluation must not retain the preceding trajectory.
         double q = 0;
         for (int row = 0; row < inputs.rows(); ++row) {
             outputs(row, 0) = inputs(row, 0) + q;
             q += inputs(row, 1) * (inputs(row, 2) - q);
         }
-        scratch.matrices["trajectory"] = outputs;
+        *static_cast<Mat*>(scratch) = outputs;
     };
     plan.operations.push_back(learning);
     Mat mapping(3, 2);
@@ -251,7 +259,8 @@ int main() {
     pretransform.phase = MappingPhase::Pretransform;
     pretransform.inputs = {"eta:v", "coef:w"};
     pretransform.outputs = {"eta:v"};
-    pretransform.apply = [](const Mat &in, Eigen::Ref<Mat> out, MappingScratch &) {
+    pretransform.rowwise = true;
+    pretransform.apply = [](const Mat &in, Eigen::Ref<Mat> out, void *) {
         out.col(0) = in.col(0) + in.col(1);
     };
     plan.operations.push_back(pretransform);
@@ -277,6 +286,25 @@ int main() {
     check(std::abs(first(2, 0) - (std::exp(9.5) + 2)) < 1e-10);
     check((first.col(1).array() == coefficients[0]).all());
     check((first.col(2) - plan.data.col(0)).norm() == 0);
+    MappingCursor cursor;
+    plan.prepare(cursor);
+    Mat incremental(first.rows(), first.cols());
+    for (int r = 0; r < plan.rows; ++r) {
+        plan.evaluate_row(coefficients, cursor, r, incremental.middleRows(r,1));
+        plan.advance_row(coefficients, cursor, r);
+    }
+    check((first-incremental).norm() == 0);
+    plan.reset(cursor);
+    for (int r = 0; r < plan.rows; ++r) {
+        plan.evaluate_row(coefficients, cursor, r, incremental.middleRows(r,1));
+        // Feedback arrives after prediction, before updating the state.
+        cursor.data(r,0) = 1-plan.data(r,0);
+        plan.advance_row(coefficients, cursor, r);
+    }
+    MappingPlan changed = plan;
+    changed.data.col(0) = Vec::Ones(plan.rows)-plan.data.col(0);
+    changed.compile();
+    check((changed.evaluate(coefficients).col(0)-incremental.col(0)).norm() == 0);
     Mat candidates(2, 4);
     candidates.row(0) = coefficients;
     candidates.row(1) = coefficients;
@@ -293,13 +321,8 @@ int main() {
     check(rejected);
     invalid = plan;
     std::swap(invalid.operations.front(), invalid.operations.back());
-    rejected = false;
-    try {
-        invalid.compile();
-    } catch (const std::invalid_argument &) {
-        rejected = true;
-    }
-    check(rejected);
+    invalid.compile();
+    check((invalid.evaluate(coefficients) - first).norm() == 0);
     // Repeated condition rows may stay compact through built-in stages, but
     // custom operations must still see the complete ordered trial sequence.
     MappingPlan repeated;
@@ -318,7 +341,7 @@ int main() {
     ordered.name = "ordered";
     ordered.phase = MappingPhase::Posttransform;
     ordered.inputs = ordered.outputs = {"value"};
-    ordered.apply = [](const Mat &in, Eigen::Ref<Mat> out, MappingScratch &) {
+    ordered.apply = [](const Mat &in, Eigen::Ref<Mat> out, void *) {
         check(in.rows() == 4);
         for (int row = 0; row < 4; ++row)
             out(row, 0) = in(row, 0) + row;
@@ -329,6 +352,6 @@ int main() {
     Mat mapped = repeated.evaluate(coefficients.head(2));
     for (int row = 0; row < 4; ++row)
         check(mapped(row, 0) == std::exp(1.0 + 2.0 * (row % 2)) + row);
-    std::cout << "native designs, structural identities, staged mapping and scratch reset passed\n";
+    std::cout << "native designs, structural identities, staged mapping and workspace reuse passed\n";
     return 0;
 }

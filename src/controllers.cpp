@@ -326,22 +326,18 @@ void LocalController::draw_methods(LocalTermRecord &r) {
     r.methods[l] = chosen;
   }
 }
-std::vector<std::vector<int>> LocalController::methods() {
+std::vector<std::vector<int>> LocalController::methods() const {
   std::vector<std::vector<int>> out;
-  for (auto &r : terms) {
-    if (frozen)
-      draw_methods(r);
+  for (const auto &r : terms)
     out.push_back(r.methods);
-  }
   return out;
 }
 void LocalController::observe_level(int term, int level, int dimension, long long rows) {
   auto &r = terms[term];
-  if (stage == "production") {
+  if (frozen) {
     r.production_updates(level, dimension) += chains;
     r.production_rows(level, dimension) += rows;
-  }
-  if (!frozen) {
+  } else {
     r.rows[level] += rows;
     r.mh_updates[level] += dimension == 0;
   }
@@ -350,8 +346,6 @@ Vec LocalController::scale_gain(int term) const {
   return terms[term].mh_updates.array().max(1).pow(-.6).matrix();
 }
 void LocalController::observe_sweep(const Model &model, const State &state, double total_rows) {
-  if (frozen)
-    return;
   double local = 0;
   int incidence = 0;
   for (const auto &r : terms)
@@ -378,7 +372,6 @@ void LocalController::observe_sweep(const Model &model, const State &state, doub
   previous_rows = 0;
   for (const auto &r : terms)
     previous_rows += r.rows.sum();
-  ++sweeps;
 }
 void LocalController::score_window(LocalTermRecord &r) {
   const int levels = r.methods.size(), time = r.trace.size(), dimension = r.trace[0][0].cols();
@@ -454,7 +447,6 @@ Mat LocalController::allocation(LocalTermRecord &r, int cores) {
   r.drift = fit.drift;
   r.current_scores = fit.location.array().exp();
   r.uncertainty = fit.scale;
-  r.variance_prior = fit.prior;
   Mat probabilities = Mat::Zero(levels, arms);
   // Generate in the original order; deterministic transforms can then run in parallel.
   Mat normals(arms + 1, 256 * levels), ties(arms, 256 * levels);
@@ -506,16 +498,11 @@ Mat LocalController::allocation(LocalTermRecord &r, int cores) {
   const double explore = 1. / (1 + completed_windows);
   return (1 - explore) * probabilities + explore * exploration;
 }
-bool LocalController::update(bool final, const std::string &current_stage, int cores) {
-  if (frozen)
-    return false;
-  stage = current_stage;
+void LocalController::update(int sweeps, bool final, int cores) {
   if (!sweeps) {
     frozen = final;
-    return false;
+    return;
   }
-  if (!final && sweeps < window)
-    return false;
   ++completed_windows;
   for (auto &r : terms) {
     if (sweeps >= 32)
@@ -525,14 +512,15 @@ bool LocalController::update(bool final, const std::string &current_stage, int c
       draw_methods(r);
     r.rows.setZero();
     r.trace.clear();
+    if (final) {
+      r.trace.shrink_to_fit();
+      r.centers.clear(); r.feature_variance.clear();
+      r.choleskies.clear(); r.projections.clear();
+      r.reward_observations.clear(); r.reward_observations.shrink_to_fit();
+      r.rows.resize(0); r.mh_updates.resize(0);
+    }
   }
-  sweeps = 0;
   previous_rows = 0;
   frozen = final;
-  if (!final) {
-    const int base = 64 + completed_windows;
-    window = base + std::uniform_int_distribution<int>(0, int(std::sqrt(base)))(rng);
-  }
-  return true;
 }
 } // namespace byom

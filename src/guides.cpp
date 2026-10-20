@@ -74,8 +74,8 @@ Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int coun
   return {std::move(value), correction};
 }
 } // namespace
-std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
-                                                    const std::deque<PaidPair> &pairs) {
+QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
+                                   const std::deque<PaidPair> &pairs) {
   const int n = pairs.size(), p = chart.anchors[factor].size(), q = p + p * (p + 1) / 2;
   Mat design(n, q);
   Vec residual(n), row_scale(n), direction(p), midpoint(p);
@@ -128,24 +128,18 @@ std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuid
     penalty = 0;
     gcv = criterion(0);
   }
-  if (criterion(optimal) < gcv) {
+  if (criterion(optimal) < gcv)
     penalty = optimal;
-    gcv = criterion(optimal);
-  }
   Vec coefficients = Vec::Zero(q);
-  RegressionFit fit;
-  fit.unchanged = std::isinf(penalty);
-  fit.ridge_penalty = penalty * singular_scale;
-  fit.design_rank = rank;
-  fit.gcv = gcv;
-  if (!fit.unchanged) {
+  const bool unchanged = std::isinf(penalty);
+  const double ridge_penalty = penalty * singular_scale;
+  if (!unchanged) {
     Vec weights =
         (singular.array() / (singular.array().square() + penalty * singular_scale)).matrix();
     coefficients =
         ((svd.matrixV().leftCols(rank) * (weights.array() * projected.array()).matrix()).array() /
          scales.array())
             .matrix();
-    fit.effective_parameters = (squares.array() / (squares.array() + penalty)).sum();
   }
   Vec gradient = chart.gradients[factor] + coefficients.head(p);
   Mat precision = chart.precisions[factor];
@@ -155,9 +149,8 @@ std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuid
       precision(a, b) += coefficients[k++];
       precision(b, a) = precision(a, b);
     }
-  if (!fit.unchanged) {
+  if (!unchanged) {
     Eigen::SelfAdjointEigenSolver<Mat> es(precision);
-    fit.negative_curvature = (es.eigenvalues().array() < 0).count();
     precision = symmetric(es.eigenvectors() * es.eigenvalues().cwiseMax(0).asDiagonal() *
                           es.eigenvectors().transpose());
     // Projection changes the fitted curvature; refit its gradient under the
@@ -176,12 +169,12 @@ std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuid
     const double cutoff = eps * std::max(n, p) * (values.size() ? values[0] : 0);
     for (int j = 0; j < values.size(); ++j)
       if (values[j] > cutoff)
-        weights[j] = values[j] / (values[j] * values[j] + fit.ridge_penalty);
+        weights[j] = values[j] / (values[j] * values[j] + ridge_penalty);
     Vec correction = linear.matrixV() *
                      (weights.array() * (linear.matrixU().transpose() * adjusted).array()).matrix();
     gradient = chart.gradients[factor] + (correction.array() / scales.head(p).array()).matrix();
   }
-  return {QuadraticGuide{{chart.anchors[factor]}, {gradient}, {precision}}, fit};
+  return {{chart.anchors[factor]}, {gradient}, {precision}};
 }
 namespace {
 void archive_pairs(GuideFactorHistory &h) {
@@ -471,19 +464,11 @@ void GuideController::observe(int factor, const Mat &old_values, const Mat &new_
     h.recent.push_back(std::move(pair));
   }
 }
-const Guide &GuideController::update(int sweep, const std::string &stage, int cores) {
-  if (sweep <= last_sweep)
-    return guide;
-  last_sweep = sweep;
+void GuideController::update(bool final, int cores) {
   ++updates;
   Guide next = guide;
-  GuideEvent event;
-  event.sweep = sweep;
-  event.stage = stage;
   const int charts = guide.components.size();
   std::vector<Vec> bootstrap(history.size());
-  std::vector<GuideFactorEvent> factor_events(history.size());
-  std::vector<int> recorded(history.size(), 0);
   for (size_t f = 0; f < history.size(); ++f) {
     const auto &h = history[f];
     if (h.recent.size() < 4 || h.seen == h.checked || h.window.empty())
@@ -499,37 +484,21 @@ const Guide &GuideController::update(int sweep, const std::string &stage, int co
       return;
     h.checked = h.seen;
     archive_pairs(h);
+    h.archived_pairs = h.archive.size();
     const int n = h.window.size();
     if (!n)
       return;
-    Mat existing(charts, n), archived(charts, h.archive.size());
-    for (int j = 0; j < charts; ++j) {
-      existing.row(j) = losses(guide.components[j], f, h.window).transpose();
-      archived.row(j) = losses(guide.components[j], f, h.archive).transpose();
-    }
-    GuideFactorEvent fe;
-    fe.factor = f;
-    fe.training_pairs = h.recent.size();
-    fe.archive_pairs = h.archive.size();
-    fe.archive_before = archived.colwise().minCoeff().mean();
-    fe.archive_after = fe.archive_before;
-    Mat loss = existing;
+    Mat loss(charts, n);
+    for (int j = 0; j < charts; ++j)
+      loss.row(j) = losses(guide.components[j], f, h.window).transpose();
     if (h.pending_ready) {
       loss.conservativeResize(charts + 1, n);
       loss.row(charts) = losses(h.pending, 0, h.window).transpose();
       h.prospective_rows += n;
-      fe.validation_pairs = n;
     }
     Vec average = loss * bootstrap[f];
     Eigen::Index selected;
     average.minCoeff(&selected);
-    fe.selected = selected;
-    fe.installed = selected != 0;
-    h.old_loss = existing.row(0).mean();
-    h.new_loss = h.pending_ready ? loss.row(charts).mean() : h.old_loss;
-    fe.old_loss = h.old_loss;
-    fe.new_loss = h.new_loss;
-    fe.selected_loss = loss.row(selected).mean();
     const QuadraticGuide *base = &guide.components[0];
     int base_factor = f;
     if (selected > 0 && selected < charts) {
@@ -541,6 +510,9 @@ const Guide &GuideController::update(int sweep, const std::string &stage, int co
       copy_factor(next.components[0], f, h.pending, 0);
       base = &h.pending;
       base_factor = 0;
+      Mat archived(charts, h.archive.size());
+      for (int j = 0; j < charts; ++j)
+        archived.row(j) = losses(guide.components[j], f, h.archive).transpose();
       Vec covered = losses(h.pending, 0, h.archive);
       std::vector<bool> available(charts, true);
       for (int slot = 1; slot < charts; ++slot) {
@@ -558,27 +530,26 @@ const Guide &GuideController::update(int sweep, const std::string &stage, int co
         available[chosen] = false;
         covered = covered.cwiseMin(archived.row(chosen).transpose());
       }
-      fe.archive_after = covered.mean();
-      fe.regression_selected = true;
       ++h.accepted;
     }
-    auto fitted = fit_quadratic_pairs(*base, base_factor, h.recent);
-    h.pending = std::move(fitted.first);
-    fe.fit = fitted.second;
-    h.pending_ready = true;
-    ++h.attempts;
+    if (!final) {
+      h.pending = fit_quadratic_pairs(*base, base_factor, h.recent);
+      h.pending_ready = true;
+      ++h.attempts;
+    }
     h.window.clear();
     h.window_seen = 0;
-    factor_events[f] = std::move(fe);
-    recorded[f] = 1;
   });
-  for (size_t f = 0; f < history.size(); ++f)
-    if (recorded[f])
-      event.factors.push_back(std::move(factor_events[f]));
   guide = std::move(next);
-  events.push_back(std::move(event));
-  if (events.size() > 64)
-    events.pop_front();
-  return guide;
+}
+void GuideController::finish() {
+  for (auto& h : history) {
+    h.recent.clear();
+    h.window.clear(); h.window.shrink_to_fit();
+    h.archive.clear(); h.archive.shrink_to_fit();
+    h.pending = {};
+    h.archive_center.resize(0); h.archive_scale.resize(0);
+    h.pending_ready = h.archive_initialized = false;
+  }
 }
 } // namespace byom

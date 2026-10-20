@@ -129,9 +129,10 @@ CoefficientModels compile_coefficient_model(
     const std::vector<std::pair<std::string, std::vector<std::string>>> &covariance_blocks,
     const std::vector<int> &observation_count, const std::string &target_id,
     const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks) {
-    if (data.rows < 1 || group.empty())
-        throw std::invalid_argument(
-            "coefficient models require observation data and one grouping column");
+    if (data.rows < 1)
+        throw std::invalid_argument("coefficient models require observation data");
+    if (group.empty() && (!mean_designs.empty() || !covariance_blocks.empty()))
+        throw std::invalid_argument("a single-individual model has no population regression or covariance blocks");
     const auto all_names = coefficient_names(designs, data.rows);
     if (constants.values.size() != int(constants.names.size()) ||
         constants.values.array().isNaN().any())
@@ -144,7 +145,10 @@ CoefficientModels compile_coefficient_model(
             names.push_back(name);
     if (names.empty())
         throw std::invalid_argument("a coefficient hierarchy needs sampled coefficients");
-    const auto groups = grouping_index(data, {group});
+    const std::vector<std::string> grouping = group.empty() ? std::vector<std::string>{}
+                                                          : std::vector<std::string>{group};
+    auto groups = grouping_index(data, grouping);
+    if (group.empty()) groups.names[0] = "individual";
     if ((groups.values.array() < 0).any())
         throw std::invalid_argument("every observation must have a grouping identifier");
     const int K = names.size(), G = groups.names.size(), P = designs.size();
@@ -160,13 +164,13 @@ CoefficientModels compile_coefficient_model(
     auto &model = out.sampling;
     model.target_id = target_id;
     model.response_names = names;
-    model.grouping_variables = {group};
+    model.grouping_variables = grouping;
     model.design_data.rows = G;
     DataColumn group_column;
     group_column.categorical = true;
     group_column.values = groups.names;
     group_column.levels = groups.names;
-    model.design_data.columns[group] = std::move(group_column);
+    if (!group.empty()) model.design_data.columns[group] = std::move(group_column);
     for (int g = 0; g < G; ++g) {
         int count = observation_count.empty()
                         ? (groups.values.array() == g).count()
@@ -233,7 +237,7 @@ CoefficientModels compile_coefficient_model(
     }
     model.fixed.push_back(std::move(fixed));
     auto partition = covariance_blocks;
-    if (partition.empty())
+    if (partition.empty() && !group.empty())
         partition.push_back({group, names});
     Vec scales = aligned(prior.scale, prior.scale_names, names, 1, "prior scale");
     std::vector<bool> assigned(K, false);
@@ -263,7 +267,7 @@ CoefficientModels compile_coefficient_model(
         term.design.assign(G, incidence);
         model.terms.push_back(std::move(term));
     }
-    if (std::find(assigned.begin(), assigned.end(), false) != assigned.end())
+    if (!group.empty() && std::find(assigned.begin(), assigned.end(), false) != assigned.end())
         throw std::invalid_argument("covariance blocks must partition all coefficients");
     model.compile();
     auto &report = out.reporting;
@@ -332,8 +336,7 @@ CoefficientModels compile_coefficient_model(
             term.membership.resize(G * L);
         }
         model.design_data.rows = G * L;
-        auto& identities = model.design_data.columns[group].values;
-        identities.clear();
+        if (!group.empty()) model.design_data.columns[group].values.clear();
         for (int g = 0; g < G; ++g)
             for (int b = 0; b < L; ++b) {
                 const auto& selected = columns[b];
@@ -341,7 +344,7 @@ CoefficientModels compile_coefficient_model(
                     ? observation_count[b * G + g] : original.factors[g].observations;
                 model.factors.push_back({groups.names[g] + ":" + likelihood_blocks[b].first,
                                          b, g, observations, selected});
-                identities.push_back(groups.names[g]);
+                if (!group.empty()) model.design_data.columns[group].values.push_back(groups.names[g]);
                 Mat fixed = Mat::Zero(K, original.fixed[0].dimension());
                 for (int j : selected) fixed.row(j) = original.fixed[0].design[g].row(j);
                 model.fixed[0].design.push_back(std::move(fixed));

@@ -7,6 +7,11 @@
 # Every selection retains joint chain/iteration alignment.
 draws <- function(x, selection = c("individual", "mean", "variance", "covariance", "correlation"),
                    scale = c("natural", "linear", "coefficient"), formula = NULL) {
+  if (inherits(x, "byom_average")) {
+    if (!missing(selection) || !missing(scale) || !missing(formula))
+      stop("Define the selection, scale and conditions inside the model average's quantity functions")
+    return(.average_draws(x))
+  }
   if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior") && !inherits(x, "byom_predictive"))
     stop("x must contain posterior, prior or new-individual draws")
   selection <- match.arg(selection)
@@ -18,7 +23,10 @@ draws <- function(x, selection = c("individual", "mean", "variance", "covariance
     formula <- paste(deparse(formula[[2L]]), collapse = " ")
   }
   graph <- if (scale != "coefficient" && !is.null(x$reporting_graph)) x$reporting_graph else x$model
-  cpp_draws(graph, x$draws, selection, scale, formula)
+  mapped <- selection == "individual" && scale != "coefficient" && !is.null(x$mapping)
+  cpp_draws(graph, x$draws, selection, scale, formula,
+            if (mapped) x$mapping() else NULL,
+            if (mapped) coefficient_draws(x) else NULL)
 }
 
 # Independent draws from the declared hierarchy. No likelihood is evaluated.
@@ -28,7 +36,7 @@ sample_prior <- function(model, iterations = 1000L, seed = 20260812, effects = T
       iterations != floor(iterations) || iterations > .Machine$integer.max)
     stop("iterations must be a positive integer")
   structure(list(draws = cpp_prior(graph, iterations, seed, effects), model = graph,
-                 reporting_graph = model$reporting_graph,
+                 reporting_graph = model$reporting_graph, mapping = model$mapping,
                  cost = list(factor_rows = 0, observation_rows = 0, physical_callbacks = 0)),
             class = "byom_prior")
 }

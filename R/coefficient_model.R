@@ -4,14 +4,18 @@
 #' Likelihood blocks update disjoint coefficient sets while sharing the declared
 #' population covariance.
 #' @export
-coefficient_model <- function(designs, data, group, likelihood = NULL,
+coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                               mean_designs = NULL, prior = list(), covariance_blocks = NULL,
                               likelihood_blocks = NULL,
                               constants = numeric(),
                               links = character(), offset = 0, multiplier = 1,
-                              target_id = "", observation_count = NULL) {
-  if (length(group) != 1L || !is.character(group) || is.na(group))
-    stop("group must name one grouping column")
+                              target_id = "", observation_count = NULL, mapping = NULL) {
+  if (!is.null(group) && (length(group) != 1L || !is.character(group) || is.na(group) || !nzchar(group)))
+    stop("group must name one grouping column, or be NULL for one individual")
+  if (is.null(group) && (length(mean_designs) || length(covariance_blocks) ||
+                         any(c("df", "scale") %in% names(prior))))
+    stop("a single-individual model has no population regression or covariance prior")
+  if (!is.null(mapping) && !is.function(mapping)) stop("mapping must be a native mapping factory")
   matrices <- function(x) lapply(x, function(m) {
     m <- as.matrix(m)
     storage.mode(m) <- "double"
@@ -24,7 +28,7 @@ coefficient_model <- function(designs, data, group, likelihood = NULL,
     if (!length(likelihood_blocks) ||
         !setequal(names(observation_count), names(likelihood_blocks)))
       stop("observation_count must name the likelihood blocks")
-    groups <- length(unique(data[[group]]))
+    groups <- if (is.null(group)) 1L else length(unique(data[[group]]))
     observation_count <- unlist(lapply(observation_count[names(likelihood_blocks)], function(x) {
       if (!length(x) %in% c(1L, groups))
         stop("each observation_count block needs one value or one per group")
@@ -40,13 +44,13 @@ coefficient_model <- function(designs, data, group, likelihood = NULL,
   providers <- if (length(likelihood_blocks)) lapply(likelihood_blocks, `[[`, "likelihood") else
     if (is.null(likelihood)) list() else list(likelihood)
   invisible(lapply(providers, .check_provider))
-  compiled <- cpp_coefficient_model(parameter_designs(designs), as.data.frame(data), group,
+  compiled <- cpp_coefficient_model(parameter_designs(designs), as.data.frame(data), if (is.null(group)) "" else group,
                                     matrices(mean_designs), prior, constants,
                                     if (is.null(covariance_blocks)) list() else covariance_blocks,
                                     lapply(likelihood_blocks, `[[`, "coefficients"),
                                     as.integer(observation_count),
                                     list(links = links, offset = offset, multiplier = multiplier), target_id)
-  structure(c(compiled, list(likelihoods = providers)), class = "byom_model")
+  structure(c(compiled, list(likelihoods = providers, mapping = mapping)), class = "byom_model")
 }
 
 #' Complete group coefficients before observation mapping

@@ -64,9 +64,9 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
         }
         QuadraticGuide baseline{{center}, {Vec::Zero(p)}, {Mat::Zero(p,p)}};
         auto fitted = fit_quadratic_pairs(baseline, 0, pairs);
-        result.anchors[f] = std::move(fitted.first.anchors[0]);
-        result.gradients[f] = std::move(fitted.first.gradients[0]);
-        result.precisions[f] = std::move(fitted.first.precisions[0]);
+        result.anchors[f] = std::move(fitted.anchors[0]);
+        result.gradients[f] = std::move(fitted.gradients[0]);
+        result.precisions[f] = std::move(fitted.precisions[0]);
     });
     return result;
 }

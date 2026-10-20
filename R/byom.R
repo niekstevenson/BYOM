@@ -71,9 +71,16 @@ design_matrix <- function(formula, data, contrasts = list()) {
 
 #' Wrap a compiled likelihood callback
 #' @export
-native_likelihood <- function(pointer) {
+native_likelihood <- function(pointer, observations = NULL) {
   if (typeof(pointer) != "externalptr") stop("pointer must be an external pointer to byom::Likelihood")
-  structure(list(pointer = pointer), class = "byom_likelihood")
+  if (!is.null(observations)) {
+    observations <- as.data.frame(observations)
+    if (!all(c(".factor", ".observation") %in% names(observations)) ||
+        !all(vapply(observations[c(".factor", ".observation")], function(v)
+          is.numeric(v) && all(is.finite(v) & v >= 1 & v == floor(v)), logical(1))))
+      stop("observations needs positive integer .factor and .observation indices")
+  }
+  structure(list(pointer = pointer, observations = observations), class = "byom_likelihood")
 }
 
 #' Native normal location likelihood for examples and custom Gaussian models
@@ -81,14 +88,16 @@ native_likelihood <- function(pointer) {
 normal_likelihood <- function(y, sd = 1) {
   if (!length(sd) %in% c(1L, length(y)))
     stop("sd must have length one or one value per observation")
-  native_likelihood(cpp_normal_likelihood(as.numeric(y), rep_len(as.numeric(sd), length(y))))
+  native_likelihood(cpp_normal_likelihood(as.numeric(y), rep_len(as.numeric(sd), length(y))),
+    data.frame(.factor = seq_along(y), .observation = 1L, .response = y))
 }
 
 #' Sample a BYOM mixed model
 #'
 #' iterations is the retained horizon per chain. population_sweeps = NULL uses
-#' the existing empirical construction-stability rule. Warmup and adapt draws are
-#' discarded. Guides and tuning remain fixed throughout retained sampling.
+#' the existing empirical construction-stability rule. warmup and adapt are upper
+#' bounds unless early_stop = FALSE. Both phases are discarded; guides and tuning
+#' remain fixed throughout retained sampling.
 #' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
 #' @export
 sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
@@ -97,13 +106,13 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
                         collapsed_every = 1L, hierarchy_sweeps = 4L,
-                        transport_every = 2L, transport_acceptance = 0.65) {
+                        transport_every = 2L, transport_acceptance = 0.65,
+                        early_stop = TRUE) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
-  invisible(lapply(model$likelihoods, .check_provider))
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
                        list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
                             seed = seed, population_sweeps = if (is.null(population_sweeps)) -1L else population_sweeps,
-                            adapt = adapt, refit_every = refit_every, store_predictors = store_predictors,
+                            adapt = adapt, refit_every = refit_every, early_stop = early_stop, store_predictors = store_predictors,
                             collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
                             transport_every = transport_every, transport_acceptance = transport_acceptance,
                             checkpoint = if (is.null(checkpoint)) "" else checkpoint,
@@ -112,6 +121,12 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
   result$model <- model$graph
   result$likelihoods <- model$likelihoods
   result$reporting_graph <- model$reporting_graph
+  result$mapping <- model$mapping
+  result$sampling <- list(iterations = iterations, chains = chains, warmup = warmup,
+    adapt = adapt, population_sweeps = population_sweeps, refit_every = refit_every,
+    collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
+    transport_every = transport_every, transport_acceptance = transport_acceptance,
+    early_stop = early_stop)
   class(result) <- "byom_fit"
   result
 }

@@ -1606,3 +1606,492 @@ Five accidentally repeated runs of the damped-allocation binary are labelled
 `stale-damped-repeat`, excluded from method comparisons, and retained in cost
 accounting. No model-specific selection rule or additional public tuning option
 was introduced.
+
+## Population-move audit (2026-10-14)
+
+The audit replayed all six selected runs with the same seeds, four chains,
+eight cores and 500/1,000/3,500 warmup/adaptation/retained schedule. A separate
+instrumented copy of `sampler.cpp` recorded population coefficients before and
+after each update. It did not change transitions or add likelihood calls. All
+six retained-draw hashes match the selected `four-guided-scalar` records exactly.
+The preceding cleanup removed the unused terminal independence-guide refit, so
+total likelihood counts are slightly lower than those original records.
+
+For each coordinate and update, the reported movement is the sum of squared
+accepted changes, with rejections contributing zero, divided by that coordinate's
+retained posterior variance. `esjd_sweep` also divides by the number of retained
+chain sweeps; `esjd_per_1000_rows` instead divides by the update's paid likelihood
+rows and multiplies by 1,000. Zero-cost updates have no per-row ratio. The hierarchy
+entry measures the net change over its four Gibbs scans; crossed hierarchy measures
+its eight structural/Gibbs scans.
+
+Recenterings move population coefficients while preserving fitted predictors.
+To distinguish that job from moving the likelihood, the audit also records
+`fitted_location = beta + (X'X)^(-1) X'Z b`, using the compiled factor designs.
+This is the projection of fitted linear predictors, excluding their constant
+offset, onto the population design. With the identity designs in nested examples
+it is the average fitted participant coefficient vector. It retains the named
+contrasts in crossed examples. Recenterings preserve these values to at most
+6.22e-15 in this audit.
+
+The following ratios compare fixed-mean proposals with local updates on those
+fitted locations, after posterior scaling and likelihood-row normalization.
+Costs include the whole fixed-proposal family and the whole local-update family.
+The coordinate table also provides the rate charging only the coordinate's own
+fixed block, which differs when crossed models schedule separate fixed blocks.
+
+| Model | Total rows | Production rows | Fixed share of production rows | Fixed/local movement per row, min / median / max |
+|---|---:|---:|---:|---:|
+| DDM25 | 2,289,672 | 1,367,595 | 25.59% | 0.876 / 1.344 / 28.266 |
+| DDM100 | 8,899,322 | 5,383,920 | 26.00% | 0.659 / 1.134 / 67.489 |
+| LNR | 2,446,127 | 1,177,459 | 22.59% | 0.172 / 0.490 / 1.088 |
+| LBA | 2,792,548 | 1,403,547 | 18.95% | 0.010 / 0.024 / 0.069 |
+| Crossed 8 x 5 | 6,651,372 | 3,890,105 | 14.40% | 0.129 / 0.477 / 5.100 |
+| Crossed 32 x 20 | 97,130,160 | 58,183,572 | 15.40% | 0.062 / 0.187 / 18.014 |
+
+The fixed proposal has a distinct measured role for `log_sv` in both DDM and
+crossed models. On DDM25, its population-coefficient ESJD is 0.757 per sweep,
+versus 0.063 for the initial centered draw and 0.062 for the subsequent hierarchy
+scans. Its fitted-location ESJD is 0.727, versus 0.036 for local updates. Local
+updates do not undo that fixed movement: their within-sweep cross-product projected
+onto the preceding fixed jump is 0.0017 of the fixed squared jump.
+
+LBA's fixed population-coefficient ESJD is only 0.000478–0.001757 per sweep,
+versus 1.16–1.82 for the initial centered update. More decisively, its movement
+per row in every fitted-location coordinate is below local updating, ranging
+from 1.02% for `v_lMdiff` to 6.86% for `B_lRright`. Its `t0` rate is 2.48%.
+The median is 2.36%. This is a small measured contribution across all nine named
+coordinates, rather than an artefact of prior scaling. LNR is intermediate;
+`t0_Eaccuracy` reaches 1.088 times the local rate and `t0_Eneutral` reaches 0.895.
+
+HMC and scalar covariance transports leave population coefficients unchanged.
+Their indirect fitted-location movement is included in the coordinate table;
+these measurements do not assess their primary covariance-update role.
+Within-sweep cross-products describe observed compensation, not an ablation.
+Expected squared jumping distance measures short-range movement rather than
+long-run ESS; see [Schmon and Gagnon (2022)](https://doi.org/10.1007/s11222-022-10080-8).
+No transition or sampling frequency was changed in this audit.
+
+[Coordinate comparison](build/population-movement-20261014/comparison.csv),
+[individual update measurements](build/population-movement-20261014/coordinate-movement.csv),
+[within-sweep overlap](build/population-movement-20261014/within-sweep-overlap.csv),
+and [costs and diagnostics](build/population-movement-20261014/summary.csv) retain
+the results. The same directory contains the source patch, instrumented source,
+runner and compact per-model records. Reproduce from LMM with
+`python3 build/population-movement-20261014/instrument.py` followed by
+`Rscript build/population-movement-20261014/run.R <model>`.
+Benchmark runs charged 120,209,201 likelihood rows; the two instrumentation
+comparisons charged another 67,016, for 120,276,217 in total. Callback counts,
+callback seconds, batching, preparatory rows and instrumented wall time are in
+the summary. Wall times include measurement overhead and are not speed comparisons.
+
+## Learned fixed-proposal frequency (2026-10-14)
+
+Fixed population-mean proposals now learn their frequency from paid movement
+in warmup and adaptation, then keep that frequency throughout retention.
+The rule compares fitted-location movement per likelihood row with the net
+movement of local and covariance updates. It retains a block when any of its
+coordinates benefits, smooths the rates and frequency across learning windows,
+and has no model labels, performance thresholds or elimination step.
+[CONTROLLER.md](CONTROLLER.md) gives the calculation and deterministic schedule.
+
+All six benchmarks used four chains, eight cores, 500 warmup, 1,000 adaptation
+and 3,500 retained iterations. Seeds were 20260924, except LBA used 927.
+The comparison uses the preceding audit's cleaned likelihood costs and its
+hash-matched selected baseline draws. No starts, guides or draws were reused.
+ESS is rank bulk ESS, and the denominator includes every preparatory and retained
+likelihood row. Each benchmark was run separately.
+
+| Model | Frozen fraction of opportunities | Total rows | Minimum ESS / million rows, before | After | Change | Maximum Rhat |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 | 0.979 | 2,280,528 | 328.79 | 349.25 | +6.2% | 1.008 |
+| DDM100 | 0.989 | 8,876,070 | 59.81 | 54.73 | -8.5% | 1.015 |
+| LNR | 0.664 | 2,316,728 | 166.04 | 144.35 | -13.1% | 1.018 |
+| LBA | 0.197 | 2,531,379 | 160.27 | 168.17 | +4.9% | 1.013 |
+| Crossed 8 x 5 | 0.726–0.987 | 6,518,850 | 145.49 | 151.11 | +3.9% | 1.004 |
+| Crossed 32 x 20 | 0.496–0.995 | 93,704,212 | 5.384 | 4.987 | -7.4% | 1.007 |
+
+The crossed frequencies are fractions of each block's existing rotating
+opportunities, not fractions of all sweeps. Both crossed fits retain `log_sv`
+most frequently. Blocks without a certified centered update retain their
+regular frequency. LBA's production cost falls 15.4%, and its total cost falls
+9.4%. LNR's corresponding reductions are 7.6% and 5.3%.
+
+Coordinate-matched median ESS/row changes are -2.7%, -0.8%, +3.3%, +4.3%, -0.6%
+and +3.1%, respectively. Family minima show larger changes. Small-crossed
+population-mean ESS/row falls 35.3%, on `log_sv`, despite that block retaining
+98.7% of its opportunities. LBA population means fall 24.5%, participant scales
+rise 142.5%, and total-log-likelihood ESS/row falls 31.7%. Large-crossed individual
+and participant-effect minima rise 4.6% and 44.1%, while its population-mean
+minimum falls 13.0%. These are the measured single-seed results; the mechanism
+is retained with the same rule on every model.
+
+The allocation borrows the idea of learning update frequencies from
+[Chimisov, Latuszynski and Roberts](https://arxiv.org/abs/1801.09299), whose
+Gaussian-analogue spectral-gap criterion applies to Gibbs and Metropolis-within-
+Gibbs scans. Their conditionals or value-based Metropolis steps still incur their
+usual evaluation costs. This implementation uses paid jump distances instead
+of a full joint covariance/spectral-gap calculation for the overlapping BYOM
+kernels, and adds no likelihood queries. The retained schedule freezes rather
+than relying on an adaptive-Gibbs convergence argument; the failure examples in
+[Latuszynski, Roberts and Rosenthal](https://arxiv.org/abs/1101.5838) concern
+continued adaptation, which is absent here. Each scheduled corrected kernel
+and each skipped identity step preserve the same posterior.
+
+[Summary](build/fixed-frequency-20261014/adaptive-summary.csv),
+[family results](build/fixed-frequency-20261014/adaptive-families.csv), and
+[coordinate results](build/fixed-frequency-20261014/adaptive-coordinates.csv)
+retain the comparisons. The summary includes production cost, callbacks,
+callback seconds, same-factor batching and wall time. The six new fits charge
+116,227,767 likelihood rows. A DDM25 replay after generalizing the location
+projection to redundant designs reproduces its draws and frequency exactly,
+charging another 2,280,528 rows, for 118,508,295 benchmark rows in total.
+The directory also contains compact fit diagnostics,
+options, installed-library hashes, the source patch and runner. Reproduce from
+LMM with `Rscript build/fixed-frequency-20261014/run.R <model> adaptive`, followed
+by `Rscript build/fixed-frequency-20261014/compare.R adaptive`.
+Existing native sampler and R API checks cover cache/accounting, continuation,
+parallel execution and the analytic Gaussian case. No production validation or
+new tests were added.
+
+## Separate learning windows from mechanism selection (2026-10-14)
+
+Learning windows now have a dedicated seeded random stream. The local controller
+selects and scores mechanisms only during warmup. Its traces, feature projections
+and reward observations are then released. Adaptation directly uses full-block
+mapped slice, while guide fitting, map refits, proposal-scale tuning,
+covariance-coordinate allocation and fixed-proposal frequency learning continue.
+Retained transitions are unchanged. The cleanup adds no likelihood probes.
+
+The comparison uses the immediately preceding fixed-frequency runs above. All
+six fresh fits used the same seeds, four chains, eight cores, 500 warmup, 1,000
+adaptation and 3,500 retained iterations, and ran separately. Each fit scored
+eight warmup windows; the independent clock completed 21 learning windows in
+total. Existing sampler, controller and R API checks passed, including exact
+checkpoint continuation and release of the warmup reward buffers.
+
+| Model | Total rows | Minimum ESS / million rows, before | After | Change | Maximum Rhat | Seconds, before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| DDM25 | 2,280,431 | 349.25 | 477.58 | +36.7% | 1.0046 | 13.17 / 12.41 |
+| DDM100 | 8,856,194 | 54.73 | 49.11 | -10.3% | 1.0145 | 47.43 / 46.78 |
+| LNR | 2,306,683 | 144.35 | 200.76 | +39.1% | 1.0083 | 22.75 / 22.17 |
+| LBA | 2,473,723 | 168.17 | 249.32 | +48.3% | 1.0124 | 25.45 / 24.82 |
+| Crossed 8 x 5 | 6,567,002 | 151.11 | 119.85 | -20.7% | 1.0048 | 7.82 / 7.30 |
+| Crossed 32 x 20 | 92,831,220 | 4.987 | 6.632 | +33.0% | 1.0068 | 51.25 / 49.96 |
+
+Coordinate-matched median ESS/row changes are +4.8%, +1.8%, -0.3%, +20.7%,
+-5.2% and +2.9%, respectively. Small-crossed participant correlation and effect
+minima fall 36.5% and 36.2%; its population-mean minimum rises 31.5%.
+All declared families have minimum bulk ESS above 434 and maximum Rhat below
+1.015. The scheduling stream changes warmup choices and learned geometry, so
+the single-seed ESS differences and wall times include changed trajectories.
+The timing comparison does not isolate the removed controller work.
+
+[Summary](build/window-clock-20261014/clock-summary.csv),
+[family results](build/window-clock-20261014/clock-families.csv) and
+[coordinate results](build/window-clock-20261014/clock-coordinates.csv) retain
+the measurements. The summary includes production rows, physical callbacks,
+callback seconds, mean rows per callback and the fraction in same-factor batches
+larger than one. These six fits charge 115,315,253 likelihood rows, including
+46,829,562 preparatory rows and 68,485,691 retained-sampling rows. The directory
+contains the source patch relative to the preceding implementation, compact fit
+records with library hashes, and the runner. Reproduce from LMM with
+`Rscript build/window-clock-20261014/run.R <model> clock`, followed by
+`Rscript build/window-clock-20261014/compare.R clock`.
+
+## Sampler cleanup (2026-10-14)
+
+The audit found unused state and copies around the learning phases. Each native
+window now shares one mechanism-selection vector. Intermediate adaptation states
+omit predictor matrices, since guide observations already carry their endpoint
+pairs and map fitting uses coefficients and covariance. Construction populations
+and bootstrap samples are released after initialization; the independence guide
+is released after warmup. Production releases guide fitting pairs, archives and
+shadows while retaining diagnostic counts. The final guide update selects from
+existing candidates without fitting an unused replacement. Redundant controller
+phase and guide-window bookkeeping was removed. Checkpoints now use version 12.
+
+Existing native sampler, guide and R API checks passed, including continuation
+through every phase and stored-predictor output. DDM25, LNR and crossed 32 x 20
+were replayed sequentially with the preceding section's configurations and seeds.
+All three reproduce the preceding draw hashes, full ESS/Rhat diagnostics and
+likelihood-row counts exactly. Final shadow fits fall from 525 to 500, 399 to 380,
+and 13,440 to 12,800. Wall times are 12.43, 22.32 and 50.08 seconds, compared with
+12.41, 22.17 and 49.96 seconds; this audit establishes no measurable speedup.
+
+[Results](build/cleanup-20261014/cleanup-summary.csv) include callbacks, callback
+seconds, same-factor batching and preparatory/production costs. The replays charge
+97,418,334 likelihood rows, comprising 39,285,679 preparatory and 58,132,655
+retained-sampling rows. Compact records, source patches and runners are in the
+same directory. Reproduce with `Rscript build/cleanup-20261014/run.R <model> cleanup`
+and `Rscript build/cleanup-20261014/compare.R cleanup`.
+
+## Adaptive warmup and adaptation limits (2026-10-15)
+
+`warmup` and `adapt` now specify upper bounds. `early_stop=FALSE` retains fixed
+lengths. The first readiness assessment needs 128 states; subsequent assessments
+use the existing learning windows, about 65–90 sweeps in these runs. They reuse
+at most 512 coefficient states and request no likelihood values. All retained
+transitions keep the existing likelihood corrections and frozen tuning.
+
+The initial phase needs maximum rank-normalized split Rhat below 1.2 and minimum
+bulk ESS of `2 * (d + 1)`, where `d` is the largest fixed-block or local-update
+dimension. Before freezing, the requirements are Rhat below 1.1 and both location
+and folded ESS of at least `12 * (d + 1)`. Folding measures absolute deviations
+from the pooled median. Every sampled fixed, individual and covariance coordinate
+is included, and a coordinate constant within any chain prevents early stopping.
+Final proposal scales must change by less than 0.15 in log units and fixed
+proposal frequencies by less than 0.15 in probability. Two consecutive windows
+must qualify. Warmup uses the final criterion when no adaptation phase follows.
+These are empirically tuned fitting tolerances, not posterior accuracy guarantees.
+
+The diagnostics use the rank-normalization and folding construction of
+[Vehtari et al.](https://arxiv.org/abs/1903.08008). They consume stored states,
+require no likelihood derivatives or additional queries, and assess location,
+spread and dependence. Their diagnostic theory does not calibrate this stopping
+rule during shared adaptation. The recent
+[Universal Warmup Path](https://arxiv.org/abs/2607.23788) separates geometry
+identification, representativeness and utility within a declared budget. Its
+experiments use gradient-based HMC and ESS per gradient, with predetermined
+window boundaries; they do not implement early stopping. BYOM's rule is a
+value-only empirical design with finite discarded learning and fixed retained
+kernels. Its success is judged by retained ESS and likelihood cost below.
+
+The trials first required Rhat below 1.05 and information of `8 * (d + 1)`
+throughout. None of DDM25, LNR or LBA stopped early. Including noisy covariance
+allocation changes also delayed stopping. Logit changes in fixed proposal scales
+were misleading near their upper bound; log-scale changes measure relative
+proposal noise instead. A weaker final information requirement of `4 * (d + 1)`
+stopped LBA at 793 adaptation sweeps, reducing its minimum ESS/row by 31.6%.
+Requiring `8 * (d + 1)` retained LBA's full length, but DDM25's population-mean
+minimum ESS/row fell 29.3% despite its overall minimum improving 1.7%.
+Increasing the initial information requirement from two to three per dimension
+did not recover the overall DDM25 result. Increasing final information to sixteen
+recovered most of its mean-family loss but used all 1,000 adaptation sweeps.
+The retained multiplier of twelve recovered that family while allowing a smaller
+reduction in adaptation. Folded ESS was added to cover exploration of spread;
+it did not change the three tested phase boundaries under the multiplier of eight.
+No model-specific stopping rules were introduced.
+
+The final comparison uses four chains, eight cores, limits of 500 warmup and
+1,000 adaptation sweeps, and 3,500 retained draws per chain. Seeds are 20260924
+except LBA's 927. Fits ran separately from scratch. The fixed-length reference
+is the preceding window-clock/cleanup implementation. Likelihood rows include
+construction, warmup, adaptation, rejections and retained sampling.
+
+| Model | Warmup / adapt used | Total rows | Min ESS / million rows, fixed / adaptive | Maximum Rhat |
+|---|---:|---:|---:|---:|
+| DDM25 | 268 / 931 | 2,156,256 | 477.58 / 489.36 | 1.0037 |
+| DDM100 | 410 / 1,000 | 8,714,021 | 49.11 / 52.22 | 1.0154 |
+| LNR | 500 / 1,000 | 2,306,683 | 200.76 / 200.76 | 1.0083 |
+| LBA | 500 / 1,000 | 2,473,723 | 249.32 / 249.32 | 1.0124 |
+| Crossed 8 x 5 | 268 / 760 | 6,066,131 | 119.85 / 116.06 | 1.0048 |
+| Crossed 32 x 20 | 500 / 1,000 | 92,831,220 | 6.632 / 6.632 | 1.0068 |
+
+Minimum ESS/row changes are +2.5%, +6.3%, unchanged, unchanged, -3.2% and
+unchanged. Coordinate-matched median changes are +4.6%, -0.3%, unchanged,
+unchanged, +9.3% and unchanged. DDM25's population-mean family minimum improves
+7.8%. Small-crossed participant-scale minimum ESS/row falls 20.9%, while its
+median falls 6.9%; its other non-density family minima improve. DDM100's
+factor-log-likelihood minimum falls 14.9%. All families retain minimum ESS above
+450 and maximum Rhat below 1.016. These are single-seed comparisons.
+
+The native sampler checks exercise both early phase boundaries and exact
+checkpoint continuation, with core counts changing on resume. The analytic
+Gaussian posterior and R API checks pass. Checkpoints use version 13 and save
+the readiness state and actual phase counters. Retention releases the fitting
+buffers and does not assess readiness. The installed R API reports phase lengths,
+readiness histories and check time in `fit$learning`.
+
+[Summary](build/adaptive-phases-20261015/final-summary.csv),
+[family results](build/adaptive-phases-20261015/final-families.csv) and
+[coordinate results](build/adaptive-phases-20261015/final-coordinates.csv.gz)
+record the comparisons. The summary includes production cost, callbacks,
+callback seconds, mean rows per same-factor callback, grouped-row fraction and
+wall time. Compact records retain the options, library hashes, phase histories
+and diagnostics. The directory contains the starting patch, final source patch,
+intermediate trials and runner. Reproduce a final fit from LMM with
+`Rscript build/adaptive-phases-20261015/run.R <model> final`, then summarize with
+`Rscript build/adaptive-phases-20261015/compare.R final`.
+
+| Model | Seconds, fixed / adaptive | Readiness-check seconds | Rows / callback | Rows in batches > 1 |
+|---|---:|---:|---:|---:|
+| DDM25 | 12.41 / 11.95 | 0.146 | 1.149 | 13.95% |
+| DDM100 | 46.78 / 44.85 | 0.546 | 1.130 | 12.43% |
+| LNR | 22.17 / 23.35 | 0.255 | 1.386 | 30.43% |
+| LBA | 24.82 / 25.16 | 0.161 | 1.370 | 28.93% |
+| Crossed 8 x 5 | 7.30 / 6.58 | 0.053 | 1.190 | 17.29% |
+| Crossed 32 x 20 | 49.96 / 50.11 | 0.215 | 1.132 | 12.61% |
+
+The checks take 0.4–1.3% of fitting time and run only during learning.
+The final six fits charge 114,548,034 likelihood rows, of which 46,064,333 are
+preparatory and 68,483,701 belong to retained sampling. LNR, LBA and crossed
+32 x 20 reproduce the fixed-length reference draw hashes exactly. Across all
+40 benchmark fits, including development trials and replays, the recorded cost
+is 611,950,349 likelihood rows. No readiness calculation charges likelihood rows.
+
+## Single-subject fitting (2026-10-17)
+
+Models without random effects now use the existing learned transport and
+Student-t generalized elliptical slice kernel after guided warmup.
+`coefficient_model(..., group=NULL)` constructs one coefficient vector with its
+Gaussian prior and retains the observation design for reporting. The fixed-only
+path previously skipped `adapt` and retained guided Metropolis proposals.
+The new path refits the triangular shear and power warp during discarded
+adaptation, then freezes them. Quadratic-guide learning stops when the fixed-only
+transport takes over. Native chains use the existing parallel executor.
+
+For the frozen map `z=T(beta)` and Student reference `q`, the slice residual is
+`log L(beta) + log N(beta; mu, Sigma) + log|det D T^-1(z)| - log q(z)`.
+The shear has unit determinant; the power warp supplies the inverse Jacobian.
+The likelihood is evaluated at every slice candidate and cached at accepted
+states. No likelihood derivatives or extra map-training evaluations are needed.
+This uses the augmentation in [Nishihara et al. (2014)](https://www.jmlr.org/papers/v15/nishihara14a.html)
+and the transformed-target principle in [Cabezas and Nemeth](https://arxiv.org/abs/2210.10644).
+The current [AGESS paper](https://arxiv.org/abs/2605.21659) addresses adaptive
+reference mismatch with diminishing adaptation; this implementation instead
+freezes its learned map. [Multiproposal ESS](https://arxiv.org/abs/2602.22358)
+provides a parallel value-only extension with additional candidate evaluations.
+That alternative was reviewed, not implemented or benchmarked here. None of
+these papers establishes the likelihood-efficiency gains measured below.
+
+The cases use the first Forstmann participant, retaining 60 evenly spaced trials
+within each of the three speed/accuracy conditions, without RT rounding.
+DDM has eight coefficients (`v~S`, `a~E`, `t0~1`, `sv~1`, `Z~1`), LNR eleven
+(`m~lM*E`, `s~lM`, `t0~E`), and LBA nine (`v~lM`, `sv~lM`, `B~E+lR`, `A~1`,
+`t0~1`, fixing the base `sv` coefficient to zero). All Gaussian coefficient
+priors have identity covariance and zero means except `t0`, whose mean is
+`log(.25)`. Both engines call the same native EMC2 likelihood context, including
+its bounds, mappings and per-trial `log(1e-10)` floor.
+
+The EMC2 comparison uses `joint_move` commit
+`8b257e3d2bf3cdf7501bdb361d7cbb2f407e26a3` with the existing local build settings.
+A separate installation adds atomic likelihood counters only. The EMC2 working
+tree was not changed. Its stages are preburn 50, burn 450, adapt 1,000 and sample
+3,000, with the default particle settings. BYOM uses warmup/adapt limits 500/1,000
+and its automatic construction. Both use four chains, 3,000 retained draws per
+chain, seed 20261017 and an eight-core limit. Runs were sequential. Timings cover
+fitting; likelihood costs include initialization, adaptation and rejection.
+Diagnostics below cover every sampled coefficient.
+
+| Model | Sampler | Seconds | Likelihood rows | Minimum ESS | Median ESS | Maximum Rhat |
+|---|---|---:|---:|---:|---:|---:|
+| DDM | Previous fixed-only BYOM | 0.321 | 42,508 | 2,660 | 4,282 | 1.0022 |
+| DDM | Transported BYOM | 0.344 | 52,876 | 6,079 | 6,680 | 1.0011 |
+| DDM | EMC2 | 2.473 | 1,212,308 | 5,616 | 6,547 | 1.0008 |
+| LNR | Previous fixed-only BYOM | 0.518 | 49,197 | 13 | 29 | 1.2304 |
+| LNR | Transported BYOM | 0.658 | 86,819 | 1,056 | 1,592 | 1.0044 |
+| LNR | EMC2 | 5.169 | 2,393,101 | 2,242 | 3,395 | 1.0011 |
+| LBA | Previous fixed-only BYOM | 0.564 | 46,778 | 59 | 336 | 1.0718 |
+| LBA | Transported BYOM | 0.707 | 72,117 | 1,536 | 2,284 | 1.0051 |
+| LBA | EMC2 | 6.054 | 1,767,682 | 1,999 | 3,638 | 1.0019 |
+
+Relative to EMC2, minimum ESS per total likelihood row improves by 24.82, 12.98
+and 18.83 times for DDM, LNR and LBA; minimum ESS per second improves by 7.78,
+3.70 and 6.58 times. EMC2 retains higher absolute ESS on LNR and LBA. The largest
+posterior-mean difference is 2.73 combined estimated Monte Carlo standard errors
+across 28 coefficients. These are single-seed comparisons on 180-trial datasets.
+DDM stopped at 204 warmup and 208 adaptation sweeps; LNR and LBA used both limits.
+
+| Model | BYOM preparation / production rows | BYOM rows/callback | EMC2 rows/callback | BYOM grouped rows |
+|---|---:|---:|---:|---:|
+| DDM | 31,452 / 21,424 | 2.025 | 65.872 | 54.46% |
+| LNR | 51,315 / 35,504 | 1.585 | 130.032 | 39.71% |
+| LBA | 44,937 / 27,180 | 1.719 | 96.049 | 44.93% |
+
+EMC2 groups 100% of rows into same-subject batches larger than one. BYOM uses
+more callbacks but many fewer likelihood rows. Native and R checks passed,
+including the analytic Gaussian posterior, mapped coefficient reporting, cache
+consistency and exact checkpoint continuation across both learning phases and
+changing core counts. The batched-chain test caught and repaired an indexing
+error in the first implementation. Hierarchical DDM25 and LNR replayed their
+previous draw hashes exactly, using 2,156,256 and 2,306,683 rows respectively.
+The final constructor and removal of unused guide learning also preserve the
+three successful single-subject draw hashes.
+
+[Summary](build/single-subject-20261017/summary.csv) and
+[coordinate diagnostics](build/single-subject-20261017/coordinates.csv) retain
+cost breakdowns, callback seconds, ESS and Rhat. Compact records include priors,
+seeds, phase histories and library hashes. The source patches and instrumented
+EMC2 installation are in the same directory. From LMM, run
+`Rscript build/single-subject-20261017/run.R lnr final` or replace `final` with
+`emc2` or `baseline`; replace `lnr` with `ddm` or `lba`. Run `collect.R` in that
+directory from LMM to rebuild the tables.
+
+## EMC2 trend mapping, 2026-10-17
+
+EMC2's BYOM branch now supplies native trend operations to BYOM's mapping plan.
+The same declarations drive likelihood mapping and individual draw extraction.
+This changes mapping infrastructure, not sampler transitions.
+
+All 21 built-in kernels agree with native EMC2 at matched effective settings,
+with maximum absolute mapping error 2.22e-16. Separate premap, pretransform,
+posttransform, shared-kernel and delta-reset cases agree within 5.56e-17.
+Two native setup errors were corrected. Accumulator push mode now receives its
+boundary flags before kernel initialization, and belief kernels retain the
+requested grid resolution. Push mode was checked against the ordinary delta
+recurrence for identical accumulator inputs. Native DBM/TPM comparisons used
+100 grid points because the original initialization overwrites other requests.
+
+Checks cover condition-dependent kernel parameters, shared weights, chained
+parameter dependencies, coding before compression, individual prior extraction,
+formula averaging and serialization. Compressed and uncompressed likelihoods
+agree within 1e-12; one-core and eight-core likelihood batches are identical.
+A four-chain delta-trend fit with 30 warmup, 30 adaptation and 30 retained sweeps,
+seed 41, used 61,262 likelihood rows and returned finite log likelihoods. This is
+an integration check, not an efficiency or convergence comparison. The existing
+BYOM coefficient-model and EMC2 mapping/posterior checks passed.
+
+Scripts, native reference values and logs are in
+[build/trends-20261017](build/trends-20261017). From LMM, run
+`Rscript build/trends-20261017/check.R`, `kernels-check.R` or `integration.R`
+with the same directory prefix for the latter two. The integration EMC2 library
+is private to that directory; the default native EMC2 installation is unchanged.
+
+## Sequential predictive feedback, 2026-10-17
+
+EMC2 owns a native trial loop, response generators and feedback callbacks.
+BYOM adds a generic mapping cursor with prediction, feedback advancement and
+state reset. The full-history and incremental paths call the same trend-kernel
+prediction/update methods. Designs and operation buffers are prepared once;
+feedback changes data channels without rebuilding designs. AccumulatR exposes
+its existing race generator through a reusable one-trial native workspace.
+
+With seed 41, generated feedback replayed through ordinary fitting mapping
+agrees within 1e-12 for all ten sequential kernel families on LNR, delta push
+mode, DDM and LBA. Changing the original responses and rewards leaves generated
+responses, times and trajectories identical at the same seed. Further checks
+cover shared kernels across mapping phases, condition-dependent learning rates,
+accumulator-dependent initial values and final-trial resets. The refactor also
+corrects Rescorla-Wagner's previously skipped reset on the final selected row.
+All 21 built-in full-history kernel comparisons against native EMC2 still pass
+at their matched effective settings. Native custom row-wise mapping passes too.
+
+AccumulatR native and batch generation are identical at matched seeds with zero
+trend weight, including ranked outcomes, missing responses and mixture
+components. Nonzero-weight feedback replay passes for these cases. An
+8-process predictive run with eight participants, two replicates and seed 45
+preserves separate state and reproduces each generated trajectory on replay.
+The existing BYOM coefficient-model and EMC2 mapping/posterior checks, native
+incremental mapping check and AccumulatR simulation-context check passed.
+
+The native DDM generator uses Drugowitsch's alternating-series rejection method,
+following WienR. Across three drift/boundary/start settings with 12,000 draws
+each, choice probabilities and mean decision times differ from their analytic
+values by at most 1.63 estimated standard errors. The settings and individual
+results are in `diffusion.csv`; this checks those moments, not the entire density.
+
+A seed-53 LNR timing probe with delta feedback, 50 replicates and two accumulators
+per trial took 0.032, 0.049 and 0.108 seconds for 1,000, 2,000 and 4,000 trials per
+replicate, respectively. These timings include native mapping setup, simulation
+and returned data assembly after observation preparation and callback compilation.
+They are scaling measurements, not comparisons with the original R simulation.
+Trials within a participant remain ordered; predictive parallelism distributes
+participants across independent processes.
+
+Reproduce from LMM with `Rscript build/sequential-20261017/check.R`, followed by
+`more.R`, `diffusion.R` or `timing.R` in that same directory. Scripts and compact
+logs are in [build/sequential-20261017](build/sequential-20261017). EMC2 is installed
+only in the private integration library under `build/trends-20261017/library`.
+Custom ordered kernels with only a full-history callback still require an
+incremental implementation before they can use generated feedback.

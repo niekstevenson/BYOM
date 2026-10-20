@@ -1,9 +1,11 @@
 \name{bridge_sampling}
 \alias{bridge_sampling}
+\alias{bridge_sampling.byom_fit}
 \alias{print.byom_bridge}
 \title{Warp-III Marginal Likelihood Estimation}
 \usage{
-bridge_sampling(x, cores = 1L, repetitions = 1L, seed = 20261006,
+bridge_sampling(x, ...)
+\method{bridge_sampling}{byom_fit}(x, cores = 1L, repetitions = 1L, seed = 20261006,
                 model = NULL)
 \method{print}{byom_bridge}(x, ...)
 }
@@ -27,6 +29,16 @@ the declared Gaussian/Huang--Wand priors, and the original likelihood.
 Target evaluation, warping and bridge solving run in C++.
 }
 \details{
+\code{assess(x, method = "evidence")} uses this estimator and reports
+\eqn{-2\log p(y\mid M)} alongside the log evidence and bridge diagnostics.
+Evidence assessments passed through \code{compare()} to
+\code{model_average(..., method = "bma")} reuse the stored estimates.
+An existing result can also be supplied as \code{assess(x, method = "evidence", bridge = result)}
+or in the named \code{bridge} list of \code{model_average()}.
+Model evidence evaluates the full prior specification. It can favor different
+models from LOO even when both calculations are correct; see the
+\href{https://mc-stan.org/loo/articles/online-only/faq.html}{loo cross-validation FAQ}.
+
 The first quarter of each chain fits two representations, and the second
 quarter selects the one with lower mean log-target minus normalized Gaussian
 log-proposal density. Both targets have the same evidence, so this compares
@@ -97,6 +109,8 @@ A \code{byom_bridge} list containing:
   mean log-target minus log-proposal densities (lower is better).
   \item \code{cost}: added likelihood rows, callbacks, observations and batching.
   \item \code{seconds}, \code{wall_seconds}: component and total elapsed times.
+  \item \code{model}, \code{observations}: the model specification and likelihood
+  metadata used to match cached results to subsequent assessments.
 }
 }
 \references{

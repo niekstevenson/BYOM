@@ -52,21 +52,13 @@ Guide fit_quadratic(Scorer &, const State &, int components = 4,
                     const std::string &stage = "construction",
                     const std::vector<int> &selected = {});
 
-struct RegressionFit {
-  double ridge_penalty = 0, effective_parameters = 0, gcv = 0;
-  bool unchanged = false;
-  int design_rank = 0, negative_curvature = 0;
-  template <class A> void serialize(A &a) {
-    a(ridge_penalty, effective_parameters, gcv, unchanged, design_rank, negative_curvature);
-  }
-};
 struct PaidPair {
   Vec old_value, new_value;
   double old_log = 0, new_log = 0;
   template <class A> void serialize(A &a) { a(old_value, new_value, old_log, new_log); }
 };
-std::pair<QuadraticGuide, RegressionFit> fit_quadratic_pairs(const QuadraticGuide&, int factor,
-                                                          const std::deque<PaidPair>&);
+QuadraticGuide fit_quadratic_pairs(const QuadraticGuide&, int factor,
+                                   const std::deque<PaidPair>&);
 struct GuideFactorHistory {
   std::deque<PaidPair> recent;
   std::vector<PaidPair> window, archive;
@@ -75,44 +67,28 @@ struct GuideFactorHistory {
   QuadraticGuide pending;
   long long window_seen = 0, seen = 0, checked = 0, unsupported = 0;
   long long prospective_rows = 0, attempts = 0, accepted = 0, promoted = 0;
-  double old_loss = 0, new_loss = 0;
+  int archived_pairs = 0;
   template <class A> void serialize(A &a) {
     a(recent, window, archive, archive_center, archive_scale, archive_initialized, pending_ready,
       pending, window_seen, seen, checked, unsupported,
-      prospective_rows, attempts, accepted, promoted, old_loss, new_loss);
+      prospective_rows, attempts, accepted, promoted, archived_pairs);
   }
-};
-struct GuideFactorEvent {
-  int factor = 0, selected = 0, training_pairs = 0, validation_pairs = 0, archive_pairs = 0;
-  bool installed = false, regression_selected = false;
-  double archive_before = 0, archive_after = 0, old_loss = 0, new_loss = 0, selected_loss = 0;
-  RegressionFit fit;
-  template <class A> void serialize(A &a) {
-    a(factor, selected, training_pairs, validation_pairs, archive_pairs, installed,
-      regression_selected, archive_before, archive_after, old_loss, new_loss, selected_loss, fit);
-  }
-};
-struct GuideEvent {
-  int sweep = 0;
-  std::string stage;
-  std::vector<GuideFactorEvent> factors;
-  template <class A> void serialize(A &a) { a(sweep, stage, factors); }
 };
 class GuideController {
 public:
   static constexpr int capacity = 256;
   Guide guide;
   RNG rng;
-  int updates = 0, last_sweep = -1;
+  int updates = 0;
   std::vector<GuideFactorHistory> history;
-  std::deque<GuideEvent> events;
   GuideController() = default;
   GuideController(const Guide &, unsigned long long seed);
   void observe(int factor, const Mat &old_predictors, const Mat &new_predictors,
                const Vec &old_logs, const Vec &new_logs);
-  const Guide &update(int sweep, const std::string &stage, int cores = 1);
+  void update(bool final = false, int cores = 1);
+  void finish();
   template <class A> void serialize(A &a) {
-    a(guide, rng, updates, last_sweep, history, events);
+    a(guide, rng, updates, history);
   }
 };
 
@@ -143,33 +119,29 @@ struct LocalTermRecord {
   std::vector<Vec> centers, feature_variance;
   std::vector<Mat> choleskies, projections;
   std::vector<RewardObservation> reward_observations;
-  VariancePrior variance_prior;
   double drift = 0;
   template <class A> void serialize(A &a) {
     a(methods, visits, scores, current_scores, uncertainty, probabilities, production_updates,
       production_rows, rows, mh_updates, trace, centers, feature_variance, choleskies, projections,
-      reward_observations, variance_prior, drift);
+      reward_observations, drift);
   }
 };
 class LocalController {
 public:
   RNG rng;
-  int chains = 0, completed_windows = 0, sweeps = 0, window = 64;
+  int chains = 0, completed_windows = 0;
   double previous_rows = 0;
   bool frozen = false;
-  std::string stage = "warmup";
   std::vector<LocalTermRecord> terms;
   LocalController() = default;
   LocalController(const Model &, int chains, unsigned long long seed);
-  std::vector<std::vector<int>> methods();
-  void begin_production() { stage = "production"; }
+  std::vector<std::vector<int>> methods() const;
   void observe_level(int term, int level, int dimension, long long rows);
   Vec scale_gain(int term) const;
   void observe_sweep(const Model &, const State &, double total_rows);
-  bool update(bool final = false, const std::string &stage = "warmup", int cores = 1);
+  void update(int sweeps, bool final = false, int cores = 1);
   template <class A> void serialize(A &a) {
-    a(rng, chains, completed_windows, sweeps, window, previous_rows, frozen,
-      stage, terms);
+    a(rng, chains, completed_windows, previous_rows, frozen, terms);
   }
 
 private:

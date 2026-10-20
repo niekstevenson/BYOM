@@ -28,6 +28,8 @@ public:
     LocalTransport& operator=(LocalTransport&&) noexcept;
     ~LocalTransport();
     bool empty() const;
+    const StudentReference& fixed_reference(int block) const;
+    double fixed_transform(Vec&, bool encode, int block) const;
     Reference reference(const Vec& current, const Mat& predictors, const Vec& prior_mean,
                         const Mat& prior_factor, double prior_df, const Mat& prior_precision,
                         int term, int level, int block) const;

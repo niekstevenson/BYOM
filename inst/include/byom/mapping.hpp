@@ -1,12 +1,12 @@
 #pragma once
 #include "core.hpp"
 #include <unordered_map>
+#include <memory>
 
 namespace byom {
 
-// Phase specifies WHEN an operation runs, not its mathematical type. A link
-// for a trend's own parameter can therefore run within Premap, before the
-// trend consumes it. Operations retain their declared order within a phase.
+// Phases order parameter versions; dependencies determine execution order.
+// Auxiliary designs and links can execute before their usual phase when needed.
 enum class MappingPhase { Premap, Map, Pretransform, Transform, Posttransform };
 enum class Link { Identity, Exp, Probit, Logit };
 
@@ -19,23 +19,34 @@ struct LinkTransform {
 };
 
 struct MappingScratch {
-    // Executor buffers may be compact. Custom stages use named inputs and matrices.
     std::vector<Mat> inputs, outputs;
-    std::unordered_map<std::string, Mat> matrices;
-    void reset() { matrices.clear(); }
+    std::vector<std::shared_ptr<void>> workspace;
 };
 
-using MappingFunction = std::function<void(const Mat&, Eigen::Ref<Mat>, MappingScratch&)>;
+using MappingFunction = std::function<void(const Mat&, Eigen::Ref<Mat>, void*)>;
+using MappingStep = std::function<void(const Mat&, Eigen::Ref<Mat>, void*, int)>;
+
+struct MappingCursor {
+    std::vector<Mat> inputs, outputs;
+    std::vector<std::shared_ptr<void>> workspace;
+    Mat data;
+};
 
 struct MappingOperation {
     std::string name;
     MappingPhase phase = MappingPhase::Map;
     std::vector<std::string> inputs, outputs;
     int rows = 0; // Zero permits any trial count; built-in designs fix this at setup.
-    // The function receives only its named inputs (trial rows × channels).
-    // Captures must be immutable prepared data. All mutable kernel state and
-    // shared-output caches belong in scratch, which is reset per candidate.
+    // Row-wise operations depend only on the supplied input values. Ordered
+    // operations retain all rows. Mutable state is private to each workspace.
+    bool rowwise = false;
+    std::function<std::shared_ptr<void>()> prepare;
     MappingFunction apply;
+    // Ordered operations expose a prediction and an optional state update.
+    // Row-wise operations use apply automatically. Row indices are original.
+    MappingStep step;
+    std::function<void(const Mat&, void*, int)> advance;
+    std::function<void(void*)> reset;
 };
 
 // A coefficient channel is replicated down trial rows. Premap operations may
@@ -51,6 +62,14 @@ public:
     // Recompile after editing declarations; providers capture prepared plans as const.
     void compile();
     void prepare(MappingScratch& scratch) const;
+    void prepare(MappingCursor& cursor) const;
+    // Reset operation state between replicates. The caller owns cursor.data.
+    void reset(MappingCursor& cursor) const;
+    // Predict rows of an observation, write its feedback into cursor.data, then
+    // advance those rows in the same order. All buffers are prepared once.
+    void evaluate_row(const Vec& coefficients, MappingCursor& cursor, int row,
+                      Eigen::Ref<Mat> output) const;
+    void advance_row(const Vec& coefficients, MappingCursor& cursor, int row) const;
     // Rows guaranteed to have identical output values, for provider preparation.
     std::vector<std::vector<int>> output_groups(int column) const;
     // Prepared native providers guarantee dimensions; output is column-major.
@@ -68,9 +87,23 @@ private:
         std::vector<Channel> inputs;
         std::vector<int> representatives, row_index;
         MappingFunction apply;
+        MappingStep step;
+        bool refresh;
+        int declaration;
     };
     std::vector<Channel> outputs_;
     std::vector<BoundOperation> bound_;
+    void row_inputs(const Vec&, MappingCursor&, int operation, int row) const;
+};
+
+// A provider prepares one plan per individual on the original observation rows.
+// Each plan returns linear channels followed by natural channels. Inputs are
+// sampled coefficients followed by constants; groups index coefficient_draws().
+struct ObservationMapping {
+    std::vector<MappingPlan> plans;
+    std::vector<std::vector<int>> rows;
+    std::vector<int> groups;
+    Vec coefficients;
 };
 
 MappingOperation design_operation(std::string name,

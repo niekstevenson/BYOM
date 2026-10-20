@@ -17,9 +17,10 @@ build/native/byom_benchmark examples/benchmarks/data/lnr.dat build/native-benchm
 build/native/byom_benchmark examples/benchmarks/data/crossed.dat build/native-benchmarks/crossed 1500 500
 ```
 
-The arguments are fixture, output prefix, retained iterations and warmup.
+The arguments are fixture, output prefix, retained iterations and the warmup limit.
 All runs use four chains and seed 20260924, with automatic population discovery
-and 1,000 discarded adaptation sweeps after warmup. Guides and tuning remain frozen
+and up to 1,000 discarded adaptation sweeps after warmup. Both learning phases
+can stop early. Guides and tuning remain frozen
 during retained sampling. The run writes a checkpoint, diagnostics/cost JSON and a
 separate parity record. Passing only the fixture runs the likelihood comparison.
 Appending `--summarize` regenerates diagnostics from the saved checkpoint without

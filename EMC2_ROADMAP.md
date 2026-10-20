@@ -12,9 +12,18 @@ retained designs and supported transformations; population moments integrate ove
 new population units, separately for each random level. Individual draws describe
 fitted units. No new-data interface is required.
 
-BYOM's mapping operations have premap, pretransform and posttransform stages.
-Executing EMC2 trends and reporting arbitrary nonlinear operations remain separate
-work; neither should be silently treated as an affine Gaussian transformation.
+EMC2 supplies trend kernels and bases as native BYOM mapping operations.
+BYOM resolves their dependencies once, builds designs for ordinary and trend
+parameters, and executes the same mapping for likelihoods and individual draws.
+Ordered kernels retain trial histories; row-wise operations can reuse identical
+inputs. Population summaries retain the baseline and trend parameters rather
+than integrate over nonlinear trajectories.
+
+EMC2 also owns the sequential simulation loop and native feedback callbacks.
+BYOM exposes incremental mapping with private state, using the retained designs
+and links. EMC2 predicts each trial, generates its response, then advances the
+same trend kernel used for likelihood mapping. AccumulatR supplies reusable
+native race simulation workspaces.
 
 The current integration and deferred features are listed in
 [examples/emc2/STATUS.md](examples/emc2/STATUS.md). The detailed original roadmap

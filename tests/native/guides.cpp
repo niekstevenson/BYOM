@@ -158,7 +158,7 @@ int main() {
       right.row(i) << .1 * t + std::cos(t * .9), std::sin(t * .3) - .04 * t;
     }
     guidance.observe(0, left, right, log_likelihood(0, left), log_likelihood(0, right));
-    guidance.update(window + 1, "warmup");
+    guidance.update();
     require(guidance.history[0].accepted == window);
   }
   require((guidance.guide.first_chart().precisions[0] - curvature).norm() < 1e-10);
@@ -179,7 +179,7 @@ int main() {
   a.predictors = {Mat(2, 2)};
   b.predictors = {Mat(4, 2)};
   for (int window = 0; window < 3; ++window) {
-    const int steps = original.window;
+    const int steps = 64 + window;
     for (int t = 0; t < steps; ++t) {
       for (int c = 0; c < 2; ++c)
         for (int j = 0; j < 2; ++j)
@@ -192,8 +192,8 @@ int main() {
       original.observe_sweep(model, a, 2);
       duplicated.observe_sweep(model, b, 4);
     }
-    original.update();
-    duplicated.update();
+    original.update(steps);
+    duplicated.update(steps);
     const auto &left = original.terms[0];
     const auto &right = duplicated.terms[0];
     require(std::abs(left.reward_observations.back().rewards[0] -

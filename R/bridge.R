@@ -16,9 +16,11 @@
 #' @return A byom_bridge with logml, conditional log-scale mcse, overlap,
 #'   posterior/proposal effective draws, convergence and added likelihood cost.
 #' @export
-bridge_sampling <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
+bridge_sampling <- function(x, ...) UseMethod("bridge_sampling")
+
+#' @export
+bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
                             model = NULL) {
-  if (!inherits(x, "byom_fit")) stop("x must be a posterior result from sample_mcmc()")
   providers <- x$likelihoods
   if (!is.null(model)) {
     if (!inherits(model, "byom_model") || !identical(model$graph, x$model))
@@ -28,8 +30,18 @@ bridge_sampling <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
   if (!length(providers)) stop("Supply the original model to provide its likelihoods")
   out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), x$draws,
                     cores, repetitions, seed)
+  out$model <- x$model
+  out$observations <- lapply(providers, `[[`, "observations")
   if (any(!out$converged)) warning("Bridge equation did not converge; inspect overlap and effective draws")
   structure(out, class = "byom_bridge")
+}
+
+.bridge_check <- function(bridge, x) {
+  if (!inherits(bridge, "byom_bridge") || !inherits(x, "byom_fit") ||
+      !identical(bridge$model, x$model) ||
+      !identical(bridge$observations, lapply(x$likelihoods, `[[`, "observations")))
+    stop("bridge must be a bridge_sampling() result for the same model and observations")
+  bridge
 }
 
 #' @export

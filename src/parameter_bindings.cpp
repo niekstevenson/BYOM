@@ -45,7 +45,8 @@ Rcpp::List cpp_prior(Rcpp::List graph, int iterations, double seed, bool effects
 
 // [[Rcpp::export]]
 SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
-               std::string scale, SEXP formula) {
+               std::string scale, SEXP formula, SEXP mapping = R_NilValue,
+               SEXP coefficients = R_NilValue) {
     using byom::DrawSelection; using byom::DrawScale;
     DrawSelection selected;
     if (selection == "individual") selected = DrawSelection::Individual;
@@ -64,19 +65,58 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     const bool matrix_result = selected == DrawSelection::Covariance || selected == DrawSelection::Correlation;
     const bool coefficient = transformed == DrawScale::Coefficient;
     auto model = model_value(graph);
+    const bool fixed_coefficients = mean || (individual && model.terms.empty());
     std::optional<std::string> rhs;
     if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
     if (coefficient && rhs) stop("a marginalization formula cannot be used on the coefficient scale");
-    byom::DrawQuery query(model, selected, transformed,
-        coefficient ? byom::SummaryPlan{} : byom::summary_plan(model, rhs, selected));
-    const auto& plan = query.plan();
+    auto plan = coefficient ? byom::SummaryPlan{} : byom::summary_plan(model, rhs, selected);
+    std::unique_ptr<byom::DrawQuery> query;
+    if (Rf_isNull(mapping)) {
+        query = std::make_unique<byom::DrawQuery>(model, selected, transformed, std::move(plan));
+        plan = query->plan();
+    }
+    byom::ObservationMapping* native = nullptr;
+    std::vector<byom::MappingScratch> scratch;
+    std::vector<byom::Mat> mapped;
+    byom::Mat observation_values;
+    byom::Vec candidate;
+    NumericVector alpha;
+    IntegerVector alpha_dim;
+    if (!Rf_isNull(mapping)) {
+        if (!individual || coefficient || TYPEOF(mapping) != EXTPTRSXP ||
+            R_ExternalPtrTag(mapping) != Rf_install("byom_observation_mapping") ||
+            !R_ExternalPtrAddr(mapping)) stop("invalid native observation mapping");
+        native = static_cast<byom::ObservationMapping*>(R_ExternalPtrAddr(mapping));
+        alpha = NumericVector(coefficients);
+        alpha_dim = alpha.attr("dim");
+        if (alpha_dim.size() != 4 || native->plans.size() != native->rows.size() ||
+            native->groups.size() != native->plans.size() ||
+            native->coefficients.size() < alpha_dim[3]) stop("invalid observation mapping dimensions");
+        std::vector<int> seen(model.factor_count());
+        for (int g = 0; g < int(native->plans.size()); ++g) {
+            const auto& p = native->plans[g];
+            if (p.rows != int(native->rows[g].size()) || int(p.output_names.size()) != 2 * model.response_count() ||
+                int(p.coefficient_names.size()) != native->coefficients.size() ||
+                native->groups[g] < 0 || native->groups[g] >= alpha_dim[2])
+                stop("observation mapping does not match reporting rows or parameters");
+            for (int r : native->rows[g]) {
+                if (r < 0 || r >= model.factor_count() || seen[r]++) stop("invalid observation row index");
+            }
+            scratch.emplace_back(); p.prepare(scratch.back());
+            mapped.emplace_back(p.rows, p.output_names.size());
+        }
+        if (std::find(seen.begin(), seen.end(), 0) != seen.end()) stop("observation mapping omits rows");
+        candidate = native->coefficients;
+        observation_values.resize(model.factor_count(), model.response_count());
+    }
     DrawArray beta(draws["fixed"], model.fixed_dimension);
     DrawArray other(draws[individual ? "effects" : "covariance"],
                     individual ? model.effect_dimension : model.covariance_dimension);
     if (beta.chains != other.chains || beta.iterations != other.iterations)
         stop("joint draw arrays have different chain or iteration counts");
     const int C = beta.chains, N = beta.iterations;
-    const int count = coefficient ? (mean ? 1 : model.terms.size()) : plan.profiles.size();
+    if (native && (alpha_dim[0] != C || alpha_dim[1] != N)) stop("mapping draws are not aligned");
+    const int count = coefficient ? (fixed_coefficients ? 1 : model.terms.size()) : plan.profiles.size();
     List output(count);
     CharacterVector names(count);
     std::vector<NumericVector> arrays;
@@ -84,9 +124,9 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
         std::vector<int> shape{C, N};
         List labels = List::create(R_NilValue, R_NilValue);
         if (coefficient) {
-            if (mean) {
+            if (fixed_coefficients) {
                 shape.push_back(model.fixed_dimension); labels.push_back(wrap(fixed_names(model)));
-                names[b] = "mean";
+                names[b] = individual ? "individual" : "mean";
             } else {
                 const auto& term = model.terms[b];
                 names[b] = term.name;
@@ -120,13 +160,34 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     for (int n = 0; n < N; ++n) {
         if (n % 64 == 0) Rcpp::checkUserInterrupt();
         for (int c = 0; c < C; ++c) {
-            auto values = query.evaluate(beta.row(c, n), other.row(c, n));
+            std::vector<byom::Mat> values;
+            if (native) {
+                for (int g = 0; g < int(native->plans.size()); ++g) {
+                    for (int j = 0; j < alpha_dim[3]; ++j)
+                        candidate[j] = alpha[c + R_xlen_t(C) * (n + R_xlen_t(N) *
+                            (native->groups[g] + R_xlen_t(alpha_dim[2]) * j))];
+                    native->plans[g].evaluate_into(candidate, scratch[g], mapped[g].data());
+                    int start = transformed == DrawScale::Natural ? model.response_count() : 0;
+                    for (int p = 0; p < model.response_count(); ++p)
+                        for (int r = 0; r < mapped[g].rows(); ++r)
+                            observation_values(native->rows[g][r], p) = mapped[g](r, start + p);
+                }
+                for (const auto& profile : plan.profiles) {
+                    byom::Mat value = byom::Mat::Zero(profile.cells.size(), model.response_count());
+                    for (int q = 0; q < int(profile.cells.size()); ++q) {
+                        const auto& cell = profile.cells[q];
+                        for (int r = 0; r < int(cell.rows.size()); ++r)
+                            value.row(q) += cell.weights[r] * observation_values.row(cell.rows[r]);
+                    }
+                    values.push_back(std::move(value));
+                }
+            } else values = query->evaluate(beta.row(c, n), other.row(c, n));
             for (int b = 0; b < count; ++b)
                 for (R_xlen_t k = 0; k < values[b].size(); ++k)
                     arrays[b][c + R_xlen_t(C) * (n + R_xlen_t(N) * k)] = values[b].data()[k];
         }
     }
     output.attr("names") = names;
-    if ((coefficient && mean) || (!coefficient && !rhs && (individual || mean))) return output[0];
+    if ((coefficient && fixed_coefficients) || (!coefficient && !rhs && (individual || mean))) return output[0];
     return output;
 }

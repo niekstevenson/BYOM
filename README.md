@@ -52,8 +52,9 @@ The main tuning arguments are:
 
 | Argument | Default | Effect |
 |---|---:|---|
-| `warmup` | `500L` | Discarded sweeps before fitting the local maps. |
-| `adapt` | `1000L` | Discarded sweeps with the fitted local maps, after warmup. |
+| `warmup` | `500L` | Maximum discarded sweeps before fitting the local maps. |
+| `adapt` | `1000L` | Maximum discarded sweeps with the fitted local maps, after warmup. |
+| `early_stop` | `TRUE` | End either phase when readiness persists across two learning windows. |
 | `refit_every` | `125L` | Map refit interval during adaptation; zero keeps the initial map. |
 | `collapsed_every` | `1L` | Iterations between collapsed sweeps, replacing the conditional sweep when due. |
 | `hierarchy_sweeps` | `4L` | Likelihood-free population/effect/covariance sweeps per iteration. |
@@ -93,6 +94,21 @@ matrices. The likelihood provider receives coefficient candidates; BYOM's native
 mapping API applies those same matrices and links to trial rows. `draws()` uses
 the retained observation design for both prior and posterior parameters.
 
+Omit `group` (or use `group = NULL`) to fit one individual. The supplied
+`prior$mean` and `prior$covariance` then describe that individual's coefficients;
+there is no population distribution to estimate.
+
+```r
+model <- coefficient_model(designs, data, likelihood = my_likelihood,
+                           prior = list(mean = mu, covariance = Sigma))
+fit <- sample_mcmc(model, iterations = 3000, cores = 8)
+draws(fit, "individual", "coefficient")
+draws(fit, "individual", "natural")
+```
+
+The same sampler learns a nonlinear transport during warmup/adaptation and uses
+frozen generalized elliptical slice updates during retained sampling.
+
 Named `mean_designs` add population regressions; omitted coefficients keep an
 intercept. `prior` specifies the Gaussian mean/covariance and Huang--Wand df/scale.
 `covariance_blocks` partitions coefficient names into independent covariance blocks. Named
@@ -119,6 +135,9 @@ trial rows; equivalence is compiled once from the declared mapping.
 
 `new_individuals(fit, seed)` keeps each joint population draw and generates new
 Gaussian random levels at the existing design profiles and sharing identities.
+Use `groups = "participant"` to regenerate participants while retaining fitted
+items, or `groups = "item"` for the reverse. All terms sharing a selected grouping
+are regenerated together; other effects retain their joint draw alignment.
 It evaluates no likelihood and does not copy a fitted likelihood cache.
 
 ## Bring a compiled likelihood
@@ -183,8 +202,12 @@ block from up to 512 recent coefficient states per chain.
 
 The discarded `adapt` phase uses full-block mapped slice while refining guides
 and tuning. Maps are refitted every `refit_every` sweeps before the final
-adaptation boundary. With the defaults, refits occur every 125 sweeps through
-sweep 875 of the 1,000 discarded adaptation sweeps.
+adaptation boundary. With the defaults, refits occur every 125 sweeps, through
+sweep 875 if adaptation uses the full allowance.
+Both learning phases can stop early. Window checks use chain agreement,
+effective sample sizes and, before freezing, proposal-scale stability.
+`fit$learning` reports actual lengths and the readiness history.
+Use `early_stop = FALSE` for fixed phase lengths.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
 learned Student-t reference with five degrees of freedom and three guided references
 with 30. The learned and one guided reference use Yeo–Johnson-transformed shear
@@ -260,7 +283,8 @@ draws(prior, "mean", "natural")      # population means, one result per draw
 
 Selections are `individual`, `mean`, `variance`, `covariance` and `correlation`.
 On the coefficient scale, individuals are random deviations, returned separately
-for each term. On linear/natural scales, individuals include fixed coefficients
+for each term. Without random effects, this selection returns the fixed
+coefficients directly. On linear/natural scales, individuals include fixed coefficients
 and all present random terms. The other selections integrate Gaussian random
 effects conditional on each population draw; they describe population
 heterogeneity, not posterior uncertainty in an estimated mean.
@@ -359,6 +383,45 @@ The scalar must have a finite, positive prior density at the null. Obvious
 discrete, singular and boundary tests are rejected; arbitrary functions still
 require that assumption. See `?hypothesis` for the conditioning interpretation
 and numerical limitations.
+
+## Assessment and model averaging
+
+```r
+assess(fit, method = c("loo", "waic", "dic", "bpic_approx"))
+comparison <- compare(list(a = fit_a, b = fit_b), holdout = ~ participant)
+summary(comparison)
+summary(comparison, by = ~ participant)
+average <- model_average(comparison)  # predictive stacking
+```
+
+Observation holdouts predict additional observations from fitted levels. Group
+holdouts integrate effects of levels absent from training. In crossed models,
+`~ participant:item` leaves out cells; `~ participant + item` with
+`method = "kfold"` predicts new levels on both axes. Sequential models use
+`method = "lfo"` with an initial prefix and forecast horizon.
+
+Assessment reuses saved likelihoods where possible and evaluates additional
+scores in native worker batches. `reloo = TRUE` refits units with poor PSIS
+diagnostics. Integration error and extra likelihood costs are returned separately.
+`bpic_approx` is the doubled DIC-penalty approximation. See `?assess` for the
+prediction targets and scoring details.
+
+`assess(fit, method = "evidence")` reports `-2 * log_evidence` from the existing
+bridge sampler, with its numerical error and diagnostics. This scores the whole
+dataset jointly under the prior (`holdout = "all"`). Evidence evaluates the full
+prior specification and can favor different models from LOO even when both
+calculations are correct. See the [loo FAQ](https://mc-stan.org/loo/articles/online-only/faq.html).
+
+```r
+evidence <- compare(list(a = fit_a, b = fit_b), method = "evidence", cores = 8)
+bma <- model_average(evidence, method = "bma")  # no additional likelihood calls
+```
+
+`model_average(..., method = "bma")` instead uses bridge evidence and prior model
+weights. `predict(average)` selects one model per complete replicate; custom
+BYOM likelihoods supply their simulation function through `fun`. Common-quantity
+averaging requires a named extraction function for each model through `quantity`,
+then `draws(average)` mixes complete draws of those aligned quantities.
 
 ## C++ build and focused checks
 

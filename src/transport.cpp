@@ -38,7 +38,7 @@ GaussianConditional conditional(const Mat &natural, const std::vector<Mat> &curv
 }
 Mat conditioned_effects(const Mat &current, const GaussianConditional &old,
                         const GaussianConditional &next) {
-    Mat out = current;
+    Mat out(current.rows(), current.cols());
     for (int g = 0; g < current.rows(); ++g) {
         Vec residual =
             old.precision_chol[g].transpose() * (current.row(g) - old.mean.row(g)).transpose();
@@ -80,14 +80,13 @@ std::pair<double, std::uint64_t> slice_scale(RNG &rng, double current, double st
     }
 }
 // Commit one coherent endpoint, including its exact factor caches.
-KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
+KernelStats finish_transport(Scorer &scorer, State &state,
                              std::vector<RNG> &rngs, const RandomTerm &t,
                              const std::vector<Mat> &candidate, const Mat &covariance,
                              const Vec &correction, const Vec &quadratic_change, const Vec &invalid,
                              const std::string &kernel, const std::string &stage, bool scalar) {
     const int C = state.chains(), F = t.affected.size();
     std::vector<Mat> proposed(F);
-    Vec rejected = invalid;
     for (int j = 0; j < F; ++j) {
         int f = t.affected[j], g = t.membership[f];
         proposed[j] = state.predictors[f];
@@ -101,17 +100,17 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
     }
     std::vector<int> valid;
     for (int c = 0; c < C; ++c)
-        if (!rejected[c])
+        if (!invalid[c])
             valid.push_back(c);
     Mat logs = scorer.changed_panel(t.affected, state, proposed, valid, kernel, stage);
     KernelStats out;
     out.accepted = Mat::Zero(C, 1);
     out.squared_jump = Mat::Zero(C, 2);
-    out.invalid = rejected;
+    out.invalid = invalid;
     out.energy_defect = correction;
     out.residual_change = Vec::Constant(C, std::numeric_limits<double>::quiet_NaN());
     for (int c = 0; c < C; ++c) {
-        if (rejected[c]) {
+        if (invalid[c]) {
             out.energy_defect[c] = std::numeric_limits<double>::quiet_NaN();
             continue;
         }
@@ -146,6 +145,66 @@ KernelStats finish_transport(const Model &model, Scorer &scorer, State &state,
     }
     return out;
 }
+template<bool Gradient>
+std::pair<double, Vec> collapsed_reference(const Vec &packed, const Mat &natural,
+                                          const std::vector<Mat> &curvature,
+                                          const Vec &prior_scale, double degrees) {
+    const int d = natural.cols();
+    Mat factor = unpack_covariance(packed, d);
+    Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
+    Vec log_rate(d);
+    Mat scaled_inverse, derivative;
+    if constexpr (Gradient) scaled_inverse = inverse;
+    for (int j = 0; j < d; ++j) {
+        log_rate[j] = logadd(std::log(degrees) + 2 * std::log(inverse.col(j).stableNorm()),
+                             -2 * std::log(prior_scale[j]));
+        if constexpr (Gradient)
+            scaled_inverse.col(j) *=
+                std::exp(.5 * (std::log(degrees + d) + std::log(degrees) - log_rate[j]));
+    }
+    double value = -(degrees + 2 * d) * factor.diagonal().array().log().sum() -
+                   .5 * (degrees + d) * log_rate.sum();
+    if constexpr (Gradient)
+        derivative = inverse.transpose() * (scaled_inverse * scaled_inverse.transpose() -
+                                            (degrees + 2 * d) * Mat::Identity(d, d));
+    for (int g = 0; g < natural.rows(); ++g) {
+        Mat weighted = curvature[g] * factor,
+            marginal = Mat::Identity(d, d) + factor.transpose() * weighted,
+            chol = cholesky(marginal);
+        Mat inv = precision(chol);
+        Vec linear = factor.transpose() * natural.row(g).transpose(), mean = inv * linear;
+        value -= chol.diagonal().array().log().sum();
+        value += .5 * linear.dot(mean);
+        if constexpr (Gradient)
+            derivative += natural.row(g).transpose() * mean.transpose() -
+                          weighted * (inv + mean * mean.transpose());
+    }
+    value += d * std::log(2.) + (d + 1) * packed.head(d).sum();
+    Mat product;
+    Vec gradient;
+    if constexpr (Gradient) {
+        product = derivative.cwiseProduct(factor);
+        gradient.resize(packed.size());
+        gradient.head(d) = product.rowwise().sum().array() + d + 1;
+    }
+    int k = d;
+    for (int i = 1; i < d; ++i) {
+        double prefix = 0;
+        for (int j = 0; j < i; ++j) {
+            const double eta = packed[k], log_sech = std::log(2.) - logadd(eta, -eta);
+            value += (d - j) * log_sech;
+            if constexpr (Gradient) {
+                const double part = std::tanh(eta),
+                    downstream = product.row(i).segment(j + 1, d - j - 1).sum();
+                gradient[k] = derivative(i, j) * std::exp(packed[i] + prefix + 2 * log_sech) -
+                              part * downstream - (d - j) * part;
+                prefix += log_sech;
+            }
+            ++k;
+        }
+    }
+    return {value, std::move(gradient)};
+}
 } // namespace
 
 TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide) {
@@ -158,7 +217,6 @@ TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide)
             H += term.design[f].transpose() * chart.precisions[f] * term.design[f];
         Eigen::SelfAdjointEigenSolver<Mat> eig(symmetric(H));
         Mat noise = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).cwiseSqrt().asDiagonal();
-        out.noise.push_back(noise);
         out.curvature.push_back(noise * noise.transpose());
     }
     return out;
@@ -194,7 +252,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         const int coordinate = probabilities.size() == 0
             ? std::uniform_int_distribution<int>(0, d - 1)(rng)
             : std::discrete_distribution<int>(probabilities.data(), probabilities.data() + d)(rng);
-        const double start = collapsed_value_gradient(packed, natural, geometry.curvature, t.scale, t.df).first;
+        const double start = collapsed_reference<false>(packed, natural, geometry.curvature, t.scale, t.df).first;
         cheap[c] = 1;
         if (!std::isfinite(start)) {
             invalid[c] = 1;
@@ -203,7 +261,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         const double current_scale = packed[coordinate];
         auto density = [&](double value) {
             packed[coordinate] = value;
-            return collapsed_value_gradient(packed, natural, geometry.curvature, t.scale, t.df).first;
+            return collapsed_reference<false>(packed, natural, geometry.curvature, t.scale, t.df).first;
         };
         const auto result = slice_scale(rng, current_scale, start, density);
         cheap[c] += result.second;
@@ -227,7 +285,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         covariance.row(c) = packed.transpose();
         quadratic_change[c] = quadratic;
     });
-    KernelStats out = finish_transport(model, scorer, state, rngs, t, candidate, covariance,
+    KernelStats out = finish_transport(scorer, state, rngs, t, candidate, covariance,
         Vec::Zero(C), quadratic_change, invalid, "surrogate_scale:" + t.name, stage, true);
     out.rows = scorer.cost.factor_rows - before;
     out.cheap_evaluations = std::accumulate(cheap.begin(), cheap.end(), std::uint64_t(0));
@@ -237,51 +295,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
 std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &natural,
                                                 const std::vector<Mat> &curvature,
                                                 const Vec &prior_scale, double degrees) {
-    const int d = natural.cols();
-    Mat factor = unpack_covariance(packed, d);
-    Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
-    Vec log_rate(d);
-    Mat scaled_inverse = inverse;
-    for (int j = 0; j < d; ++j) {
-        log_rate[j] = logadd(std::log(degrees) + 2 * std::log(inverse.col(j).stableNorm()),
-                             -2 * std::log(prior_scale[j]));
-        scaled_inverse.col(j) *=
-            std::exp(.5 * (std::log(degrees + d) + std::log(degrees) - log_rate[j]));
-    }
-    double value = -(degrees + 2 * d) * factor.diagonal().array().log().sum() -
-                   .5 * (degrees + d) * log_rate.sum();
-    Mat derivative = inverse.transpose() * (scaled_inverse * scaled_inverse.transpose() -
-                                            (degrees + 2 * d) * Mat::Identity(d, d));
-    for (int g = 0; g < natural.rows(); ++g) {
-        Mat weighted = curvature[g] * factor,
-            marginal = Mat::Identity(d, d) + factor.transpose() * weighted,
-            chol = cholesky(marginal);
-        Mat inv = precision(chol);
-        Vec linear = factor.transpose() * natural.row(g).transpose(), mean = inv * linear;
-        value -= chol.diagonal().array().log().sum();
-        value += .5 * linear.dot(mean);
-        derivative += natural.row(g).transpose() * mean.transpose() -
-                      weighted * (inv + mean * mean.transpose());
-    }
-    value += d * std::log(2.) + (d + 1) * packed.head(d).sum();
-    Mat product = derivative.cwiseProduct(factor);
-    Vec gradient(packed.size());
-    gradient.head(d) = product.rowwise().sum().array() + d + 1;
-    int k = d;
-    for (int i = 1; i < d; ++i) {
-        double prefix = 0;
-        for (int j = 0; j < i; ++j) {
-            double eta = packed[k], part = std::tanh(eta),
-                   log_sech = std::log(2.) - logadd(eta, -eta);
-            value += (d - j) * log_sech;
-            double downstream = product.row(i).segment(j + 1, d - j - 1).sum();
-            gradient[k] = derivative(i, j) * std::exp(packed[i] + prefix + 2 * log_sech) -
-                          part * downstream - (d - j) * part;
-            prefix += log_sech;
-            ++k;
-        }
-    }
-    return {value, gradient};
+    return collapsed_reference<true>(packed, natural, curvature, prior_scale, degrees);
 }
 
 // Three fixed leapfrog steps act on the collapsed Gaussian surrogate. The
@@ -353,7 +367,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
         correction[c] = energy;
         quadratic_change[c] = quadratic;
     });
-    KernelStats out = finish_transport(model, scorer, state, rngs, t, candidate, covariance,
+    KernelStats out = finish_transport(scorer, state, rngs, t, candidate, covariance,
                                        correction, quadratic_change, invalid,
                                        "surrogate_hamiltonian:" + t.name, stage, false);
     out.rows = scorer.cost.factor_rows - before;

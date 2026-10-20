@@ -125,8 +125,9 @@ int main(int argc, char** argv) {
         auto families = features(model, run);
         std::ofstream output(std::string(argv[2]) + ".json");
         output << std::setprecision(12) << "{\n\"benchmark\":\"" << fixture.name << "\",\"seed\":" << options.seed
-            << ",\"chains\":" << options.chains << ",\"warmup\":" << options.warmup
-            << ",\"adapt\":" << run.adapt_completed << ",\"refit_every\":" << options.refit_every
+            << ",\"chains\":" << options.chains << ",\"warmup\":" << run.warmup_completed
+            << ",\"warmup_limit\":" << options.warmup << ",\"adapt\":" << run.adapt_completed
+            << ",\"adapt_limit\":" << options.adapt << ",\"refit_every\":" << options.refit_every
             << ",\"iterations\":" << options.iterations << ",\"population_sweeps\":" << run.population_sweeps
             << ",\"wall_seconds\":" << run.wall_seconds
             << ",\"parity_record\":\"" << argv[2] << ".parity.json\"";

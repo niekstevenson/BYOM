@@ -241,9 +241,16 @@ struct LocalTransport::Impl {
                     Mat::Identity(means.cols(), means.cols()), guided_degrees);
         }
     };
+    struct FixedMap {
+        bridge_detail::TriangularShear shear;
+        bridge_detail::PowerWarp warp;
+        StudentReference student;
+        template<class A> void serialize(A& a) { a(shear, warp, student); }
+    };
+    std::vector<FixedMap> fixed;
     std::vector<std::vector<std::vector<Map>>> maps;
     Mat diagnostics;
-    template<class A> void serialize(A& a) { a(maps, diagnostics); }
+    template<class A> void serialize(A& a) { a(maps, fixed, diagnostics); }
 };
 
 LocalTransport::LocalTransport() : impl(new Impl) {}
@@ -251,6 +258,24 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
                                const std::deque<TransportState>& history, int cores, int collapsed_every)
     : impl(new Impl) {
     const int C = history.front().fixed.rows(), N = history.size(), P = model.response_count();
+    if (model.terms.empty()) {
+        impl->diagnostics.resize(0, 13);
+        impl->fixed.resize(model.fixed.size());
+        parallel_for(cores, model.fixed.size(), [&](int b) {
+            const auto& block = model.fixed[b];
+            Mat rows(C * N, block.dimension());
+            for (int c = 0; c < C; ++c)
+                for (int i = 0; i < N; ++i)
+                    rows.row(c * N + i) = history[i].fixed.row(c).segment(block.offset, block.dimension());
+            auto& map = impl->fixed[b];
+            map.shear = bridge_detail::TriangularShear(rows, C, 1);
+            map.shear.transform(rows, true, 1);
+            map.warp = bridge_detail::PowerWarp(rows, 1);
+            map.warp.transform(rows, true, 1);
+            map.student = fit_robust_student(rows, Mat::Identity(rows.cols(), rows.cols()));
+        });
+        return;
+    }
     std::vector<std::array<int, 3>> tasks;
     std::vector<std::vector<std::vector<TrainingPrior>>> priors(model.terms.size());
     std::vector<std::vector<std::vector<Mat>>> complements(model.terms.size());
@@ -411,7 +436,15 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
 LocalTransport::LocalTransport(LocalTransport&&) noexcept = default;
 LocalTransport& LocalTransport::operator=(LocalTransport&&) noexcept = default;
 LocalTransport::~LocalTransport() = default;
-bool LocalTransport::empty() const { return impl->maps.empty(); }
+bool LocalTransport::empty() const { return impl->maps.empty() && impl->fixed.empty(); }
+const StudentReference& LocalTransport::fixed_reference(int block) const { return impl->fixed[block].student; }
+double LocalTransport::fixed_transform(Vec& value, bool encode, int block) const {
+    const auto& map = impl->fixed[block];
+    if (encode) map.shear.transform(value, true);
+    const double jacobian = map.warp.transform(value, encode);
+    if (!encode) map.shear.transform(value, false);
+    return jacobian;
+}
 const Mat& LocalTransport::diagnostics() const { return impl->diagnostics; }
 void LocalTransport::serialize(Writer& archive) { impl->serialize(archive); }
 void LocalTransport::serialize(Reader& archive) { impl->serialize(archive); }

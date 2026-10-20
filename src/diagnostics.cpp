@@ -1,5 +1,6 @@
 #include <boost/math/distributions/normal.hpp>
 #include <byom/diagnostics.hpp>
+#include <byom/parallel.hpp>
 #include <unsupported/Eigen/FFT>
 
 namespace byom {
@@ -32,6 +33,12 @@ Mat ranks(const Mat &values) {
     first = last;
   }
   return out;
+}
+Mat folded(const Mat& x) {
+  std::vector<double> sorted(x.data(), x.data() + x.size());
+  std::sort(sorted.begin(), sorted.end());
+  const double median = .5 * (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]);
+  return (x.array() - median).abs().matrix();
 }
 void moments(const Mat &x, double &within, double &variance) {
   Vec mean = x.rowwise().mean();
@@ -95,23 +102,26 @@ double mean_ess(const Mat& chains) {
   split.row(1) = chains.rightCols(half);
   return ess(split);
 }
-Vec rank_rhat(const std::vector<Mat> &trace) {
+Vec rank_rhat(const std::vector<Mat> &trace, int cores) {
   Vec out(trace.front().cols());
-  for (int f = 0; f < out.size(); ++f) {
+  parallel_for(cores, out.size(), [&](int f) {
     Mat x = split_feature(trace, f);
-    std::vector<double> sorted(x.data(), x.data() + x.size());
-    std::sort(sorted.begin(), sorted.end());
-    double median =
-        0.5 * (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]);
-    out[f] = std::max(rhat(ranks(x)),
-                      rhat(ranks((x.array() - median).abs().matrix())));
-  }
+    out[f] = std::max(rhat(ranks(x)), rhat(ranks(folded(x))));
+  });
   return out;
 }
-Vec bulk_ess(const std::vector<Mat> &trace) {
+Vec bulk_ess(const std::vector<Mat> &trace, int cores) {
   Vec out(trace.front().cols());
-  for (int f = 0; f < out.size(); ++f)
+  parallel_for(cores, out.size(), [&](int f) {
     out[f] = ess(ranks(split_feature(trace, f)));
+  });
+  return out;
+}
+Vec folded_ess(const std::vector<Mat>& trace, int cores) {
+  Vec out(trace.front().cols());
+  parallel_for(cores, out.size(), [&](int f) {
+    out[f] = ess(ranks(folded(split_feature(trace, f))));
+  });
   return out;
 }
 } // namespace byom

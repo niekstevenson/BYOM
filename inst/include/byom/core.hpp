@@ -84,6 +84,9 @@ struct Likelihood {
     // Optional native worker entry point. The prepared worker index owns its
     // scratch space, including when several factors share the same data index.
     std::function<Vec(int,const Mat&,int)> evaluate_worker;
+    // Optional assessment entry point: candidate rows × unweighted observation
+    // contributions. Called only by post-fit scoring or holdout refits.
+    std::function<Mat(int,const Mat&,int)> pointwise;
     explicit operator bool() const { return bool(evaluate); }
     Vec operator()(int factor, const Mat& rows) const { return evaluate(factor, rows); }
 };

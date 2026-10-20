@@ -23,8 +23,12 @@ not a claim of feature parity with original EMC2.
 - **User documentation:** migrate the supported specification, estimation and
   predictive workflows from the removed EMC2 vignettes. Restore useful design
   profiling through the current API.
-- **Mapping extensions:** EMC2 trend execution and nonidentity coefficient
-  pretransforms remain deferred; BYOM has staged native mapping declarations.
+- **Mapping extensions:** trend likelihoods and individual trajectories use
+  BYOM's native mapping executor. Population integration through nonlinear
+  trajectories and nonidentity coefficient pretransforms remain separate work.
+  Behavioral feedback uses EMC2's native simulation loop and the same trend
+  kernels as fitting. Custom ordered kernels still need incremental callbacks;
+  their full-history callbacks support fitting and observed-history mapping.
 - **Design construction:** observation `design_matrix()` supports standard R
   formulas at setup. The separate `byom_model()` native mixed-formula grammar
   remains restricted.

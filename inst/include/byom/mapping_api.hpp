@@ -11,14 +11,19 @@ struct MappingAPI {
                            const std::vector<ParameterDesign> &designs,
                            const std::vector<LinkTransform> &links,
                            const std::vector<LinkTransform> &coefficient_links);
+    void (*compile)(MappingPlan *);
     void (*prepare)(const MappingPlan *, MappingScratch &);
     void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     void (*destroy)(MappingPlan *);
     std::vector<std::vector<int>> (*output_groups)(const MappingPlan *, int column);
+    void (*prepare_cursor)(const MappingPlan *, MappingCursor &);
+    void (*reset_cursor)(const MappingPlan *, MappingCursor &);
+    void (*evaluate_row)(const MappingPlan *, const Vec &, MappingCursor &, int, Eigen::Ref<Mat>);
+    void (*advance_row)(const MappingPlan *, const Vec &, MappingCursor &, int);
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_2"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_4"));
     return *accessor();
 }
 

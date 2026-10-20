@@ -295,11 +295,62 @@ void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs
 }
 
 KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::vector<RNG> &rngs,
-                         int block, double scale, const FixedGuide &guide, const std::string &stage) {
+                         int block, double scale, const FixedGuide &guide, const std::string &stage,
+                         const LocalTransport* transport) {
     const auto &b = model.fixed[block];
     const int C = state.chains(), d = b.dimension();
     auto before = scorer.cost.factor_rows;
     Mat current = state.fixed.middleCols(b.offset, d), candidate(C, d);
+    if (transport) {
+        Mat mapped(C, d), logs(C, b.affected.size());
+        std::vector<Mat> predictors(b.affected.size(), Mat(C, model.response_count()));
+        Vec cached = Vec::Zero(C);
+        auto prior = [&](const Vec& x) {
+            return -.5 * b.prior_cholesky.triangularView<Eigen::Lower>().solve(x - b.prior_mean).squaredNorm();
+        };
+        for (int c = 0; c < C; ++c) {
+            Vec x = current.row(c).transpose();
+            cached[c] = prior(x);
+            for (int f : b.affected) cached[c] += state.loglik(c, f);
+            cached[c] += transport->fixed_transform(x, true, block);
+            mapped.row(c) = x.transpose();
+        }
+        std::vector<StudentReference> references(C, transport->fixed_reference(block));
+        gess_update(mapped, cached, rngs, references, [&](const Mat& points, const std::vector<int>& chains) {
+            Mat values(points.rows(), d);
+            Vec target(points.rows());
+            for (int i = 0; i < points.rows(); ++i) {
+                Vec x = points.row(i).transpose();
+                target[i] = transport->fixed_transform(x, false, block);
+                target[i] += prior(x);
+                values.row(i) = x.transpose();
+                candidate.row(chains[i]) = values.row(i);
+            }
+            for (int j = 0; j < int(b.affected.size()); ++j)
+                for (int i = 0; i < points.rows(); ++i) {
+                    const int c = chains[i], f = b.affected[j];
+                    predictors[j].row(c) = state.predictors[f].row(c) +
+                        (values.row(i) - current.row(c)) * b.design[f].transpose();
+                }
+            Mat evaluated = scorer.changed_panel(b.affected, state, predictors, chains, "fixed:" + b.name, stage);
+            for (int i = 0; i < points.rows(); ++i) {
+                logs.row(chains[i]) = evaluated.row(chains[i]);
+                target[i] += evaluated.row(chains[i]).sum();
+            }
+            return target;
+        });
+        state.fixed.middleCols(b.offset, d) = candidate;
+        for (int j = 0; j < int(b.affected.size()); ++j) {
+            state.predictors[b.affected[j]] = std::move(predictors[j]);
+            state.loglik.col(b.affected[j]) = logs.col(j);
+        }
+        KernelStats stats;
+        stats.accepted = Mat::Ones(C, 1);
+        stats.squared_jump = b.prior_cholesky.triangularView<Eigen::Lower>()
+            .solve(Mat((candidate - current).transpose())).array().square().colwise().sum().transpose() / d;
+        stats.rows = scorer.cost.factor_rows - before;
+        return stats;
+    }
     Vec ratio(C);
     for (int c = 0; c < C; ++c) {
         Vec x = current.row(c).transpose();
@@ -611,10 +662,8 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
         for (int c = 0; c < C; ++c)
             if (independent_attempt) draw_height(c);
             else initialize_ellipse(c);
-        for (int j = 0; j < F; ++j) {
-            proposed[j] = state.predictors[factors[j]];
-            proposed_logs.col(j) = state.loglik.col(factors[j]);
-        }
+        for (int j = 0; j < F; ++j)
+            proposed[j].resize(C, model.response_count());
         while (!pending.empty()) {
             const int n = pending.size();
             Mat endpoints(n, d), delta(n, d), logs(n, F);

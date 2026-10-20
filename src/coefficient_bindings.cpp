@@ -5,7 +5,7 @@
 
 using namespace Rcpp;
 using namespace byom_r;
-SEXP cpp_draws(Rcpp::List, Rcpp::List, std::string, std::string, SEXP);
+SEXP cpp_draws(Rcpp::List, Rcpp::List, std::string, std::string, SEXP, SEXP, SEXP);
 namespace {
 std::vector<std::string> names(SEXP value) {
     SEXP raw = Rf_getAttrib(value, R_NamesSymbol);
@@ -38,6 +38,7 @@ byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
     return new byom::MappingPlan(
         byom::coefficient_mapping(coefficients, designs, links, coefficient_links));
 }
+void compile_mapping(byom::MappingPlan *plan) { plan->compile(); }
 void prepare_mapping(const byom::MappingPlan *plan, byom::MappingScratch &scratch) {
     plan->prepare(scratch);
 }
@@ -50,15 +51,21 @@ std::vector<std::vector<int>> mapping_output_groups(const byom::MappingPlan *pla
     return plan->output_groups(column);
 }
 const byom::MappingAPI *native_mapping_api() {
-    static const byom::MappingAPI api{create_mapping, prepare_mapping, evaluate_mapping,
-                                    destroy_mapping, mapping_output_groups};
+    static const byom::MappingAPI api{create_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
+        destroy_mapping, mapping_output_groups,
+        [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->prepare(c); },
+        [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->reset(c); },
+        [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r, Eigen::Ref<byom::Mat> out) {
+            p->evaluate_row(v, c, r, out);
+        },
+        [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r) { p->advance_row(v, c, r); }};
     return &api;
 }
 } // namespace
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_2", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_4", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]
@@ -141,7 +148,7 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
 SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
     auto source = model_value(graph);
     if (source.factors.front().columns.empty())
-        return cpp_draws(graph, draws, "individual", "linear", R_NilValue);
+        return cpp_draws(graph, draws, "individual", "linear", R_NilValue, R_NilValue, R_NilValue);
     auto groups = byom::grouping_index(source.design_data, source.grouping_variables);
     const int G = groups.names.size(), K = source.response_count();
     auto model = source;
@@ -152,9 +159,11 @@ SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
         term.membership = byom::IVec::LinSpaced(G, 0, G - 1);
     }
     model.design_data.rows = G;
-    auto& identities = model.design_data.columns.begin()->second;
-    identities.values = groups.names;
-    identities.missing.clear();
+    if (!model.grouping_variables.empty()) {
+        auto& identities = model.design_data.columns.at(model.grouping_variables.front());
+        identities.values = groups.names;
+        identities.missing.clear();
+    }
     for (int g = 0; g < G; ++g) model.factors.push_back({groups.names[g], 0, g, 1});
     for (int f = 0; f < source.factor_count(); ++f) {
         const int g = groups.values[f];
@@ -163,5 +172,5 @@ SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
             model.terms[t].design[g] += source.terms[t].design[f];
     }
     model.compile();
-    return cpp_draws(model_list(model), draws, "individual", "linear", R_NilValue);
+    return cpp_draws(model_list(model), draws, "individual", "linear", R_NilValue, R_NilValue, R_NilValue);
 }

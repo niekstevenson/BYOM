@@ -267,12 +267,15 @@ void analytic_posterior() {
     Scorer scorer(m, {{gaussian_likelihood, {}}});
     SamplerOptions o;
     o.population_sweeps = 0;
-    o.warmup = 100;
+    o.warmup = 400;
     o.iterations = 900;
     o.chains = 4;
     o.seed = 114;
-    o.adapt = 0;
+    o.adapt = 240;
     auto run = sample_mcmc(m, scorer, o);
+    require(run.adapt_completed > 0 && !run.local_transport.empty(), "fixed-only transport was not fitted");
+    require(run.warmup_learning.stopped && run.warmup_completed < o.warmup,
+            "stable Gaussian warmup did not stop before its limit");
     Vec sum = Vec::Zero(2), squares = Vec::Zero(2);
     int n = 0;
     for (const auto &x : run.draws.fixed) {
@@ -289,16 +292,16 @@ void analytic_posterior() {
             "Gaussian posterior variance discrepancy");
     check_cache(m, run.state);
 }
-void checkpoint_continuation() {
-    Model m = gaussian_model(true);
+void checkpoint_continuation(bool crossed) {
+    Model m = gaussian_model(crossed);
     SamplerOptions o;
     o.collapsed_every = 7;
     o.hierarchy_sweeps = 2;
     o.transport_every = 3;
     o.transport_acceptance = .8;
     o.population_sweeps = 2;
-    o.warmup = 70;
-    o.adapt = 80;
+    o.warmup = 400;
+    o.adapt = 600;
     o.refit_every = 20;
     o.checkpoint_every = 20;
     o.iterations = 70;
@@ -307,6 +310,8 @@ void checkpoint_continuation() {
     o.store_predictors = true;
     Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);
+    require(baseline.warmup_learning.stopped && baseline.adapt_learning.stopped,
+            "continuation fixture did not exercise both early phase boundaries");
     auto path = std::filesystem::temp_directory_path() / "byom-native-sampler-checkpoint.bin";
     std::filesystem::remove(path);
     o.checkpoint = path.string();
@@ -331,8 +336,23 @@ void checkpoint_continuation() {
     }
     Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto resumed = sample_mcmc(m, resumed_scorer, o);
-    require(resumed.adapt_completed == o.adapt && resumed.local.frozen,
+    require(resumed.adapt_completed <= o.adapt && resumed.local.frozen,
             "retained sampling did not finish and freeze adaptation");
+    require(resumed.warmup_completed == baseline.warmup_completed &&
+                resumed.adapt_completed == baseline.adapt_completed &&
+                resumed.warmup_learning.stopped == baseline.warmup_learning.stopped &&
+                resumed.adapt_learning.stopped == baseline.adapt_learning.stopped,
+            "resume changed a learning phase boundary");
+    require(resumed.windows.completed > resumed.local.completed_windows,
+            "mechanism selection continued after warmup");
+    for (const auto& term : resumed.local.terms)
+        require(term.trace.empty() && term.reward_observations.empty() && term.projections.empty(),
+                "mechanism training buffers were retained after warmup");
+    for (const auto& factor : resumed.guidance.history)
+        require(factor.recent.empty() && factor.archive.empty() && factor.pending.anchors.empty(),
+                "guide training buffers were retained during sampling");
+    require(resumed.independent_guide.components.empty() && resumed.stability.comparison.fixed.size() == 0,
+            "construction or warmup state was retained during sampling");
     require(baseline.draws.fixed.size() == resumed.draws.fixed.size(), "resume draw count differs");
     for (size_t i = 0; i < baseline.draws.fixed.size(); ++i) {
         require(exact(baseline.draws.fixed[i], resumed.draws.fixed[i]),
@@ -345,7 +365,7 @@ void checkpoint_continuation() {
                 "resume likelihood caches differ");
     }
     require(baseline.rngs == resumed.rngs && baseline.local.rng == resumed.local.rng &&
-                baseline.guidance.rng == resumed.guidance.rng,
+                baseline.guidance.rng == resumed.guidance.rng && baseline.windows.rng == resumed.windows.rng,
             "resume RNG state differs");
     require(resumed.cost.factor_rows ==
                 baseline.cost.factor_rows + resumed.stage_cost.at("resume").factor_rows,
@@ -423,7 +443,8 @@ int main() {
         transition_and_cost();
         parallel_panel();
         analytic_posterior();
-        checkpoint_continuation();
+        checkpoint_continuation(false);
+        checkpoint_continuation(true);
         failed_transition_checkpoint();
         std::cout << "sampler mathematical boundaries, caches, costs and continuation passed\n";
         return 0;
