@@ -205,14 +205,6 @@ Mat predictor_row(const State &state, int chain, const std::vector<int> &factors
         out.row(j) = state.predictors[factors[j]].row(chain);
     return out;
 }
-Vec gaussian_draw(RNG &rng, const Mat &precision_matrix, const Vec &natural) {
-    Mat L = cholesky(precision_matrix);
-    const int d = natural.size();
-    Vec mean = L.transpose().triangularView<Eigen::Upper>().solve(
-        L.triangularView<Eigen::Lower>().solve(natural));
-    Vec out = mean + L.transpose().triangularView<Eigen::Upper>().solve(k_normal(rng, d));
-    return out;
-}
 double student_reference(const Vec &x, const Conditional &q, Vec &delta, Vec &white) {
     delta = x - q.mean;
     white.noalias() = q.precision_chol.transpose() * delta;
@@ -685,6 +677,12 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                               std::sin(angles[c]) * directions.row(c))
                                  .transpose();
                 if (transport) {
+                    // The zero-angle endpoint is the incumbent, without a map round trip.
+                    if (angles[c] == 0) {
+                        endpoints.row(r) = current.row(c);
+                        delta.row(r).setZero();
+                        continue;
+                    }
                     const auto& ref = selected_reference(c);
                     Vec white = centered.row(c).transpose() + change;
                     radial_gaussianize(white, ref.degrees, false);
@@ -954,34 +952,36 @@ void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, 
     for (const auto &a : model.associations) {
         const auto &b = model.fixed[a.fixed];
         const auto &t = model.terms[a.term];
-        Mat prior_precision = precision(b.prior_cholesky);
-        Vec prior_natural = prior_precision * b.prior_mean;
+        const int p = b.dimension(), d = t.dimension(), G = t.levels();
         parallel_for(cores, state.chains(), [&](int c) {
-            Mat L = unpack_covariance(state.covariance.row(c)
-                                          .segment(t.covariance_offset, t.covariance_dimension())
-                                          .transpose(),
-                                      t.dimension()),
-                P = precision(L), effects = term_values(state, t, c);
-            Vec beta = state.fixed.row(c).segment(b.offset, b.dimension()).transpose();
-            std::vector<Mat> projected, curvatures;
-            projected.reserve(a.maps.size());
-            curvatures.reserve(a.maps.size());
-            for (const auto &H : a.maps) {
-                projected.push_back(H.transpose() * P);
-                curvatures.push_back(projected.back() * H);
+            Mat noise = unpack_covariance(state.covariance.row(c)
+                .segment(t.covariance_offset, t.covariance_dimension()).transpose(), d);
+            Mat effects = term_values(state, t, c), alpha(G, d), factor = b.prior_cholesky;
+            const Vec beta = state.fixed.row(c).segment(b.offset, p).transpose();
+            for (int g = 0; g < G; ++g)
+                alpha.row(g) = effects.row(g) + (a.map(g) * beta).transpose();
+            Vec mean = b.prior_mean;
+            const bool shared = a.maps.size() == 1;
+            // A common design reduces to the sample mean with covariance Sigma/G.
+            if (shared) noise /= std::sqrt(double(G));
+            for (int g = 0; g < (shared ? 1 : G); ++g) {
+                const Mat &H = a.map(g);
+                const Vec observation = shared ? Vec(alpha.colwise().mean().transpose())
+                                               : Vec(alpha.row(g).transpose());
+                // Factor the joint Gaussian, then condition using its lower blocks.
+                // This avoids a precision matrix and covariance subtraction.
+                Mat joint = Mat::Zero(d + p, d + p);
+                joint.topLeftCorner(d, d) = noise;
+                joint.topRightCorner(d, p) = H * factor;
+                joint.bottomRightCorner(p, p) = factor;
+                const Mat root = gram_factor(joint.transpose());
+                mean += root.bottomLeftCorner(p, d) * root.topLeftCorner(d, d)
+                    .triangularView<Eigen::Lower>().solve(Vec(observation - H * mean));
+                factor = root.bottomRightCorner(p, p);
             }
-            Mat alpha(t.levels(), t.dimension()), Q = prior_precision;
-            Vec natural = prior_natural;
-            for (int g = 0; g < t.levels(); ++g) {
-                const int index = a.maps.size() == 1 ? 0 : g;
-                const Mat &H = a.maps[index];
-                alpha.row(g) = (effects.row(g).transpose() + H * beta).transpose();
-                Q += curvatures[index];
-                natural += projected[index] * alpha.row(g).transpose();
-            }
-            Vec draw = gaussian_draw(rngs[c], Q, natural);
-            state.fixed.row(c).segment(b.offset, b.dimension()) = draw.transpose();
-            for (int g = 0; g < t.levels(); ++g)
+            const Vec draw = mean + factor * k_normal(rngs[c], p);
+            state.fixed.row(c).segment(b.offset, p) = draw.transpose();
+            for (int g = 0; g < G; ++g)
                 effects.row(g) = alpha.row(g) - (a.map(g) * draw).transpose();
             set_term_values(state, t, c, effects);
         });
