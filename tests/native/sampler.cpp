@@ -94,24 +94,14 @@ void mathematical_boundaries() {
     }
     Vec scale(3);
     scale << .7, 1.2, .9;
-    auto vg = collapsed_value_gradient(packed, natural, curvature, scale, 2.);
+    double value = collapsed_reference(packed, natural, curvature, scale, 2.);
     // Independent fixtures from the existing Python implementation, before its port.
-    require(std::abs(vg.first - (-11.184858707712984)) < 1e-12,
+    require(std::abs(value - (-11.184858707712984)) < 1e-12,
             "surrogate density differs from Python");
     require(std::abs(hw_log_density(packed, 3, 2., scale) - (-4.751878394951039)) < 1e-12,
             "HW density/Jacobian differs from Python");
     require((pack_covariance(unpack_covariance(packed, 3)) - packed).cwiseAbs().maxCoeff() < 1e-14,
             "packed covariance roundtrip failed");
-    for (int j = 0; j < packed.size(); ++j) {
-        Vec plus = packed, minus = packed;
-        plus[j] += 1e-6;
-        minus[j] -= 1e-6;
-        double numeric = (collapsed_value_gradient(plus, natural, curvature, scale, 2.).first -
-                          collapsed_value_gradient(minus, natural, curvature, scale, 2.).first) /
-                         2e-6;
-        require(std::abs(numeric - vg.second[j]) < 1e-7,
-                "surrogate gradient differs from finite difference");
-    }
     RNG rng(19);
     Mat factor = unpack_covariance(packed, 3), effects = Mat::Zero(5, 3);
     for (int i = 0; i < 20; ++i) {
@@ -186,18 +176,13 @@ void transition_and_cost() {
                                       guide, guide, "probe");
         require((slice.accepted.array() == 1).all(), "slice endpoint was not accepted");
         check_cache(m, state);
-        scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), Vec(), "probe");
+        scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m, term, guide), Vec(), "probe");
         check_cache(m, state);
-        hamiltonian_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), .05, "probe");
+        const auto geometry = transport_geometry(m, term, guide);
+        const int D = geometry.columns.size() + m.terms[term].covariance_dimension();
+        coordinate_transport(m, scorer, state, rngs, term, guide, geometry,
+                             Mat::Identity(D, D), Vec::Constant(D, .3), "probe");
         check_cache(m, state);
-        State incumbent = state;
-        auto paid_before = scorer.cost.factor_rows;
-        auto invalid = hamiltonian_transport(m, scorer, state, rngs, term, guide, transport_geometry(m.terms[term], guide), 1e100, "probe");
-        require((invalid.invalid.array() == 1).all(), "invalid trajectory was not rejected");
-        require(scorer.cost.factor_rows == paid_before, "invalid trajectory spent likelihood rows");
-        require(exact(state.effects, incumbent.effects) &&
-                    exact(state.covariance, incumbent.covariance),
-                "invalid trajectory changed state");
     }
     require(paid == scorer.cost.factor_rows, "likelihood rows not completely counted");
     require(callbacks == scorer.cost.physical_callbacks,

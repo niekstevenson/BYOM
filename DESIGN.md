@@ -40,16 +40,19 @@ transformations use the density and Jacobian for those coordinates.
    factor; centers reuse cached values. Clip negative curvature to zero while
    retaining the estimated gradient. Select complete starting states
    within population strata by distance to the conditional reference.
-5. Discard 500 warmup sweeps by default. Tune local scales toward acceptance
-   0.35 and covariance Hamiltonian step sizes toward 0.65. Use up to 512 recent
+5. Use up to 500 discarded warmup sweeps by default. Tune local scales toward
+   acceptance 0.35 and population-transport coordinate steps toward 0.75. Use up to 512 recent
    covariance states to set scalar-coordinate probabilities from inverse rank
    bulk ESS, with a 20% uniform component.
 6. Fit a local triangular map for every random level and likelihood block from
-   up to 512 recent coefficient states per chain. Discard another `adapt` sweeps
-   (default 1,000) using the mapped local transition. Continue guide and tuning updates in windows;
+   up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
+   (default 1,000) with the mapped local transition. Continue guide and tuning updates in windows;
    refit maps every `refit_every` sweeps (default 125), before the final adaptation
    boundary. Zero disables these refits. Freeze all learned quantities before
-   retention and release the training history. Fixed-only models skip this phase.
+   retention and release the training history. Both phases can stop early after
+   readiness persists across two learning windows; adaptation also requires
+   stable transport geometry and coordinate step sizes. `early_stop = FALSE`
+   uses the specified counts.
 
 A fixed population budget or zero population is available for controlled
 experiments. Fewer than four available states use fewer charts. No benchmark
@@ -77,10 +80,16 @@ posterior draws. Only the subsequent MCMC is retained.
    Perform `hierarchy_sweeps` predictor-preserving Gibbs sweeps (default 4).
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
-   covariance/effect Hamiltonian transport every `transport_every` sweeps
-   (default 2). Both use quadratic guidance and exact endpoint corrections.
-   Hamiltonian step size was tuned toward `transport_acceptance` (default 0.65)
-   during discarded warmup and adaptation.
+   joint population/effect coordinate Hamiltonian transport every
+   `transport_every` sweeps (default 2). The joint move includes overlapping
+   fixed coefficients and holds the other random terms conditional. It carries
+   individual effects through the Gaussian conditionals of the frozen guide.
+   Two randomly ordered coordinate sweeps use Laplace momentum, actual likelihood
+   differences, the declared priors and the affine carry's Jacobian. Each step
+   either conserves their sum with kinetic energy or reflects its momentum.
+   The population metric uses a robust fit to discarded draws. Coordinate step
+   sizes target `transport_acceptance` (default 0.75) in discarded learning
+   windows. The scalar move retains its exact endpoint correction.
 
 Guides, local maps, step sizes, coordinate probabilities and transport cadence
 remain fixed throughout retention. Conditional references still use the current

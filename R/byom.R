@@ -106,7 +106,7 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
                         collapsed_every = 1L, hierarchy_sweeps = 4L,
-                        transport_every = 2L, transport_acceptance = 0.65,
+                        transport_every = 2L, transport_acceptance = 0.75,
                         early_stop = TRUE) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),

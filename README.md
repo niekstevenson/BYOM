@@ -58,12 +58,24 @@ The main tuning arguments are:
 | `refit_every` | `125L` | Map refit interval during adaptation; zero keeps the initial map. |
 | `collapsed_every` | `1L` | Iterations between collapsed sweeps, replacing the conditional sweep when due. |
 | `hierarchy_sweeps` | `4L` | Likelihood-free population/effect/covariance sweeps per iteration. |
-| `transport_every` | `2L` | Iterations between joint Hamiltonian covariance/effect transports. |
-| `transport_acceptance` | `0.65` | Hamiltonian acceptance target during warmup and adaptation. |
+| `transport_every` | `2L` | Iterations between joint population/effect coordinate Hamiltonian transports. |
+| `transport_acceptance` | `0.75` | Coordinate acceptance target during warmup and adaptation. |
 
 `adapt`, `refit_every` and `hierarchy_sweeps` may be zero. The other cadences
 must be positive, and the acceptance target must lie strictly between zero and
 one. All guides, maps and tuning are frozen before retained sampling.
+
+The population transport updates each random term together with overlapping fixed
+coefficients. It carries individual effects through their guide-conditioned
+Gaussian coordinates while holding other terms conditional. Two randomized
+coordinate sweeps use Laplace momentum and actual likelihood differences, with
+the hierarchy prior and transport Jacobian included. The implementation follows
+[Nishimura, Dunson and Lu (2020)](https://doi.org/10.1093/biomet/asz083).
+Population geometry is fitted robustly from discarded draws, and coordinate
+step sizes are tuned at learning-window boundaries. Readiness monitors changes
+in both. No likelihood derivatives or dense covariance across individuals are
+needed. `transport_diagnostics` reports the frozen coordinate step sizes and
+per-stage movement, acceptance and likelihood costs.
 
 ## Native model and design construction
 

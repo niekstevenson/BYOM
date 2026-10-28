@@ -205,10 +205,10 @@ int main() {
         stationary_transition("conditional with collapsed and hierarchy refresh", m, start, next);
     }
     next = start;
-    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m.terms[0], guide), Vec(), "audit");
+    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Vec(), "audit");
     stationary_transition("scalar transport", m, start, next);
     next = start;
-    hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m.terms[0], guide), .3, "audit");
-    stationary_transition("Hamiltonian transport", m, start, next);
+    coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), "audit");
+    stationary_transition("coordinate Hamiltonian transport", m, start, next);
     std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
 }

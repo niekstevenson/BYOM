@@ -59,7 +59,7 @@ full <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, refit_every = 8,
                     collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
 stopifnot(identical(b$draws, full$draws), b$cost$factor_rows - full$cost$factor_rows == 16)
 stopifnot(all(vapply(full$transport_diagnostics, function(x)
-  identical(x$counts[["production_hamiltonian_updates"]], 10), logical(1))))
+  identical(x$counts[["production_coordinate_updates"]], 10), logical(1))))
 for (term in names(full$transport_diagnostics)) {
   attempted <- full$term_acceptance[[term]]$attempted
   stopifnot(length(attempted) > 0, all(attempted == 120))

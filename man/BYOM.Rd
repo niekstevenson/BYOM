@@ -28,7 +28,7 @@ sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
   collapsed_every = 1L, hierarchy_sweeps = 4L,
-  transport_every = 2L, transport_acceptance = 0.65, early_stop = TRUE)
+  transport_every = 2L, transport_acceptance = 0.75, early_stop = TRUE)
 diagnostics(x)
 }
 \arguments{
@@ -39,11 +39,12 @@ sweeps. Each replaces the conditional sweep when due; the default is every sweep
 Intervening conditional sweeps can update levels in parallel.}
 \item{hierarchy_sweeps}{Nonnegative number of likelihood-free population/effect/
 covariance Gibbs sweeps per iteration.}
-\item{transport_every}{Positive integer interval between Hamiltonian covariance/
-effect transports. Scalar transports still run every iteration.}
+\item{transport_every}{Positive integer interval between joint population and random-effect
+coordinate Hamiltonian transports. Scalar transports still run every iteration.}
 \item{transport_acceptance}{Target acceptance probability, strictly between zero
-and one, for Hamiltonian step-size adaptation. Higher targets generally lead to
-smaller steps. The step size is frozen before retained sampling.}
+and one, for coordinate step-size adaptation. Higher targets generally lead to
+smaller steps. Geometry and coordinate step sizes are learned from discarded
+windows and frozen before retained sampling.}
 \item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
 \item{data}{A data frame, one row per likelihood factor. For byom_graph this is
 aligned reporting metadata required for formula queries, optional otherwise;

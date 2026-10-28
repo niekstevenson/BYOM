@@ -553,7 +553,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     List tuning;
     for (size_t i = 0; i < model.terms.size(); ++i)
         tuning[model.terms[i].name] =
-            List::create(_["step_size"] = run.transport[i].step_size,
+            List::create(_["step_size"] = wrap_vector(run.transport[i].steps),
                          _["counts"] = wrap(run.transport[i].diagnostics));
     const Vec& frequency = run.fixed_allocation.probability;
     NumericVector fixed_frequency(frequency.data(), frequency.data() + frequency.size());

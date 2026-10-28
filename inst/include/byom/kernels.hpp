@@ -21,8 +21,6 @@ double hw_log_density(const Vec &packed, int dimension, double degrees, const Ve
 struct KernelStats {
     Mat accepted;
     Mat squared_jump;
-    Vec energy_defect;
-    Vec residual_change;
     Vec invalid;
     std::uint64_t rows = 0;
     std::uint64_t cheap_evaluations = 0;
@@ -58,16 +56,15 @@ void gibbs_sweeps(const Model &, State &, std::vector<RNG> &, int scans,
                   bool include_invariant, int cores = 1);
 Mat density_components(const Model &, const State &);
 struct TransportGeometry {
-    std::vector<Mat> curvature;
+    std::vector<Mat> curvature, design, cross;
+    std::vector<int> blocks, offsets, columns, factors;
 };
-TransportGeometry transport_geometry(const RandomTerm &, const Guide &);
+TransportGeometry transport_geometry(const Model &, int term, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                              const Guide &, const TransportGeometry &, const Vec &probabilities,
                              const std::string &stage, int cores = 1);
-KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
-                                  const Guide &, const TransportGeometry &, double step_size,
+KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
+                                  const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
                                   const std::string &stage, int cores = 1);
-std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &natural,
-                                                const std::vector<Mat> &curvature,
-                                                const Vec &prior_scale, double degrees);
+double collapsed_reference(const Vec &, const Mat &, const std::vector<Mat> &, const Vec &, double);
 } // namespace byom

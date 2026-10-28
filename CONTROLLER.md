@@ -181,9 +181,10 @@ requires maximum Rhat below 1.2 and minimum ESS at least `2 * (d + 1)`.
 This is enough to start map learning; adaptation has the stronger requirements
 of Rhat below 1.1 and ESS at least `12 * (d + 1)` for both location and absolute
 deviations from the pooled median. The latter checks exploration of spread;
-coordinates that never move prevent early stopping. Fixed proposal scales and HMC
-step sizes must also change by less than 0.15 in log units between windows,
-and fixed proposal frequencies by less than 0.15 in absolute probability.
+coordinates that never move prevent early stopping. Fixed proposal scales,
+transport coordinate step sizes and the population metric's Cholesky diagonal
+must change by less than 0.15 in log units between windows. Normalized Cholesky
+loadings and fixed proposal probabilities must change by less than 0.15.
 Both phases require two consecutive qualifying windows. If no adaptation phase
 will follow, warmup uses the stronger criterion too.
 
@@ -198,8 +199,10 @@ run during retained sampling. The requested retained horizon is unchanged.
 The first window spans 64 sweeps. After `j` completed windows, its length is
 `64 + j + U{0,...,floor(sqrt(64+j))}`. The slowly growing randomized schedule
 has its own seeded random stream, independent of mechanism selection, and sets
-the discarded learning windows. During warmup, scales use pooled acceptance
-after each sweep. During adaptation, native chains execute each window independently,
+the discarded learning windows. During warmup, local scales use pooled acceptance
+after each sweep. Population transport geometry and coordinate steps are updated
+only at window boundaries, using a robust fit to paid population draws and
+pooled coordinate acceptance. During adaptation, native chains execute each window independently,
 then join to replay paid proposal pairs and pool its observations. Map refits can
 split a window without resetting its partial sums. Candidate and factor parallelism
 within each chain uses the same pool, capped at `cores`.

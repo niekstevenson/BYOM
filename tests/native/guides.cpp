@@ -139,11 +139,10 @@ int main() {
   for (double log_scale : {-2., 0., 2.}) {
     const Vec packed = Vec::Constant(1, log_scale), scale = Vec::Ones(1);
     const Mat zero = Mat::Zero(1, 1), slope = Mat::Constant(1, 1, 3.);
-    const auto tilted = collapsed_value_gradient(packed, slope, {zero}, scale, 2.);
-    const auto flat = collapsed_value_gradient(packed, zero, {zero}, scale, 2.);
+    const auto tilted = collapsed_reference(packed, slope, {zero}, scale, 2.);
+    const auto flat = collapsed_reference(packed, zero, {zero}, scale, 2.);
     const double increase = 9. * std::exp(2 * log_scale);
-    require(std::abs(tilted.first - flat.first - .5 * increase) < 1e-10);
-    require(std::abs(tilted.second[0] - flat.second[0] - increase) < 1e-10);
+    require(std::abs(tilted - flat - .5 * increase) < 1e-10);
   }
 
   // A shadow fit cannot select itself using its training window. Later paid

@@ -108,8 +108,8 @@ std::pair<double, std::uint64_t> slice_scale(RNG &rng, double current, double st
 KernelStats finish_transport(Scorer &scorer, State &state,
                              std::vector<RNG> &rngs, const RandomTerm &t,
                              const std::vector<Mat> &candidate, const Mat &covariance,
-                             const Vec &correction, const Vec &target_change, const Vec &invalid,
-                             const std::string &kernel, const std::string &stage, bool scalar) {
+                             const Vec &target_change, const Vec &invalid,
+                             const std::string &kernel, const std::string &stage) {
     const int C = state.chains(), F = t.affected.size();
     std::vector<Mat> proposed(F);
     for (int j = 0; j < F; ++j) {
@@ -130,19 +130,13 @@ KernelStats finish_transport(Scorer &scorer, State &state,
     Mat logs = scorer.changed_panel(t.affected, state, proposed, valid, kernel, stage);
     KernelStats out;
     out.accepted = Mat::Zero(C, 1);
-    out.squared_jump = Mat::Zero(C, 2);
+    out.squared_jump = Mat::Zero(C, 1);
     out.invalid = invalid;
-    out.energy_defect = correction;
-    out.residual_change = Vec::Constant(C, std::numeric_limits<double>::quiet_NaN());
     for (int c = 0; c < C; ++c) {
-        if (invalid[c]) {
-            out.energy_defect[c] = std::numeric_limits<double>::quiet_NaN();
-            continue;
-        }
+        if (invalid[c]) continue;
         double ratio = target_change[c];
         for (int j = 0; j < F; ++j)
             ratio += logs(c, j) - state.loglik(c, t.affected[j]);
-        out.residual_change[c] = ratio - correction[c];
         if (!(std::log(uniform(rngs[c])) < std::min(ratio, 0.)))
             continue;
         out.accepted(c, 0) = 1;
@@ -151,11 +145,6 @@ KernelStats finish_transport(Scorer &scorer, State &state,
                       .transpose(),
             next = covariance.row(c).transpose();
         out.squared_jump(c, 0) = (next.head(t.dimension()) - old.head(t.dimension())).squaredNorm();
-        if (!scalar)
-            out.squared_jump(c, 1) = (next.tail(next.size() - t.dimension()).array().tanh() -
-                                      old.tail(old.size() - t.dimension()).array().tanh())
-                                         .square()
-                                         .sum();
         state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
             covariance.row(c);
         for (int g = 0; g < t.levels(); ++g)
@@ -169,28 +158,21 @@ KernelStats finish_transport(Scorer &scorer, State &state,
     }
     return out;
 }
-template<bool Gradient>
-std::pair<double, Vec> collapsed_reference(const Vec &packed, const Mat &natural,
-                                          const std::vector<Mat> &curvature,
-                                          const Vec &prior_scale, double degrees) {
+} // namespace
+
+double collapsed_reference(const Vec &packed, const Mat &natural,
+                           const std::vector<Mat> &curvature,
+                           const Vec &prior_scale, double degrees) {
     const int d = natural.cols();
     Mat factor = unpack_covariance(packed, d);
     Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
     Vec log_rate(d);
-    Mat scaled_inverse, derivative;
-    if constexpr (Gradient) scaled_inverse = inverse;
     for (int j = 0; j < d; ++j) {
         log_rate[j] = logadd(std::log(degrees) + 2 * std::log(inverse.col(j).stableNorm()),
                              -2 * std::log(prior_scale[j]));
-        if constexpr (Gradient)
-            scaled_inverse.col(j) *=
-                std::exp(.5 * (std::log(degrees + d) + std::log(degrees) - log_rate[j]));
     }
     double value = -(degrees + 2 * d) * factor.diagonal().array().log().sum() -
                    .5 * (degrees + d) * log_rate.sum();
-    if constexpr (Gradient)
-        derivative = inverse.transpose() * (scaled_inverse * scaled_inverse.transpose() -
-                                            (degrees + 2 * d) * Mat::Identity(d, d));
     for (int g = 0; g < natural.rows(); ++g) {
         Mat weighted = curvature[g] * factor,
             marginal = Mat::Identity(d, d) + factor.transpose() * weighted,
@@ -199,39 +181,21 @@ std::pair<double, Vec> collapsed_reference(const Vec &packed, const Mat &natural
         Vec linear = factor.transpose() * natural.row(g).transpose(), mean = inv * linear;
         value -= chol.diagonal().array().log().sum();
         value += .5 * linear.dot(mean);
-        if constexpr (Gradient)
-            derivative += natural.row(g).transpose() * mean.transpose() -
-                          weighted * (inv + mean * mean.transpose());
     }
     value += d * std::log(2.) + (d + 1) * packed.head(d).sum();
-    Mat product;
-    Vec gradient;
-    if constexpr (Gradient) {
-        product = derivative.cwiseProduct(factor);
-        gradient.resize(packed.size());
-        gradient.head(d) = product.rowwise().sum().array() + d + 1;
-    }
     int k = d;
     for (int i = 1; i < d; ++i) {
-        double prefix = 0;
         for (int j = 0; j < i; ++j) {
             const double eta = packed[k], log_sech = std::log(2.) - logadd(eta, -eta);
             value += (d - j) * log_sech;
-            if constexpr (Gradient) {
-                const double part = std::tanh(eta),
-                    downstream = product.row(i).segment(j + 1, d - j - 1).sum();
-                gradient[k] = derivative(i, j) * std::exp(packed[i] + prefix + 2 * log_sech) -
-                              part * downstream - (d - j) * part;
-                prefix += log_sech;
-            }
             ++k;
         }
     }
-    return {value, std::move(gradient)};
+    return value;
 }
-} // namespace
 
-TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide) {
+TransportGeometry transport_geometry(const Model &model, int term_index, const Guide &guide) {
+    const auto& term = model.terms[term_index];
     TransportGeometry out;
     const auto &chart = guide.first_chart();
     const int d = term.dimension();
@@ -243,6 +207,33 @@ TransportGeometry transport_geometry(const RandomTerm &term, const Guide &guide)
         Mat noise = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).cwiseSqrt().asDiagonal();
         out.curvature.push_back(noise * noise.transpose());
     }
+    // Fixed blocks can also affect factors outside this random term.
+    std::vector<bool> affected(model.factor_count(), false);
+    for (int f : term.affected) affected[f] = true;
+    int p = 0;
+    for (int b = 0; b < int(model.fixed.size()); ++b) {
+        const auto& fixed = model.fixed[b];
+        if (!std::any_of(term.affected.begin(), term.affected.end(),
+                        [&](int f) { return fixed.design[f].squaredNorm() > 0; })) continue;
+        out.blocks.push_back(b); out.offsets.push_back(p);
+        for (int j = 0; j < fixed.dimension(); ++j) out.columns.push_back(fixed.offset + j);
+        p += fixed.dimension();
+        for (int f : fixed.affected) affected[f] = true;
+    }
+    out.design.resize(model.factor_count());
+    for (int f = 0; f < model.factor_count(); ++f) {
+        if (!affected[f]) continue;
+        out.factors.push_back(f);
+        out.design[f] = Mat::Zero(model.response_count(), p);
+        for (int b = 0; b < int(out.blocks.size()); ++b) {
+            const auto& fixed = model.fixed[out.blocks[b]];
+            out.design[f].middleCols(out.offsets[b], fixed.dimension()) = fixed.design[f];
+        }
+    }
+    out.cross.assign(term.levels(), Mat::Zero(d, p));
+    for (int g = 0; g < term.levels(); ++g)
+        for (int f : term.level_factors[g])
+            out.cross[g].noalias() += term.design[f].transpose() * chart.precisions[f] * out.design[f];
     return out;
 }
 // Slice the covariance marginal of the frozen quadratic likelihood guide.
@@ -276,7 +267,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         const int coordinate = probabilities.size() == 0
             ? std::uniform_int_distribution<int>(0, d - 1)(rng)
             : std::discrete_distribution<int>(probabilities.data(), probabilities.data() + d)(rng);
-        const double start = collapsed_reference<false>(packed, natural, geometry.curvature, t.scale, t.df).first;
+        const double start = collapsed_reference(packed, natural, geometry.curvature, t.scale, t.df);
         cheap[c] = 1;
         if (!std::isfinite(start)) {
             invalid[c] = 1;
@@ -286,7 +277,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         double endpoint = start;
         auto density = [&](double value) {
             packed[coordinate] = value;
-            endpoint = collapsed_reference<false>(packed, natural, geometry.curvature, t.scale, t.df).first;
+            endpoint = collapsed_reference(packed, natural, geometry.curvature, t.scale, t.df);
             return endpoint;
         };
         const auto result = slice_scale(rng, current_scale, start, density);
@@ -308,87 +299,153 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         target_change[c] = target;
     });
     KernelStats out = finish_transport(scorer, state, rngs, t, candidate, covariance,
-        Vec::Zero(C), target_change, invalid, "surrogate_scale:" + t.name, stage, true);
+        target_change, invalid, "surrogate_scale:" + t.name, stage);
     out.rows = scorer.cost.factor_rows - before;
     out.cheap_evaluations = std::accumulate(cheap.begin(), cheap.end(), std::uint64_t(0));
     return out;
 }
 
-std::pair<double, Vec> collapsed_value_gradient(const Vec &packed, const Mat &natural,
-                                                const std::vector<Mat> &curvature,
-                                                const Vec &prior_scale, double degrees) {
-    return collapsed_reference<true>(packed, natural, curvature, prior_scale, degrees);
-}
-
-// Three fixed leapfrog steps act on the collapsed Gaussian surrogate. The
-// endpoint correction uses the true hierarchy, kinetic energy and carry Jacobian.
-KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &state,
-                                  std::vector<RNG> &rngs, int term, const Guide &guide,
-                                  const TransportGeometry &geometry, double step_size, const std::string &stage, int cores) {
-    const auto &t = model.terms[term];
-    const int C = state.chains(), d = t.dimension(), G = t.levels();
-    auto before = scorer.cost.factor_rows;
-    const auto &chart = guide.first_chart();
-    std::vector<Mat> candidate(C);
-    Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
-    Vec invalid = Vec::Zero(C),
-        correction = Vec::Constant(C, std::numeric_limits<double>::quiet_NaN()),
-        target_change = Vec::Zero(C);
-    std::vector<std::uint64_t> evaluations(C, 0);
+// Laplace momentum conserves the true transformed density plus kinetic energy.
+// Random coordinate order gives the reverse sweep the same probability.
+// Nishimura, Dunson and Lu (2020), doi:10.1093/biomet/asz083, Algorithm 1.
+KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& state,
+                                 std::vector<RNG>& rng, int term, const Guide& guide,
+                                 const TransportGeometry& geometry, const Mat& root,
+                                 const Vec& steps, const std::string& stage, int cores) {
+    const auto& blocks = geometry.blocks;
+    const auto& offsets = geometry.offsets;
+    const auto& columns = geometry.columns;
+    const auto& factors = geometry.factors;
+    const auto& design = geometry.design;
+    const auto& cross = geometry.cross;
+    const auto& curvature = geometry.curvature;
+    const int p = columns.size(), scans = 2;
+    const auto& t = model.terms[term];
+    const auto& chart = guide.first_chart();
+    const int C = state.chains(), d = t.dimension(), G = t.levels(),
+              q = t.covariance_dimension(), D = p + q, F = factors.size();
+    const auto before = scorer.cost.factor_rows;
+    Mat origin(C, D), point = Mat::Zero(C, D), momentum(C, D), theta(C, D);
+    std::vector<Mat> local(C), residual(C), natural(C), candidate(C), base(F), proposed(F);
+    Vec current(C), density(C), width(C), previous(C);
+    std::vector<std::vector<int>> order(C);
+    std::vector<int> valid;
+    valid.reserve(C);
+    const std::string kernel = "population_coordinate:" + t.name;
+    KernelStats stats;
+    stats.accepted = Mat::Zero(C, D); stats.invalid = Vec::Zero(C);
+    for (int j = 0; j < p; ++j) origin.col(j) = state.fixed.col(columns[j]);
+    origin.rightCols(q) = state.covariance.middleCols(t.covariance_offset, q);
+    for (int j = 0; j < F; ++j) base[j] = state.predictors[factors[j]];
+    auto prior = [&](const Vec& population, const Mat& effects, const Mat& L, double hw) {
+        double value = hw - G * L.diagonal().array().log().sum();
+        for (int g = 0; g < G; ++g)
+            value -= .5 * L.triangularView<Eigen::Lower>()
+                .solve(effects.row(g).transpose()).squaredNorm();
+        for (int b = 0; b < int(blocks.size()); ++b) {
+            const auto& fixed = model.fixed[blocks[b]];
+            value -= .5 * fixed.prior_cholesky.triangularView<Eigen::Lower>()
+                .solve(population.segment(offsets[b], fixed.dimension()) - fixed.prior_mean).squaredNorm();
+        }
+        return value;
+    };
     parallel_for(cores, C, [&](int c) {
-        Mat current = effects_for(state, t, c);
-        candidate[c] = current;
-        Vec packed = covariance.row(c).transpose(),
-            momentum = normal_vector(rngs[c], packed.size());
-        Mat oldfactor = unpack_covariance(packed, d), natural = Mat::Zero(G, d);
+        local[c] = effects_for(state, t, c);
+        natural[c] = Mat::Zero(G, d);
         for (int g = 0; g < G; ++g)
             for (int f : t.level_factors[g]) {
-                Vec complement = state.predictors[f].row(c).transpose() -
-                                 t.design[f] * current.row(g).transpose() - chart.anchors[f];
-                natural.row(g) += (t.design[f].transpose() *
-                                   (chart.gradients[f] - chart.precisions[f] * complement))
-                                      .transpose();
+                const Vec complement = state.predictors[f].row(c).transpose() -
+                    t.design[f] * local[c].row(g).transpose() - chart.anchors[f];
+                natural[c].row(g) += (t.design[f].transpose() *
+                    (chart.gradients[f] - chart.precisions[f] * complement)).transpose();
             }
-        auto evaluate = [&](const Vec &x) {
-            ++evaluations[c];
-            return collapsed_value_gradient(x, natural, geometry.curvature, t.scale, t.df);
-        };
-        auto initial = evaluate(packed);
-        Vec position = packed, velocity = momentum + .5 * step_size * initial.second;
-        double value = initial.first;
-        Vec gradient;
-        for (int step = 0; step < 3; ++step) {
-            position += step_size * velocity;
-            auto next = evaluate(position);
-            value = next.first;
-            gradient = next.second;
-            if (step < 2)
-                velocity += step_size * gradient;
+        const Mat L = unpack_covariance(origin.row(c).tail(q).transpose(), d);
+        const auto conditional_value = conditional(natural[c], curvature, L);
+        residual[c].resize(G, d);
+        current[c] = prior(origin.row(c).transpose(), local[c], L,
+                           hw_log_density(origin.row(c).tail(q).transpose(), d, t.df, t.scale));
+        for (int g = 0; g < G; ++g) {
+            residual[c].row(g) = (conditional_value.precision_chol[g].transpose() *
+                (local[c].row(g) - conditional_value.mean.row(g)).transpose()).transpose();
+            current[c] -= conditional_value.precision_chol[g].diagonal().array().log().sum();
         }
-        velocity += .5 * step_size * gradient;
-        velocity = -velocity;
-        Mat nextfactor = unpack_covariance(position, d);
-        const auto old = conditional(natural, geometry.curvature, oldfactor),
-                   next = conditional(natural, geometry.curvature, nextfactor);
-        Mat transported = conditioned_effects(current, old, next);
-        const double kinetic = .5 * (momentum.squaredNorm() - velocity.squaredNorm()),
-                     energy = value - initial.first + kinetic,
-                     target = carried_prior_change(t, packed, position, oldfactor, nextfactor,
-                                                    current, transported, old, next) + kinetic;
-        if (!transported.allFinite() || !std::isfinite(energy) || !std::isfinite(target)) {
-            invalid[c] = 1;
-            return;
-        }
-        candidate[c] = std::move(transported);
-        covariance.row(c) = position.transpose();
-        correction[c] = energy;
-        target_change[c] = target;
+        for (int f : factors) current[c] += state.loglik(c, f);
+        momentum.row(c) = normal_vector(rng[c], D).transpose();
+        width[c] = (.5 + uniform(rng[c]));
+        order[c].resize(D); std::iota(order[c].begin(), order[c].end(), 0);
+        std::shuffle(order[c].begin(), order[c].end(), rng[c]);
+        for (int j = 0; j < D; ++j)
+            momentum(c, j) = std::copysign(-std::log(uniform(rng[c])), momentum(c, j));
     });
-    KernelStats out = finish_transport(scorer, state, rngs, t, candidate, covariance,
-                                       correction, target_change, invalid,
-                                       "surrogate_hamiltonian:" + t.name, stage, false);
-    out.rows = scorer.cost.factor_rows - before;
-    out.cheap_evaluations = std::accumulate(evaluations.begin(), evaluations.end(), std::uint64_t(0));
-    return out;
+    for (int k = 0; k < scans * D; ++k) {
+        scorer.proposal_order[1] = k;
+        parallel_for(cores, C, [&](int c) {
+            const int j = order[c][k % D];
+            previous[c] = point(c, j);
+            point(c, j) += std::copysign(width[c] * steps[j], momentum(c, j));
+            theta.row(c) = origin.row(c) + (root * point.row(c).transpose()).transpose();
+            const Vec delta = (theta.row(c) - origin.row(c)).head(p).transpose();
+            Mat n = natural[c];
+            for (int g = 0; g < G; ++g) n.row(g) -= (cross[g] * delta).transpose();
+            const Mat L = unpack_covariance(theta.row(c).tail(q).transpose(), d);
+            // Nonrepresentable covariance proposals have zero numerical density.
+            density[c] = hw_log_density(theta.row(c).tail(q).transpose(), d, t.df, t.scale);
+            if (!std::isfinite(density[c]) || !L.allFinite() || (L.diagonal().array() <= 0).any()) {
+                density[c] = neg_inf;
+                return;
+            }
+            const auto conditional_value = conditional(n, curvature, L);
+            candidate[c].resize(G, d);
+            double jacobian = 0;
+            for (int g = 0; g < G; ++g) {
+                candidate[c].row(g) = conditional_value.mean.row(g) +
+                    conditional_value.precision_chol[g].transpose().triangularView<Eigen::Upper>()
+                        .solve(residual[c].row(g).transpose()).transpose();
+                jacobian -= conditional_value.precision_chol[g].diagonal().array().log().sum();
+            }
+            density[c] = prior(theta.row(c).transpose(), candidate[c], L, density[c]) + jacobian;
+        });
+        for (int j = 0; j < F; ++j) {
+            const int f = factors[j], g = t.membership[f];
+            proposed[j] = base[j];
+            for (int c = 0; c < C; ++c) {
+                if (!std::isfinite(density[c])) continue;
+                proposed[j].row(c) += (design[f] *
+                    (theta.row(c) - origin.row(c)).head(p).transpose()).transpose();
+                if (g >= 0) proposed[j].row(c) += (t.design[f] *
+                    (candidate[c].row(g) - local[c].row(g)).transpose()).transpose();
+            }
+        }
+        valid.clear();
+        for (int c = 0; c < C; ++c)
+            if (std::isfinite(density[c])) valid.push_back(c);
+            else { density[c] = neg_inf; ++stats.invalid[c]; }
+        const Mat logs = scorer.changed_panel(factors, state, proposed, valid,
+                                              kernel, stage);
+        for (int c = 0; c < C; ++c)
+            for (int f = 0; f < F; ++f) density[c] += logs(c, f);
+        for (int c = 0; c < C; ++c) {
+            const int j = order[c][k % D];
+            const double loss = current[c] - density[c];
+            if (!std::isfinite(density[c]) || !(std::abs(momentum(c, j)) > loss)) {
+                point(c, j) = previous[c]; momentum(c, j) = -momentum(c, j); continue;
+            }
+            momentum(c, j) = std::copysign(std::abs(momentum(c, j)) - loss, momentum(c, j));
+            current[c] = density[c]; ++stats.accepted(c, j);
+            for (int b = 0; b < p; ++b) state.fixed(c, columns[b]) = theta(c, b);
+            state.covariance.row(c).segment(t.covariance_offset, q) = theta.row(c).tail(q);
+            for (int g = 0; g < G; ++g)
+                state.effects.row(c).segment(t.effect_offset + g * d, d) = candidate[c].row(g);
+            for (int f = 0; f < F; ++f) {
+                state.predictors[factors[f]].row(c) = proposed[f].row(c);
+                state.loglik(c, factors[f]) = logs(c, f);
+            }
+        }
+    }
+    stats.accepted /= scans;
+    stats.squared_jump = (point * root.transpose()).array().square().matrix();
+    stats.rows = scorer.cost.factor_rows - before;
+    stats.cheap_evaluations = C * (1 + scans * D);
+    return stats;
 }
 } // namespace byom

@@ -8,7 +8,7 @@ namespace byom {
 struct SamplerOptions {
     int iterations=1000,chains=4,warmup=500,population_sweeps=-1,checkpoint_every=1000,cores=1;
     int adapt=1000,refit_every=125,collapsed_every=1,hierarchy_sweeps=4,transport_every=2;
-    double transport_acceptance=0.65;
+    double transport_acceptance=0.75;
     uint64_t seed=20260812;
     bool store_predictors=false,resume=false,early_stop=true;
     std::string checkpoint;
@@ -18,14 +18,15 @@ struct Movement {
     template<class A> void serialize(A& a){a(accepted,attempted,squared_jump);}
 };
 struct TransportTuning {
-    double step_size=0.05;
-    uint64_t updates=0;
+    Mat root;
+    Vec steps, accepted;
+    int attempts=0, windows=0;
     std::map<std::string,double> diagnostics;
-    template<class A> void serialize(A& a){a(step_size,updates,diagnostics);}
+    template<class A> void serialize(A& a){a(root,steps,accepted,attempts,windows,diagnostics);}
 };
 struct EpochTuning {
-    Mat fixed,hamiltonian; // summed acceptance and proposal counts
-    template<class A> void serialize(A& a){a(fixed,hamiltonian);}
+    Mat fixed; // summed acceptance and proposal counts
+    template<class A> void serialize(A& a){a(fixed);}
 };
 struct LearningWindows {
     RNG rng;
