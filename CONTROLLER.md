@@ -1,8 +1,8 @@
 # Adaptive guides and local transitions
 
-`sample_mcmc(..., warmup=500, adapt=1000, refit_every=125)` learns during
+`sample_mcmc(..., warmup=500, adapt=1000)` learns during
 discarded warmup and adaptation, with those counts as upper bounds.
-`early_stop=FALSE` uses their full lengths. Retained sampling uses frozen guides, maps,
+Retained sampling uses frozen guides, maps,
 step sizes and coordinate probabilities. Local updates try independent mixture
 proposals with full-block mapped slice as fallback.
 All learning uses the compiled graph, paid likelihood values and trajectories.
@@ -12,7 +12,7 @@ across participants.
 Models without random effects use the same construction and learning phases.
 Warmup uses guided fixed-block Metropolis updates. The saved coefficient draws
 then fit the existing triangular shear, power warp and robust Student reference.
-Adaptation refits this map at `refit_every`; sampling freezes it. Each fixed block
+Adaptation refits this map every 125 sweeps; sampling freezes it. Each fixed block
 uses generalized elliptical slice sampling in mapped coordinates, with the true
 likelihood, Gaussian coefficient prior and inverse-map Jacobian in its residual.
 No population covariance or hierarchy updates are needed. Native chains use the
@@ -74,9 +74,9 @@ The batched transition draws eight independent candidates from a Student-t
 mixture and resamples them together with the incumbent using exact target/proposal
 weights. The mixture includes its component determinants. Conditional on the
 other levels and the Huang–Wand auxiliaries, its distribution is independent of
-the incumbent. Sweeps integrate covariance out every `collapsed_every` iterations,
-defaulting to every iteration. This replaces the conditional sweep when due;
-intervening sweeps condition on covariance. Both restore covariance before transport.
+the incumbent. Each random term learns how often to integrate covariance out.
+Intervening sweeps condition on covariance and can update levels in parallel.
+Both restore covariance before transport.
 
 Only factors touched by selected independence updates receive fresh quadratic
 charts at window boundaries. These charts belong to a separate guide; the
@@ -150,9 +150,9 @@ folds select regression regularization and estimate the four mixture weights
 without likelihood calls. Context columns constant to floating-point precision
 are omitted during regression fitting.
 
-Maps are fitted at the end of warmup and every `refit_every` adaptation sweeps
-before the final boundary. Defaults give refits every 125 sweeps through sweep
-875 if adaptation uses all 1,000 discarded sweeps. Zero keeps the initial map. Guide updates and
+Maps are fitted at the end of warmup and every 125 adaptation sweeps before the
+final boundary, through sweep 875 if adaptation uses all 1,000 default discarded
+sweeps. Guide updates and
 step-size tuning continue during this phase. There is no final refit and no fitting
 during retention.
 
@@ -182,9 +182,9 @@ This is enough to start map learning; adaptation has the stronger requirements
 of Rhat below 1.1 and ESS at least `12 * (d + 1)` for both location and absolute
 deviations from the pooled median. The latter checks exploration of spread;
 coordinates that never move prevent early stopping. Fixed proposal scales,
-transport coordinate step sizes and the population metric's Cholesky diagonal
+transport step sizes and the population metric's Cholesky diagonal
 must change by less than 0.15 in log units between windows. Normalized Cholesky
-loadings and fixed proposal probabilities must change by less than 0.15.
+loadings and proposal frequencies must change by less than 0.15.
 Both phases require two consecutive qualifying windows. If no adaptation phase
 will follow, warmup uses the stronger criterion too.
 
@@ -218,7 +218,7 @@ Checkpoint and requested output boundaries do not trigger tuning; partial-window
 sums are saved and continued.
 
 Guide fitting, map refits, scale tuning, covariance-coordinate allocation and
-fixed population-mean frequency learning continue during adaptation. None uses
+population-proposal frequency learning continue during adaptation. None uses
 the stopped mechanism-reward controller to schedule its windows.
 
 Fixed population-mean proposals also learn their frequency in these windows.
@@ -240,6 +240,30 @@ without random draws or synchronization between chains. Blocks without a
 certified centered alternative retain their regular updates. Frequencies freeze
 before retention, and movement measurement stops. The resulting deterministic
 composition of corrected kernels and identity steps preserves the target.
+
+Surrogate Hamiltonian covariance moves run every two sweeps, with
+three cheap leapfrog steps and one true-likelihood endpoint correction. Joint
+population/effect coordinate moves supplement them. Their allocation measures
+the fitted coefficient means and empirical covariance across levels, alongside
+the fitted locations above. Thus Gibbs recentering or covariance draws that
+leave fitted coefficients unchanged receive no movement credit.
+
+For each random term, accepted joint displacement and the net displacement of
+an ordinary sweep have separate squared-movement rates per likelihood row.
+The ordinary sweep excludes all supplementary coordinate moves, including their
+costs. Window averaging uses the same decreasing gain as fixed-proposal allocation.
+The proposed likelihood share maximizes the geometric mean of the directional
+rates of the mixture. The shared feature scales cancel, and a scalar concave
+optimization requires no likelihood calls.
+
+Rank-normalized split Rhat for the term's population coordinates supplies an
+exploration weight `d = 1 - 1 / max(1, Rhat)^2`, using the same recent history as
+metric fitting. A proposed share `w` becomes `1 - (1-w)(1-d)`. Thus persistent
+chain disagreement increases coordinate work even when short-term movement is
+unimpressive. Measured costs convert the share to a frequency, at most one per
+sweep. Frequency starts at one eighth and approaches the window target without
+an exclusion threshold. Step sizes and frequencies freeze before sampling.
+Allocation and disagreement measurements stop at that boundary.
 
 When the compiled design has likelihood-invariant shifts between random terms,
 each sweep adds eight existing structural/covariance Gibbs scans before global
@@ -275,10 +299,10 @@ fixed block; `fixed_acceptance` counts proposals actually attempted.
 `result.learning` gives actual and maximum warmup/adaptation lengths, whether
 each stopped early, readiness histories and time spent checking readiness.
 
-Version-14 checkpoints retain the active guides, separate RNGs for guides, mechanisms
+Version-17 checkpoints retain the active guides, separate RNGs for guides, mechanisms
 and scheduling, partial windows, guide buffers, shadow candidates, archive
 coordinates and tuning. They also store fitted local maps, their cached geometry,
-the adaptation counter, fixed-proposal allocation statistics and the bounded
+the adaptation counter, proposal-allocation statistics and the bounded
 coefficient history while learning is unfinished. Mechanism window-average
 rewards, feature state and the independence guide are retained only while warmup
 is unfinished. Construction populations and bootstrap samples are released when
@@ -291,3 +315,29 @@ Resume cache checks are charged separately.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for measured results and the frozen experiment
 records, including the primary-source reviews that motivated the controller.
+
+## Collapsed and conditional sweeps
+
+Each random term starts with an equal allocation. During discarded phases,
+measure each local sweep's changes in fitted coefficient locations, empirical
+means and covariances across levels, and individual coefficients. Individual
+squared changes are averaged across levels separately for each coefficient.
+Measurements bracket only that term's local sweep. Covariance draws and later
+population transports receive no credit for these changes.
+
+At learning-window boundaries, average directional squared movement per
+likelihood row with gain `(window + 1)^(-0.6)`. Choose the likelihood-budget
+share maximizing the geometric mean of the two kernels' directional rates,
+then convert it to a sweep frequency using their measured costs. Apply the same
+decreasing gain to the frequency. Neither kernel is permanently excluded by a
+performance cutoff. Map fitting uses both conditional priors in the learned
+proportions. The resulting allocation is reported as `collapsed_frequency` in
+`transport_diagnostics`, alongside retained counts per chain for both kinds of sweep.
+
+The retained schedule is deterministic and state-independent, using the same
+frequency rule as fixed and joint-coordinate proposals. Every collapsed sweep
+restores covariance before another update conditions on it, as required for
+[partially collapsed Gibbs sampling](https://www.ma.imperial.ac.uk/~dvandyk/Research/08-jasa-pcg.pdf).
+The movement objective is a finite-feature mixing proxy, related to the
+Dirichlet-form objectives used in [adaptive Gibbs sampling](https://arxiv.org/abs/1801.09299).
+All allocation learning ends before retained sampling.

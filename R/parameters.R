@@ -1,21 +1,25 @@
 .model_graph <- function(x) {
   if (inherits(x, "byom_model")) return(x$graph)
-  if (inherits(x, "byom_fit") || inherits(x, "byom_prior") || inherits(x, "byom_predictive")) return(x$model)
+  if (inherits(x, "byom_fit") || inherits(x, "byom_prior")) return(x$model)
   stop("x must be a BYOM model, posterior fit or prior draws")
 }
 
 # Every selection retains joint chain/iteration alignment.
 draws <- function(x, selection = c("individual", "mean", "variance", "covariance", "correlation"),
-                   scale = c("natural", "linear", "coefficient"), formula = NULL) {
+                   scale = c("natural", "linear", "coefficient"), formula = NULL,
+                   regenerate = NULL, seed = 20260812) {
   if (inherits(x, "byom_average")) {
-    if (!missing(selection) || !missing(scale) || !missing(formula))
-      stop("Define the selection, scale and conditions inside the model average's quantity functions")
+    if (!missing(selection) || !missing(scale) || !missing(formula) ||
+        !missing(regenerate) || !missing(seed))
+      stop("Define draw options inside the model average's quantity functions")
     return(.average_draws(x))
   }
-  if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior") && !inherits(x, "byom_predictive"))
-    stop("x must contain posterior, prior or new-individual draws")
+  if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior"))
+    stop("x must contain posterior or prior draws")
   selection <- match.arg(selection)
   scale <- match.arg(scale)
+  if (!is.null(regenerate) && selection != "individual")
+    stop("regenerate applies only to selection = 'individual'")
   if (!is.null(formula)) {
     if (scale == "coefficient") stop("a marginalization formula cannot be used on the coefficient scale")
     if (!inherits(formula, "formula") || length(formula) != 2L)
@@ -23,10 +27,26 @@ draws <- function(x, selection = c("individual", "mean", "variance", "covariance
     formula <- paste(deparse(formula[[2L]]), collapse = " ")
   }
   graph <- if (scale != "coefficient" && !is.null(x$reporting_graph)) x$reporting_graph else x$model
-  mapped <- selection == "individual" && scale != "coefficient" && !is.null(x$mapping)
-  cpp_draws(graph, x$draws, selection, scale, formula,
-            if (mapped) x$mapping() else NULL,
-            if (mapped) coefficient_draws(x) else NULL)
+  mapping <- if (scale != "coefficient" && !is.null(x$mapping))
+    x$mapping(population = selection != "individual") else NULL
+  values <- .regenerated_draws(x, regenerate, seed)
+  cpp_draws(graph, values, selection, scale, formula,
+            mapping, if (!is.null(mapping)) cpp_coefficient_draws(x$model, values) else NULL)
+}
+
+# Shared by mapped extraction and provider-level response simulation.
+.regenerated_draws <- function(x, regenerate, seed) {
+  values <- x$draws
+  if (is.null(regenerate)) return(values)
+  keys <- vapply(x$model$random, function(term) {
+    if (length(term$grouping_variables)) paste(term$grouping_variables, collapse = ":") else term$name
+  }, character(1))
+  if (!is.character(regenerate) || anyNA(regenerate) || any(!regenerate %in% keys))
+    stop("regenerate must select from: ", paste(unique(keys), collapse = ", "))
+  selected <- which(keys %in% regenerate)
+  if (length(selected))
+    values$effects <- cpp_new_effects(x$model, values$covariance, values$effects, selected, seed)
+  values
 }
 
 # Independent draws from the declared hierarchy. No likelihood is evaluated.

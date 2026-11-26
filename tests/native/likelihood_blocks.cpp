@@ -311,6 +311,25 @@ int main() {
                 }
                 rows += paid;
             }
+        for (int method : {0, 1, 2}) {
+            State state = hierarchical;
+            uint64_t paid = 0;
+            Scorer scorer(m, {{[&](int f, const Mat& x) {
+                paid += x.rows(); return likelihood(f, x);
+            }, {}}});
+            std::vector<RNG> rngs;
+            for (int c = 0; c < chains; ++c) rngs.emplace_back(561001 + c);
+            LevelExecutor levels(scorer, chains, 1);
+            const auto stats = levels.update(state, rngs, 0, Vec::Constant(2, .7),
+                std::vector<int>(2, method), proposal, proposal, "batch-block-test", {}, nullptr, 2);
+            worst = std::max(worst, stationary(m, hierarchical, state, true, "batched symmetric blocks"));
+            require(paid == scorer.cost.factor_rows && paid == stats.rows,
+                    "batched block rows were miscounted");
+            if (method != 1)
+                require(paid == uint64_t(chains) * 6 * (method == 2 ? 8 : 1),
+                        "batched block correction evaluated extra likelihoods");
+            require(stats.batch_accepted < stats.batch_attempted, "batch rollback was not exercised");
+        }
         State population = hierarchical;
         Scorer population_scorer(m, {{likelihood, {}}});
         constexpr int ensemble_size = 64;

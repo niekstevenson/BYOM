@@ -10,7 +10,7 @@ posterior_fixture <- function(model, values) {
 }
 
 n <- 20000L
-model <- byom_model(location ~ 1, data.frame(row = 1), normal_likelihood(.6, .7),
+model <- byom_model(location ~ 1, data.frame(row = 1),
                     fixed_prior_mean = .4, fixed_prior_scale = 1.2)
 variance <- 1 / (1 / 1.2^2 + 1 / .7^2)
 mean <- variance * (.4 / 1.2^2 + .6 / .7^2)

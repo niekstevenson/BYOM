@@ -17,8 +17,11 @@ R CMD INSTALL .
 Rscript examples/crossed.R
 ```
 
+The Gaussian likelihood below is supplied as example code.
+
 ```r
 library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 data <- data.frame(participant = factor(c("a", "a", "b", "b")),
                    item = factor(c("x", "y", "x", "y")))
 model <- byom_model(
@@ -42,11 +45,11 @@ Retained chains share only frozen guides and maps. Construction
 and guide fitting use the same total worker limit. Serial/R callbacks remain on the
 calling thread. No separate parallelism options are needed.
 
-By default, each random-term sweep integrates covariance out, updates levels in
-sequence, then redraws covariance. With a larger `collapsed_every`, intervening
-sweeps hold covariance fixed and can update levels in parallel. Crossed terms
-update in sequence. Additional hierarchy updates preserve predictors without
-evaluating the likelihood.
+Each random term learns an allocation between collapsed sweeps, which integrate
+covariance out and update levels sequentially, and conditional sweeps, which hold
+covariance fixed and can update levels in parallel. Both redraw covariance afterward.
+The allocation freezes before sampling. Crossed terms update in sequence.
+Additional hierarchy updates preserve predictors without evaluating the likelihood.
 
 The main tuning arguments are:
 
@@ -54,28 +57,29 @@ The main tuning arguments are:
 |---|---:|---|
 | `warmup` | `500L` | Maximum discarded sweeps before fitting the local maps. |
 | `adapt` | `1000L` | Maximum discarded sweeps with the fitted local maps, after warmup. |
-| `early_stop` | `TRUE` | End either phase when readiness persists across two learning windows. |
-| `refit_every` | `125L` | Map refit interval during adaptation; zero keeps the initial map. |
-| `collapsed_every` | `1L` | Iterations between collapsed sweeps, replacing the conditional sweep when due. |
-| `hierarchy_sweeps` | `4L` | Likelihood-free population/effect/covariance sweeps per iteration. |
-| `transport_every` | `2L` | Iterations between joint population/effect coordinate Hamiltonian transports. |
-| `transport_acceptance` | `0.75` | Coordinate acceptance target during warmup and adaptation. |
+| `transport_acceptance` | `0.65` | Surrogate Hamiltonian acceptance target during warmup and adaptation. |
+| `coordinate_acceptance` | `0.75` | Joint coordinate acceptance target during warmup and adaptation. |
 
-`adapt`, `refit_every` and `hierarchy_sweeps` may be zero. The other cadences
-must be positive, and the acceptance target must lie strictly between zero and
-one. All guides, maps and tuning are frozen before retained sampling.
+`adapt` may be zero. Acceptance targets must lie strictly between zero and one.
+All guides, maps and tuning are frozen before retained sampling.
 
-The population transport updates each random term together with overlapping fixed
-coefficients. It carries individual effects through their guide-conditioned
-Gaussian coordinates while holding other terms conditional. Two randomized
-coordinate sweeps use Laplace momentum and actual likelihood differences, with
-the hierarchy prior and transport Jacobian included. The implementation follows
+Surrogate Hamiltonian moves update covariance and carry individual effects
+through their guide-conditioned Gaussian coordinates. Only the endpoint needs
+the true likelihood, with the hierarchy density and carry Jacobian included in
+the correction. Supplementary joint moves also update overlapping population
+means. They use two randomized coordinate sweeps with Laplace momentum and true
+likelihood differences, following
 [Nishimura, Dunson and Lu (2020)](https://doi.org/10.1093/biomet/asz083).
-Population geometry is fitted robustly from discarded draws, and coordinate
-step sizes are tuned at learning-window boundaries. Readiness monitors changes
-in both. No likelihood derivatives or dense covariance across individuals are
-needed. `transport_diagnostics` reports the frozen coordinate step sizes and
-per-stage movement, acceptance and likelihood costs.
+
+During discarded windows, joint moves receive a likelihood budget by comparing
+their movement per row with the other updates. The measured features are fitted
+coefficient means and covariances, so likelihood-free recentering does not count
+as exploration. A geometric-mean score balances movement across these features;
+disagreement between chains adds exploration weight. Measured proposal costs
+convert the budget to a frequency. Geometry, step sizes and frequency are frozen
+before sampling. No likelihood derivatives or dense covariance
+across individuals are needed. `transport_diagnostics` reports the frozen tuning
+and per-stage movement, acceptance and likelihood costs.
 
 ## Native model and design construction
 
@@ -145,12 +149,16 @@ Built-in designs and links evaluate each distinct condition value once, then
 expand into the provider's trial layout. Custom operations receive full ordered
 trial rows; equivalence is compiled once from the declared mapping.
 
-`new_individuals(fit, seed)` keeps each joint population draw and generates new
-Gaussian random levels at the existing design profiles and sharing identities.
-Use `groups = "participant"` to regenerate participants while retaining fitted
-items, or `groups = "item"` for the reverse. All terms sharing a selected grouping
-are regenerated together; other effects retain their joint draw alignment.
-It evaluates no likelihood and does not copy a fitted likelihood cache.
+`draws(fit, selection = "individual", regenerate = "participant")` generates new
+participant effects while retaining fitted item effects. Omit `regenerate` to
+retain fitted effects, or use `c("participant", "item")` to generate both.
+All terms sharing a selected grouping are regenerated together at the existing
+design profiles and sharing identities, conditional on each population draw.
+Regeneration precedes mapping and condition averaging, preserves joint draw
+alignment and evaluates no likelihood. It applies only to individual selections
+and also works with prior draws. Provider packages use the same `regenerate` and
+`seed` arguments in `coefficient_draws()` when generating responses.
+`predict()` is reserved for response simulation.
 
 ## Bring a compiled likelihood
 
@@ -213,13 +221,11 @@ controller. It fits one triangular local map per random level and likelihood
 block from up to 512 recent coefficient states per chain.
 
 The discarded `adapt` phase uses full-block mapped slice while refining guides
-and tuning. Maps are refitted every `refit_every` sweeps before the final
-adaptation boundary. With the defaults, refits occur every 125 sweeps, through
-sweep 875 if adaptation uses the full allowance.
+and tuning. Maps are refitted every 125 sweeps before the final adaptation
+boundary, through sweep 875 if adaptation uses the default full allowance.
 Both learning phases can stop early. Window checks use chain agreement,
 effective sample sizes and, before freezing, proposal-scale stability.
 `fit$learning` reports actual lengths and the readiness history.
-Use `early_stop = FALSE` for fixed phase lengths.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
 learned Student-t reference with five degrees of freedom and three guided references
 with 30. The learned and one guided reference use Yeo–Johnson-transformed shear
@@ -231,16 +237,16 @@ of a component selected at the incumbent allows full-block elliptical slice at t
 same height. The correction uses the true likelihood and prior divided by the full
 mixture density, including the Jacobian in each powered component.
 Recomputing a reference from the held hierarchy and other coefficients is part
-of this fixed conditional kernel. Fixed-only models skip map fitting and the
-extra adaptation phase. Models with random effects require at least eight warmup sweeps.
+of this fixed conditional kernel. Fixed-only models fit maps to their coefficient
+blocks. Models with random effects require at least eight warmup sweeps.
 
 Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance
 step corrects the true likelihood change by subtracting the guide change.
 
-`iterations` counts retained draws per chain. Construction is additional work;
-`population_sweeps = NULL` uses the existing empirical stability rule and zero
-skips it. The rule is a geometry heuristic, not a convergence certificate.
+`iterations` counts retained draws per chain. Construction is additional work
+and stops using the empirical geometry-stability rule. The rule is a geometry
+heuristic, not a convergence certificate.
 
 Draw arrays use chain and iteration as their first two dimensions. `draws()`
 returns named parameters and ordinary covariance matrices; the sampler keeps

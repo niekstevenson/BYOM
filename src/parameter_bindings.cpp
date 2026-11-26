@@ -69,7 +69,7 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     std::optional<std::string> rhs;
     if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
     if (coefficient && rhs) stop("a marginalization formula cannot be used on the coefficient scale");
-    auto plan = coefficient ? byom::SummaryPlan{} : byom::summary_plan(model, rhs, selected);
+    auto plan = coefficient ? byom::SummaryPlan{} : byom::summary_plan(model, rhs, selected, !Rf_isNull(mapping));
     std::unique_ptr<byom::DrawQuery> query;
     if (Rf_isNull(mapping)) {
         query = std::make_unique<byom::DrawQuery>(model, selected, transformed, std::move(plan));

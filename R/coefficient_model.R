@@ -55,11 +55,11 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
 
 #' Complete group coefficients before observation mapping
 #' @export
-coefficient_draws <- function(x) {
-  if (!inherits(x, c("byom_fit", "byom_prior", "byom_predictive")) ||
+coefficient_draws <- function(x, regenerate = NULL, seed = 20260812) {
+  if (!inherits(x, c("byom_fit", "byom_prior")) ||
       is.null(x$reporting_graph))
     stop("x must contain draws from coefficient_model()")
-  cpp_coefficient_draws(x$model, x$draws)
+  cpp_coefficient_draws(x$model, .regenerated_draws(x, regenerate, seed))
 }
 
 #' Compose linear parameter designs before native transforms

@@ -25,6 +25,6 @@ struct SummaryPlan {
 // other groups. Without |, return every grouping. Population NULL queries retain
 // distinct design rows; individual NULL queries retain fitted original rows.
 SummaryPlan summary_plan(const Model&, const std::optional<std::string>& formula,
-                         DrawSelection);
+                         DrawSelection, bool observation_mapping = false);
 
 } // namespace byom

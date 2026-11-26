@@ -11,13 +11,11 @@ export(bridge_sampling)
 S3method(print, byom_bridge)
 export(draws)
 export(diagnostics)
-export(normal_likelihood)
 export(native_likelihood)
 export(sample_prior)
 S3method(print, byom_model)
 S3method(print, byom_fit)
 S3method(print, byom_prior)
-export(new_individuals)
 
 importFrom(RcppParallel,RcppParallelLibs)
 

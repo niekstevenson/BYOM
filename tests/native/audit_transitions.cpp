@@ -1,5 +1,7 @@
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
+#include <byom/local_transport.hpp>
+#include <atomic>
 #include <iostream>
 
 using namespace byom;
@@ -83,17 +85,18 @@ void student_geometry() {
 }
 
 Vec likelihood(int, const Mat &rows) { return (-2. * rows.col(0).array().square()).matrix(); }
-Model model() {
+Model model(int levels = 2) {
     Model m;
     m.target_id = "exact-HW-Gaussian-stationarity";
     m.response_names = {"x"};
-    m.factors = {{"a", 0, 0, 1}, {"b", 0, 1, 1}};
+    for (int g = 0; g < levels; ++g)
+        m.factors.push_back({std::to_string(g), 0, g, 1});
     RandomTerm t;
     t.name = "participant";
     t.coefficient_names = {"x"};
-    t.level_names = {"a", "b"};
-    t.membership = IVec::LinSpaced(2, 0, 1);
-    t.design.assign(2, Mat::Ones(1, 1));
+    for (int g = 0; g < levels; ++g) t.level_names.push_back(std::to_string(g));
+    t.membership = IVec::LinSpaced(levels, 0, levels - 1);
+    t.design.assign(levels, Mat::Ones(1, 1));
     t.df = 2.3;
     t.scale = Vec::Constant(1, .7);
     m.terms.push_back(t);
@@ -102,36 +105,38 @@ Model model() {
 }
 
 // Exact independent posterior starts, with no BYOM covariance sampler involved:
-// tau has its half-t prior tilted by (1 + 4 tau^2)^-1, after integrating
-// two N(0,tau^2) effects against exp(-2 u^2). This tilt is <= 1.
-State stationary_starts(const Model &m, int chains) {
-    RNG rng(7751);
+// tau has its half-t prior tilted by (1 + 4 tau^2)^(-G/2), after integrating
+// G N(0,tau^2) effects against exp(-2 u^2). This tilt is <= 1.
+State stationary_starts(const Model &m, int chains, uint64_t seed = 7751) {
+    RNG rng(seed);
+    const int G = m.terms[0].levels();
     State state;
     state.fixed.resize(chains, 0);
-    state.effects.resize(chains, 2);
+    state.effects.resize(chains, G);
     state.covariance.resize(chains, 1);
     for (int c = 0; c < chains; ++c) {
         double tau;
         do {
             tau = .7 * std::sqrt(2.3 * gamma(rng, .5) / gamma(rng, 1.15));
-        } while (uniform(rng) > 1. / (1. + 4. * tau * tau));
+        } while (uniform(rng) > std::pow(1. + 4. * tau * tau, -.5 * G));
         state.covariance(c, 0) = std::log(tau);
-        for (int g = 0; g < 2; ++g)
+        for (int g = 0; g < G; ++g)
             state.effects(c, g) = normal(rng) / std::sqrt(1. / (tau * tau) + 4.);
     }
     state.predictors = m.predictors(state.fixed, state.effects);
-    state.loglik.resize(chains, 2);
-    for (int f = 0; f < 2; ++f)
+    state.loglik.resize(chains, G);
+    for (int f = 0; f < G; ++f)
         state.loglik.col(f) = likelihood(f, state.predictors[f]);
     return state;
 }
 Mat features(const State &state) {
-    Mat result(state.chains(), 8);
+    Mat result(state.chains(), 4 + 2 * state.effects.cols());
     for (int c = 0; c < state.chains(); ++c) {
         double tau = std::exp(state.covariance(c, 0));
         Vec z = state.effects.row(c).transpose() * std::sqrt(1. / (tau * tau) + 4.);
-        result.row(c) << double(tau < .1), double(tau < .25), double(tau < .5), z[0], z[1],
-            z[0] * z[0], z[1] * z[1], z[0] * z[1];
+        result.row(c).head(4) << double(tau < .1), double(tau < .25), double(tau < .5), z[0] * z[1];
+        result.row(c).segment(4, z.size()) = z.transpose();
+        result.row(c).tail(z.size()) = z.array().square().matrix().transpose();
     }
     return result;
 }
@@ -149,8 +154,9 @@ void stationary_transition(const char *name, const Model &m, const State &old, c
     }
     if (!(maximum < 5.))
         throw std::runtime_error(std::string(name) + " changed the stationary posterior");
+    std::cout << name << ": " << maximum << " SE\n";
     auto predictors = m.predictors(next.fixed, next.effects);
-    for (int f = 0; f < 2; ++f) {
+    for (int f = 0; f < m.factor_count(); ++f) {
         require((predictors[f] - next.predictors[f]).cwiseAbs().maxCoeff() < 1e-12,
                 "transition predictor cache differs");
         require((likelihood(f, next.predictors[f]) - next.loglik.col(f)).cwiseAbs().maxCoeff() <
@@ -158,11 +164,62 @@ void stationary_transition(const char *name, const Model &m, const State &old, c
                 "transition likelihood cache differs");
     }
 }
+void batched_transitions() {
+    const Model m = model(9); // Nondivisible batch sizes also exercise the final singleton.
+    const State start = stationary_starts(m, 4096);
+    const int C = start.chains(), G = m.factor_count();
+    QuadraticGuide chart;
+    chart.anchors.assign(G, Vec::Constant(1, .3));
+    chart.gradients.assign(G, Vec::Constant(1, -.2));
+    chart.precisions.assign(G, Mat::Constant(1, 1, 4.));
+    Guide guide{{chart}};
+    std::deque<TransportState> history;
+    for (int i = 0; i < 64; ++i)
+        history.emplace_back(stationary_starts(m, 4, 99120 + i));
+    for (int batch : {2, 4, 8}) {
+        LocalTransport transport(m, guide, history, 8, Vec::Ones(1), batch);
+        for (int method : {0, 1, 2, 3}) {
+            std::atomic<uint64_t> paid{0};
+            auto evaluate = [&](int f, const Mat& x) { paid += x.rows(); return likelihood(f, x); };
+            Scorer scorer(m, {{evaluate, {}, [&](int f, const Mat& x, int) { return evaluate(f, x); }}});
+            scorer.prepare(8);
+            LevelExecutor levels(scorer, C, 8);
+            State next = start;
+            std::vector<RNG> rngs;
+            for (int c = 0; c < C; ++c) rngs.emplace_back(9012 + c);
+            const auto stats = levels.update(next, rngs, 0, Vec::Constant(G, .7),
+                std::vector<int>(G, std::min(method, 2)), guide, guide, "audit", {},
+                method == 3 ? &transport : nullptr, batch);
+            const std::string name = "batch " + std::to_string(batch) + " method " + std::to_string(method);
+            stationary_transition(name.c_str(), m, start, next);
+            require(stats.batch_accepted > 0 && stats.batch_accepted < stats.batch_attempted,
+                    "batch correction did not exercise both acceptance and rollback");
+            require(paid == scorer.cost.factor_rows && paid == stats.rows,
+                    "batch likelihood rows not fully counted");
+            if (method == 0 || method == 2)
+                require(paid == uint64_t(C) * G * (method == 2 ? 8 : 1),
+                        "batch correction spent extra likelihood rows");
+            if (method == 3) {
+                Scorer serial(m, {{likelihood, {}}});
+                LevelExecutor serial_levels(serial, C, 1);
+                State serial_next = start;
+                for (int c = 0; c < C; ++c) rngs[c].seed(9012 + c);
+                serial_levels.update(serial_next, rngs, 0, Vec::Constant(G, .7),
+                    std::vector<int>(G, 2), guide, guide, "audit", {}, &transport, batch);
+                require((next.effects.array() == serial_next.effects.array()).all() &&
+                        (next.covariance.array() == serial_next.covariance.array()).all() &&
+                        serial.cost.factor_rows == paid,
+                        "parallel batch execution changed draws or likelihood cost");
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
     inverse_wishart_orientation();
     student_geometry();
+    batched_transitions();
     Model m = model();
     State start = stationary_starts(m, 4096);
     std::vector<RNG> rngs;
@@ -205,8 +262,11 @@ int main() {
         stationary_transition("conditional with collapsed and hierarchy refresh", m, start, next);
     }
     next = start;
-    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Vec(), "audit");
+    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Vec::Ones(1), "audit");
     stationary_transition("scalar transport", m, start, next);
+    next = start;
+    hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), .1, "audit");
+    stationary_transition("surrogate Hamiltonian transport", m, start, next);
     next = start;
     coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), "audit");
     stationary_transition("coordinate Hamiltonian transport", m, start, next);

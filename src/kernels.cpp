@@ -467,7 +467,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
         stats.accepted(chain, g) += 1. / t.local_blocks.size();
         stats.squared_jump(chain, g) += white.squaredNorm() / t.dimension();
     };
-    if (!transport && !methods.empty() && methods[g] == t.local_dimension() + 1) {
+    if (!transport && methods[g] == t.local_dimension() + 1) {
         constexpr int K = 8;
         const auto &factors = block.level_factors[g];
         const int F = factors.size(), P = model.response_count();
@@ -543,7 +543,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
     }
     const auto &factors = block.level_factors[g];
     const int F = factors.size(),
-              slice_dim = transport ? d : methods.empty() ? 0 : std::min(d, methods[g]);
+              slice_dim = transport ? d : std::min(d, methods[g]);
     Mat current(C, d), candidate(C, d);
     Vec ratio(C);
     std::vector<Conditional> conditionals;
@@ -764,12 +764,16 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                   const Guide& guide, const Guide& independent, const std::string& stage,
                   std::vector<Mat>& values, const std::vector<Mat>& old_factors,
                   const LevelPrior& priors, KernelStats& stats, const LevelObserver& observer,
-                  const LocalTransport* transport) {
+                  const LocalTransport* transport, bool reversible = false) {
     const auto& t = model.terms[term];
     const auto before = scorer.cost.factor_rows;
     scorer.proposal_order[1] = g;
     scorer.proposal_order[2] = 0;
-    for (int b = 0; b < int(t.local_blocks.size()); ++b) {
+    const int blocks = t.local_blocks.size();
+    // A palindrome of reversible block kernels is reversible for the joint prior.
+    const int steps = reversible ? 2 * blocks - 1 : blocks;
+    for (int step = 0; step < steps; ++step) {
+        const int b = step < blocks ? step : 2 * blocks - 2 - step;
         const auto& block = t.local_blocks[b];
         std::vector<LocalPrior> conditional;
         if (!priors.blocks.empty())
@@ -780,8 +784,23 @@ void level_update(const Model& model, Scorer& scorer, State& state, std::vector<
                      priors.blocks.empty() ? priors.joint : conditional, stats, transport, b);
         ++scorer.proposal_order[2];
     }
+    if (reversible && blocks > 1) {
+        stats.accepted.col(g) *= double(blocks) / steps;
+        stats.squared_jump.col(g) *= double(blocks) / steps;
+    }
     if (observer)
-        observer(term, g, methods.empty() ? 0 : methods[g], scorer.cost.factor_rows - before);
+        observer(term, g, methods[g], scorer.cost.factor_rows - before);
+}
+
+// log joint collapsed prior minus the sum of its one-level marginals.
+// Constants cancel between endpoints. Whitening avoids large log determinants.
+double batch_residual(const Mat& values, const LocalPrior& prior) {
+    const Mat white = prior.factor.triangularView<Eigen::Lower>().solve(values.transpose());
+    Mat gram = Mat::Identity(values.rows(), values.rows());
+    gram.noalias() += white.transpose() * white;
+    const Mat root = cholesky(gram);
+    return -(prior.df + values.cols() + values.rows() - 1) * root.diagonal().array().log().sum()
+        + .5 * (prior.df + values.cols()) * white.colwise().squaredNorm().array().log1p().sum();
 }
 
 } // namespace
@@ -880,56 +899,107 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
                                   const Vec& scales, const std::vector<int>& methods,
                                   const Guide& guide, const Guide& independent,
                                   const std::string& stage, const LevelObserver& observer,
-                                  const LocalTransport* transport) {
+                                  const LocalTransport* transport, int collapsed_batch) {
     auto& work = *impl;
     auto& scorer = work.shared;
     const auto& model = scorer.model;
     const auto& t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
+    const int batch_size = collapsed_batch ? collapsed_batch : G;
     const auto before = scorer.cost.factor_rows;
+    const auto proposal_order = scorer.proposal_order;
     std::vector<Mat> values, factors;
     std::vector<Vec> aux;
     std::vector<LocalPrior> priors;
+    std::vector<ScatterScan> scans;
     for (int c = 0; c < C; ++c) {
         values.push_back(term_values(state, t, c));
         factors.push_back(unpack_covariance(state.covariance.row(c)
             .segment(t.covariance_offset, t.covariance_dimension()).transpose(), d));
         aux.push_back(hw_auxiliary(rngs[c], factors.back(), t.df, t.scale));
-        priors.push_back({factors.back(), precision(factors.back()), 0, Vec::Zero(d)});
+        if (collapsed_batch) scans.emplace_back(values.back(), aux.back(), t.df);
+        else priors.push_back({factors.back(), precision(factors.back()), 0, Vec::Zero(d)});
         // Seeds are consumed in model order, independent of execution order.
         for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
     }
-    const LevelPrior level_prior(t, std::move(priors));
     KernelStats stats;
     stats.accepted = Mat::Zero(C, G);
     stats.squared_jump = Mat::Zero(C, G);
-    std::atomic<int> next{0};
     try {
-        parallel_for(work.cores, work.cores, [&](int w) {
-            auto& local = *work.workers[w];
-            for (int task = next.fetch_add(1, std::memory_order_relaxed); task < G;
-                 task = next.fetch_add(1, std::memory_order_relaxed)) {
-                const int g = work.order[term][task];
-                for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
-                auto& tape = work.proposals[g];
-                tape.keys.clear(); tape.values.clear();
-                local.proposal_order = scorer.proposal_order;
-                local.observer = scorer.observer ? ProposalObserver([&local, &tape](int f, const Mat& x,
-                    const Mat& y, const Vec& a, const Vec& b) {
-                        tape.append(local.proposal_order, f, x, y, a, b);
-                    }) : ProposalObserver{};
-                const auto start = local.cost.factor_rows;
-                level_update(model, local, state, work.rngs[g], term, g, scales, methods,
-                             guide, independent, stage, values, factors, level_prior, stats, {}, transport);
-                work.rows[g] = local.cost.factor_rows - start;
+        for (int first = 0; first < G; first += batch_size) {
+            const int count = std::min(batch_size, G - first);
+            std::vector<Mat> saved, predictors;
+            std::vector<int> batch_factors;
+            Mat logs;
+            Vec residual(C);
+            if (collapsed_batch) {
+                priors.clear();
+                const double df = t.df + G - count;
+                for (int c = 0; c < C; ++c) {
+                    Mat root = scans[c].factor(first, count);
+                    priors.push_back({root, df * precision(root), df, Vec::Zero(d)});
+                    saved.push_back(values[c].middleRows(first, count));
+                    residual[c] = count > 1 ? batch_residual(saved.back(), priors.back()) : 0;
+                }
+                for (int g = first; g < first + count; ++g)
+                    for (int f : t.level_factors[g]) {
+                        batch_factors.push_back(f);
+                        predictors.push_back(state.predictors[f]);
+                    }
+                logs.resize(C, batch_factors.size());
+                for (int j = 0; j < int(batch_factors.size()); ++j)
+                    logs.col(j) = state.loglik.col(batch_factors[j]);
             }
-        });
+            const LevelPrior level_prior(t, std::move(priors));
+            std::atomic<int> next{0};
+            const int threads = std::min(work.cores, count);
+            parallel_for(threads, threads, [&](int w) {
+                auto& local = *work.workers[w];
+                for (int task = next.fetch_add(1, std::memory_order_relaxed); task < count;
+                     task = next.fetch_add(1, std::memory_order_relaxed)) {
+                    const int g = collapsed_batch ? first + task : work.order[term][task];
+                    for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
+                    auto& tape = work.proposals[g];
+                    tape.keys.clear(); tape.values.clear();
+                    local.proposal_order = proposal_order;
+                    local.observer = scorer.observer ? ProposalObserver([&local, &tape](int f, const Mat& x,
+                        const Mat& y, const Vec& a, const Vec& b) {
+                            tape.append(local.proposal_order, f, x, y, a, b);
+                        }) : ProposalObserver{};
+                    const auto start = local.cost.factor_rows;
+                    level_update(model, local, state, work.rngs[g], term, g, scales, methods,
+                                 guide, independent, stage, values, factors, level_prior, stats, {},
+                                 transport, collapsed_batch && count > 1);
+                    work.rows[g] = local.cost.factor_rows - start;
+                }
+            });
+            if (collapsed_batch)
+                for (int c = 0; c < C; ++c) {
+                    if (count > 1) {
+                        ++stats.batch_attempted;
+                        const double ratio = batch_residual(values[c].middleRows(first, count),
+                                                            level_prior.joint[c]) - residual[c];
+                        if (std::log(uniform(rngs[c])) < ratio) ++stats.batch_accepted;
+                        else {
+                            values[c].middleRows(first, count) = saved[c];
+                            stats.accepted.row(c).segment(first, count).setZero();
+                            stats.squared_jump.row(c).segment(first, count).setZero();
+                            for (int j = 0; j < int(batch_factors.size()); ++j) {
+                                state.predictors[batch_factors[j]].row(c) = predictors[j].row(c);
+                                state.loglik(c, batch_factors[j]) = logs(c, j);
+                            }
+                        }
+                    }
+                    for (int g = first; g < first + count; ++g)
+                        scans[c].advance(values[c].row(g).transpose());
+                }
+        }
     } catch (...) { work.collect(); throw; }
     work.collect();
     Mat x(1, model.response_count()), y(1, model.response_count());
     Vec a(1), b(1);
     for (int g = 0; g < G; ++g) {
-        if (observer) observer(term, g, methods.empty() ? 0 : methods[g], work.rows[g]);
+        if (observer) observer(term, g, methods[g], work.rows[g]);
         if (scorer.observer) {
             const auto& tape = work.proposals[g];
             for (int i = 0; i < int(tape.keys.size()); ++i) {

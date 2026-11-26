@@ -39,7 +39,6 @@ int main() {
     options.iterations = 200;
     options.warmup = 100;
     options.adapt = 100;
-    options.refit_every = 25;
     options.chains = 4;
     options.cores = 8;
     options.seed = 51;

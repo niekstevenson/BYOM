@@ -24,10 +24,11 @@ struct KernelStats {
     Vec invalid;
     std::uint64_t rows = 0;
     std::uint64_t cheap_evaluations = 0;
+    std::uint64_t batch_attempted = 0, batch_accepted = 0;
 };
 using LevelObserver = std::function<void(int, int, int, std::uint64_t)>;
 
-// Conditional levels have disjoint factor caches and share a held covariance.
+// Levels have disjoint factor caches. Collapsed batches get one joint correction.
 class LevelExecutor {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -37,7 +38,7 @@ public:
     KernelStats update(State&, std::vector<RNG>&, int term, const Vec& scales,
                        const std::vector<int>& methods, const Guide&, const Guide& independent,
                        const std::string& stage, const LevelObserver& observer = {},
-                       const LocalTransport* transport = nullptr);
+                       const LocalTransport* transport = nullptr, int collapsed_batch = 0);
 };
 
 State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs,
@@ -63,6 +64,9 @@ TransportGeometry transport_geometry(const Model &, int term, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                              const Guide &, const TransportGeometry &, const Vec &probabilities,
                              const std::string &stage, int cores = 1);
+KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
+                                  const Guide &, const TransportGeometry &, double step_size,
+                                  const std::string &stage, int cores = 1);
 KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
                                   const std::string &stage, int cores = 1);

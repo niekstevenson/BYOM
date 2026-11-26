@@ -23,7 +23,8 @@ public:
         Vec weights;
     };
     LocalTransport();
-    LocalTransport(const Model&, const Guide&, const std::deque<TransportState>&, int cores, int collapsed_every);
+    LocalTransport(const Model&, const Guide&, const std::deque<TransportState>&, int cores,
+                   const Vec& collapsed, int collapsed_batch = 1);
     LocalTransport(LocalTransport&&) noexcept;
     LocalTransport& operator=(LocalTransport&&) noexcept;
     ~LocalTransport();

@@ -83,38 +83,26 @@ native_likelihood <- function(pointer, observations = NULL) {
   structure(list(pointer = pointer, observations = observations), class = "byom_likelihood")
 }
 
-#' Native normal location likelihood for examples and custom Gaussian models
-#' @export
-normal_likelihood <- function(y, sd = 1) {
-  if (!length(sd) %in% c(1L, length(y)))
-    stop("sd must have length one or one value per observation")
-  native_likelihood(cpp_normal_likelihood(as.numeric(y), rep_len(as.numeric(sd), length(y))),
-    data.frame(.factor = seq_along(y), .observation = 1L, .response = y))
-}
-
 #' Sample a BYOM mixed model
 #'
-#' iterations is the retained horizon per chain. population_sweeps = NULL uses
-#' the existing empirical construction-stability rule. warmup and adapt are upper
-#' bounds unless early_stop = FALSE. Both phases are discarded; guides and tuning
-#' remain fixed throughout retained sampling.
+#' iterations is the retained horizon per chain. Construction stops when its
+#' geometry stabilizes. warmup and adapt are upper bounds. Both phases are
+#' discarded; guides and tuning remain fixed throughout retained sampling.
 #' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
 #' @export
 sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
-                        seed = 20260812, population_sweeps = NULL,
-                        adapt = 1000L, refit_every = 125L, store_predictors = FALSE,
+                        seed = 20260812, adapt = 1000L, store_predictors = FALSE,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
-                        collapsed_every = 1L, hierarchy_sweeps = 4L,
-                        transport_every = 2L, transport_acceptance = 0.75,
-                        early_stop = TRUE) {
+                        transport_acceptance = 0.65,
+                        coordinate_acceptance = 0.75, collapsed_batch = 1L) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
                        list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
-                            seed = seed, population_sweeps = if (is.null(population_sweeps)) -1L else population_sweeps,
-                            adapt = adapt, refit_every = refit_every, early_stop = early_stop, store_predictors = store_predictors,
-                            collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
-                            transport_every = transport_every, transport_acceptance = transport_acceptance,
+                            seed = seed, adapt = adapt, store_predictors = store_predictors,
+                            transport_acceptance = transport_acceptance,
+                            coordinate_acceptance = coordinate_acceptance,
+                            collapsed_batch = collapsed_batch,
                             checkpoint = if (is.null(checkpoint)) "" else checkpoint,
                             checkpoint_every = checkpoint_every, resume = resume,
                             progress = progress))
@@ -123,10 +111,8 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
   result$reporting_graph <- model$reporting_graph
   result$mapping <- model$mapping
   result$sampling <- list(iterations = iterations, chains = chains, warmup = warmup,
-    adapt = adapt, population_sweeps = population_sweeps, refit_every = refit_every,
-    collapsed_every = collapsed_every, hierarchy_sweeps = hierarchy_sweeps,
-    transport_every = transport_every, transport_acceptance = transport_acceptance,
-    early_stop = early_stop)
+    adapt = adapt, transport_acceptance = transport_acceptance,
+    coordinate_acceptance = coordinate_acceptance, collapsed_batch = collapsed_batch)
   class(result) <- "byom_fit"
   result
 }

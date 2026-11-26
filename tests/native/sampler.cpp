@@ -176,7 +176,12 @@ void transition_and_cost() {
                                       guide, guide, "probe");
         require((slice.accepted.array() == 1).all(), "slice endpoint was not accepted");
         check_cache(m, state);
-        scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m, term, guide), Vec(), "probe");
+        const int d = m.terms[term].dimension();
+        scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m, term, guide),
+                         Vec::Constant(d, 1. / d), "probe");
+        check_cache(m, state);
+        hamiltonian_transport(m, scorer, state, rngs, term, guide,
+                              transport_geometry(m, term, guide), .05, "probe");
         check_cache(m, state);
         const auto geometry = transport_geometry(m, term, guide);
         const int D = geometry.columns.size() + m.terms[term].covariance_dimension();
@@ -251,7 +256,6 @@ void analytic_posterior() {
     Model m = gaussian_model(false);
     Scorer scorer(m, {{gaussian_likelihood, {}}});
     SamplerOptions o;
-    o.population_sweeps = 0;
     o.warmup = 400;
     o.iterations = 900;
     o.chains = 4;
@@ -280,18 +284,14 @@ void analytic_posterior() {
 void checkpoint_continuation(bool crossed) {
     Model m = gaussian_model(crossed);
     SamplerOptions o;
-    o.collapsed_every = 7;
-    o.hierarchy_sweeps = 2;
-    o.transport_every = 3;
     o.transport_acceptance = .8;
-    o.population_sweeps = 2;
     o.warmup = 400;
     o.adapt = 600;
-    o.refit_every = 20;
     o.checkpoint_every = 20;
     o.iterations = 70;
     o.chains = 3;
     o.seed = 733;
+    o.collapsed_batch = crossed ? 2 : 1;
     o.store_predictors = true;
     Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);
@@ -355,24 +355,28 @@ void checkpoint_continuation(bool crossed) {
     require(resumed.cost.factor_rows ==
                 baseline.cost.factor_rows + resumed.stage_cost.at("resume").factor_rows,
             "resume charged unexplained rows");
+    for (size_t t = 0; t < resumed.sweep_allocation.size(); ++t) {
+        const auto& a = resumed.sweep_allocation[t];
+        const auto& b = baseline.sweep_allocation[t];
+        require(a.batch_attempted == b.batch_attempted && a.batch_accepted == b.batch_accepted,
+                "resume changed batch correction counts");
+        require(a.batch_attempted == uint64_t(o.chains * a.production[1]),
+                "batch counts omitted a chain");
+    }
     check_cache(m, resumed.state);
     std::filesystem::remove(path);
 }
 void failed_transition_checkpoint() {
     Model m = gaussian_model(true);
     SamplerOptions o;
-    o.collapsed_every = 7;
-    o.hierarchy_sweeps = 2;
-    o.transport_every = 3;
     o.transport_acceptance = .8;
-    o.population_sweeps = 0;
     o.warmup = 8;
     o.adapt = 8;
-    o.refit_every = 2;
     o.iterations = 3;
     o.chains = 3;
     o.cores = 8;
     o.seed = 419;
+    o.collapsed_batch = 2;
     o.checkpoint_every = 1;
     Scorer baseline_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto baseline = sample_mcmc(m, baseline_scorer, o);

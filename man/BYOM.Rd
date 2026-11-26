@@ -5,7 +5,6 @@
 \alias{design_matrix}
 \alias{sample_mcmc}
 \alias{diagnostics}
-\alias{normal_likelihood}
 \alias{native_likelihood}
 \title{Native sampling for factorized Gaussian mixed models}
 \description{BYOM constructs additive Gaussian hierarchies and samples using
@@ -20,31 +19,30 @@ byom_graph(response_names, factors, fixed = list(), random = list(),
   data = NULL, grouping = character(), links = character(),
   offset = 0, multiplier = 1)
 design_matrix(formula, data, contrasts = list())
-normal_likelihood(y, sd = 1)
 native_likelihood(pointer, observations = NULL)
 sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
-  seed = 20260812, population_sweeps = NULL,
-  adapt = 1000L, refit_every = 125L, store_predictors = FALSE,
+  seed = 20260812,
+  adapt = 1000L, store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
-  collapsed_every = 1L, hierarchy_sweeps = 4L,
-  transport_every = 2L, transport_acceptance = 0.75, early_stop = TRUE)
+  transport_acceptance = 0.65, coordinate_acceptance = 0.75,
+  collapsed_batch = 1L)
 diagnostics(x)
 }
 \arguments{
 \item{observations}{Optional original observation metadata for assessment. Columns \code{.factor} and \code{.observation} give the provider data index and unweighted pointwise column. Compressed duplicates repeat these indices. Additional columns retain grouping labels; \code{.response} columns identify observed outcomes. Set attribute \code{ordered = TRUE} for response-dependent histories contained within each factor.}
 
-\item{collapsed_every}{Positive integer interval between collapsed random-effect
-sweeps. Each replaces the conditional sweep when due; the default is every sweep.
-Intervening conditional sweeps can update levels in parallel.}
-\item{hierarchy_sweeps}{Nonnegative number of likelihood-free population/effect/
-covariance Gibbs sweeps per iteration.}
-\item{transport_every}{Positive integer interval between joint population and random-effect
-coordinate Hamiltonian transports. Scalar transports still run every iteration.}
-\item{transport_acceptance}{Target acceptance probability, strictly between zero
-and one, for coordinate step-size adaptation. Higher targets generally lead to
-smaller steps. Geometry and coordinate step sizes are learned from discarded
-windows and frozen before retained sampling.}
+\item{transport_acceptance, coordinate_acceptance}{Target acceptance probabilities,
+strictly between zero and one, for surrogate Hamiltonian and joint coordinate
+step sizes, respectively. Higher targets generally lead to smaller steps.
+Geometry, step sizes, collapsed/conditional sweep allocation and coordinate
+frequencies are learned during warmup and adaptation, then frozen before retained
+sampling. Final values are returned in
+\code{transport_diagnostics}.}
+\item{collapsed_batch}{Number of random-effect levels proposed concurrently in a
+collapsed sweep. One gives the sequential update. Larger batches receive an
+exact joint acceptance correction using the collapsed prior, with no additional
+likelihood evaluations. The shared thread pool remains capped by \code{cores}.}
 \item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
 \item{data}{A data frame, one row per likelihood factor. For byom_graph this is
 aligned reporting metadata required for formula queries, optional otherwise;
@@ -73,7 +71,6 @@ design, df and scale. Membership is one-based, with NA for absent incidence.
 When reporting data have multiple grouping columns, each term declares its
 \code{grouping_variables} tuple for mapped population variance/covariance/correlation.
 A single grouping column is inferred.}
-\item{y, sd}{Observations and known standard deviations for a native normal location likelihood. The standard deviation must have length one or one value per observation.}
 \item{pointer}{Owning external pointer to a compiled byom::Likelihood callback.}
 \item{model}{A compiled byom_model object.}
 \item{iterations}{Total retained horizon per chain, including existing draws on resume.}
@@ -83,17 +80,11 @@ Models with random effects require at least eight warmup sweeps.}
 candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
-\item{population_sweeps}{Construction sweeps; NULL uses empirical geometry stability, zero skips population construction.}
 \item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
-These use full-block mapped slice and refine guides and tuning. Fixed-only models
-skip this phase. All learning ends before retained sampling.}
-\item{early_stop}{End warmup or adaptation early when two successive learning
-windows meet the phase's readiness criterion. Checks reuse stored coefficient
-states and spend no likelihood evaluations. FALSE uses the specified phase
-lengths. Actual lengths and readiness history are returned in \code{learning}.}
-\item{refit_every}{Nonnegative map-refit interval during adaptation. Zero keeps
-the map fitted at the end of warmup. Refits occur before, but not at, the final
-adaptation boundary.}
+These use full-block mapped slice and refine guides and tuning. Both learning
+phases can finish early after two stable windows. Checks reuse stored states
+without likelihood evaluations. Actual lengths and readiness history are returned
+in \code{learning}. All learning ends before retained sampling.}
 \item{store_predictors}{Retain factor predictor draws.}
 \item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session.}
 \item{progress}{Print periodic progress, at window boundaries during sampling.}
@@ -140,7 +131,6 @@ diagnostics returns rank-normalized split Rhat and bulk effective sample sizes.}
 \examples{
 d <- data.frame(subject = factor(c("a", "a", "b", "b")), x = c(0, 1, 0, 1))
 design_matrix(~ 1 + x, d)$matrix
-m <- byom_model(location ~ 1 + x + (1 | subject), d,
-                normal_likelihood(c(0, 1, 0.5, 1.5)))
+m <- byom_model(location ~ 1 + x + (1 | subject), d)
 print(m)
 }

@@ -41,22 +41,20 @@ transformations use the density and Jacobian for those coordinates.
    retaining the estimated gradient. Select complete starting states
    within population strata by distance to the conditional reference.
 5. Use up to 500 discarded warmup sweeps by default. Tune local scales toward
-   acceptance 0.35 and population-transport coordinate steps toward 0.75. Use up to 512 recent
-   covariance states to set scalar-coordinate probabilities from inverse rank
-   bulk ESS, with a 20% uniform component.
+   acceptance 0.35, surrogate Hamiltonian steps toward 0.65 and joint coordinate
+   steps toward 0.75. Reuse the covariance coordinates in the recent fitting
+   history to set scalar-coordinate probabilities from inverse rank bulk ESS,
+   with a 20% uniform component.
 6. Fit a local triangular map for every random level and likelihood block from
    up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
    (default 1,000) with the mapped local transition. Continue guide and tuning updates in windows;
-   refit maps every `refit_every` sweeps (default 125), before the final adaptation
-   boundary. Zero disables these refits. Freeze all learned quantities before
+   refit maps every 125 sweeps before the final adaptation
+   boundary. Freeze all learned quantities before
    retention and release the training history. Both phases can stop early after
    readiness persists across two learning windows; adaptation also requires
-   stable transport geometry and coordinate step sizes. `early_stop = FALSE`
-   uses the specified counts.
+   stable transport geometry, coordinate step sizes and sweep allocation.
 
-A fixed population budget or zero population is available for controlled
-experiments. Fewer than four available states use fewer charts. No benchmark
-label enters initialization, stopping, fitting or transition selection.
+No benchmark label enters initialization, stopping, fitting or transition selection.
 
 The held-half construction transitions preserve a product of target densities:
 the fitted reference is fixed while its active half changes. The empirical
@@ -68,28 +66,28 @@ posterior draws. Only the subsequent MCMC is retained.
 1. Update every certified fixed/random association conditionally while keeping
    predictors unchanged. The compiler permits level-specific maps H_g; these
    Gaussian draws require no likelihood evaluation.
-2. Update each unmatched fixed block, plus one associated fixed block selected
-   cyclically. The latter is an additional mixing move, not a requirement for
-   the target. These Student proposals hold random effects fixed and score only
-   factors incident to the updated block.
+2. Update each unmatched fixed block. Visit associated fixed blocks in a cyclic
+   rotation at their learned frequencies. These Student proposals hold random
+   effects fixed and score only factors incident to the updated block.
 3. For each random term, draw its auxiliary variables conditional on the old
-   covariance. Every `collapsed_every` iterations (default 1), integrate covariance
-   out and update levels sequentially. Otherwise hold covariance and update levels
-   independently. Both paths redraw covariance afterward. Each local likelihood
+   covariance. At the term's learned frequency, integrate covariance out and update
+   levels sequentially or in corrected batches of `collapsed_batch`. Otherwise
+   hold covariance and update levels independently. Both paths redraw covariance afterward. Each local likelihood
    block tries an independent mixture proposal with full-block mapped slice as fallback.
-   Perform `hierarchy_sweeps` predictor-preserving Gibbs sweeps (default 4).
+   Perform four predictor-preserving Gibbs sweeps.
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
-   joint population/effect coordinate Hamiltonian transport every
-   `transport_every` sweeps (default 2). The joint move includes overlapping
-   fixed coefficients and holds the other random terms conditional. It carries
-   individual effects through the Gaussian conditionals of the frozen guide.
-   Two randomly ordered coordinate sweeps use Laplace momentum, actual likelihood
-   differences, the declared priors and the affine carry's Jacobian. Each step
-   either conserves their sum with kinetic energy or reflects its momentum.
-   The population metric uses a robust fit to discarded draws. Coordinate step
-   sizes target `transport_acceptance` (default 0.75) in discarded learning
-   windows. The scalar move retains its exact endpoint correction.
+   surrogate Hamiltonian covariance/effect transport every two sweeps. Both carry individual effects through the frozen guide's
+   Gaussian conditionals and correct the endpoint with the actual likelihood,
+   hierarchy density and carry Jacobian. Hamiltonian proposals use three cheap
+   leapfrog steps and include the kinetic-energy change in their correction.
+5. Supplement these with joint population/effect coordinate transport at its
+   learned frequency. This includes overlapping fixed coefficients and holds
+   the other random terms conditional. Two randomly ordered coordinate sweeps
+   use Laplace momentum, actual likelihood differences, the declared priors and
+   the affine carry's Jacobian. Each step either conserves their sum with kinetic
+   energy or reflects its momentum. The population metric, step sizes and
+   allocation are learned during discarded windows and frozen before sampling.
 
 Guides, local maps, step sizes, coordinate probabilities and transport cadence
 remain fixed throughout retention. Conditional references still use the current
@@ -125,6 +123,20 @@ never in a proposal after being marginalized. Restoration uses
 \Sigma\mid b,a\sim IW_d(\nu+d-1+G,
   2\nu\operatorname{diag}(a^{-1})+\sum_g b_gb_g^T).
 \]
+
+With `collapsed_batch > 1`, exclude the complete batch B from the scatter and
+use its one-level predictive marginals r_g, with degrees of freedom
+`nu + G - size(B)`, as independent local priors. Run the
+reversible local kernels concurrently, then accept the batch with
+`min(1, exp(R(new) - R(old)))`, where `R = log h_B - sum(log r_g)` and h_B is
+the joint collapsed prior conditional on the levels outside B. Detailed balance
+of the local kernels cancels every likelihood and proposal term. The correction
+uses a whitened Gram determinant and adds no likelihood evaluations. Rejection
+restores effects, predictors and likelihood caches together. Multiple local
+blocks use a palindromic sweep to preserve reversibility. Batches proceed in model
+order, followed by the same covariance restoration. The thread pool is shared
+with the chains and capped by `cores`. Map fitting uses the same outside-batch
+prior geometry during discarded adaptation.
 
 During warmup, local Metropolis proposals mix 80% Student-pCN with 20% independent four-chart jumps.
 The proposal Student degrees of freedom are five, distinct from Huang–Wand
@@ -207,7 +219,7 @@ auxiliary update, product of local conditional kernels, and covariance update
 form an ordinary Gibbs composition. When a collapsed sweep is due it replaces
 that sweep, integrates covariance out, updates effects sequentially, and restores
 covariance before any subsequent move. Both paths use the same mapped slice
-transition with their respective conditional priors. `hierarchy_sweeps` centered
+transition with their respective conditional priors. Four centered
 hierarchy Gibbs sweeps preserve predictors and need no likelihood calls.
 Certified crossed shifts add eight such structural/covariance scans before
 global transport. Local movement and paid rows are recorded under each term.

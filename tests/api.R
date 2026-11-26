@@ -1,4 +1,5 @@
 library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 d <- data.frame(group = factor(c("b", "a", "b", "a"), levels = c("a", "b")), x = c(-1, 0, 1, 2))
 plan <- design_matrix(~ 1 + group * x, d, contrasts = list(group = matrix(c(-1, 1), 2, 1)))
 stopifnot(identical(unname(plan$matrix[, 2]), c(1, -1, 1, -1)))
@@ -39,27 +40,28 @@ stopifnot(inherits(try(BYOM:::cpp_compile_graph(invalid), silent = TRUE), "try-e
 # A non-null pointer to another native type must fail before reinterpretation.
 wrong_type <- getDLLRegisteredRoutines("BYOM")$.Call[["_BYOM_cpp_sample"]]$address
 wrong <- byom_model(location ~ 1, data.frame(row = 1:2), native_likelihood(wrong_type))
-error <- try(sample_mcmc(wrong, 1, warmup = 0, population_sweeps = 0, progress = FALSE), silent = TRUE)
+error <- try(sample_mcmc(wrong, 1, warmup = 0, progress = FALSE), silent = TRUE)
 stopifnot(inherits(error, "try-error"), grepl("BYOM::Likelihood type tag", error, fixed = TRUE))
 y <- c(-0.3, 0.2, 0.5, 0.8)
 m <- byom_model(location ~ 1 + x + (1 | group) + (1 | item), cross_data,
                 normal_likelihood(y, .5), target_id = "R-api-test")
 checkpoint <- tempfile(fileext = ".byom")
-a <- sample_mcmc(m, 20, chains = 4, warmup = 8, adapt = 24, refit_every = 8,
-                 seed = 201, population_sweeps = 0,
-                 store_predictors = TRUE, checkpoint = checkpoint, progress = FALSE,
-                 collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
-b <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, refit_every = 8,
-                 seed = 201, population_sweeps = 0,
-                 store_predictors = TRUE, checkpoint = checkpoint, resume = TRUE, progress = FALSE,
-                 collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
-full <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, refit_every = 8,
-                    seed = 201, population_sweeps = 0,
-                    store_predictors = TRUE, progress = FALSE,
-                    collapsed_every = 7, hierarchy_sweeps = 2, transport_every = 3, transport_acceptance = .8)
+a <- sample_mcmc(m, 20, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, checkpoint = checkpoint, progress = FALSE,
+                 transport_acceptance = .8, collapsed_batch = 2L)
+b <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, checkpoint = checkpoint, resume = TRUE, progress = FALSE,
+                 transport_acceptance = .8, collapsed_batch = 2L)
+full <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, progress = FALSE,
+                    transport_acceptance = .8, collapsed_batch = 2L)
+stopifnot(full$sampling$collapsed_batch == 2L,
+          all(vapply(full$transport_diagnostics, function(x)
+            x$batch_attempted == 4 * x$collapsed_sweeps, logical(1))))
 stopifnot(identical(b$draws, full$draws), b$cost$factor_rows - full$cost$factor_rows == 16)
-stopifnot(all(vapply(full$transport_diagnostics, function(x)
-  identical(x$counts[["production_coordinate_updates"]], 10), logical(1))))
+start <- full$learning$warmup$iterations + full$learning$adapt$iterations
+stopifnot(all(vapply(full$transport_diagnostics, function(x) {
+  p <- x$coordinate_frequency
+  expected <- floor((start + 30) * p) - floor(start * p)
+  isTRUE(all.equal(sum(x$counts[["production_coordinate_updates"]]), expected))
+}, logical(1))))
 for (term in names(full$transport_diagnostics)) {
   attempted <- full$term_acceptance[[term]]$attempted
   stopifnot(length(attempted) > 0, all(attempted == 120))
@@ -115,9 +117,8 @@ stopifnot(length(tasks$graph$random) == 1L,
           identical(vapply(tasks$graph$factors, `[[`, integer(1), "columns"), rep(2:1, 3)),
           identical(vapply(tasks$graph$factors, `[[`, integer(1), "observation_count"), c(3L, 2L, 4L, 2L, 5L, 2L)))
 task_options <- list(model = tasks, iterations = 40, chains = 2, warmup = 24,
-                     adapt = 24, refit_every = 8, seed = 203, cores = 2,
-                     population_sweeps = 0, store_predictors = TRUE, progress = FALSE,
-                     collapsed_every = 3, hierarchy_sweeps = 1)
+                     adapt = 24, seed = 203, cores = 2,
+                     store_predictors = TRUE, progress = FALSE)
 task_fit <- do.call(sample_mcmc, task_options)
 task_checkpoint <- tempfile(fileext = ".byom")
 invisible(do.call(sample_mcmc, modifyList(task_options,

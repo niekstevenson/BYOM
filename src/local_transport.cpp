@@ -255,7 +255,8 @@ struct LocalTransport::Impl {
 
 LocalTransport::LocalTransport() : impl(new Impl) {}
 LocalTransport::LocalTransport(const Model& model, const Guide& guide,
-                               const std::deque<TransportState>& history, int cores, int collapsed_every)
+                               const std::deque<TransportState>& history, int cores, const Vec& collapsed,
+                               int collapsed_batch)
     : impl(new Impl) {
     const int C = history.front().fixed.rows(), N = history.size(), P = model.response_count();
     if (model.terms.empty()) {
@@ -279,7 +280,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
     std::vector<std::array<int, 3>> tasks;
     std::vector<std::vector<std::vector<TrainingPrior>>> priors(model.terms.size());
     std::vector<std::vector<std::vector<Mat>>> complements(model.terms.size());
-    constexpr int tile_size = 16;
+    const int tile_size = collapsed_batch * std::max(1, 16 / collapsed_batch);
     RNG fitting_rng(0);
     for (int t = 0; t < int(model.terms.size()); ++t) {
         const auto& term = model.terms[t];
@@ -295,7 +296,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
             for (int i = 0; i < N; ++i) {
                 const Mat factor = unpack_covariance(history[i].covariance.row(c)
                     .segment(term.covariance_offset, term.covariance_dimension()).transpose(), term.dimension());
-                if ((i + 1) % collapsed_every == 0) {
+                if (std::floor((i + 1) * collapsed[t]) > std::floor(i * collapsed[t])) {
                     // Re-augment each saved posterior state before discarding its covariance.
                     const Vec auxiliary = hw_auxiliary(fitting_rng, factor, term.df, term.scale);
                     Mat values(term.levels(), term.dimension());
@@ -368,11 +369,14 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
                     const int begin = level / tile_size * tile_size,
                               end = std::min(begin + tile_size, t.levels());
                     Mat factor = outside[level / tile_size];
+                    const int batch_begin = level / collapsed_batch * collapsed_batch,
+                              batch_end = std::min(batch_begin + collapsed_batch, t.levels());
                     for (int g = begin; g < end; ++g)
-                        if (g != level)
+                        if (g < batch_begin || g >= batch_end)
                             detail::add_outer_product(factor, state.effects.row(c).segment(
                                 t.effect_offset + g * t.dimension(), t.dimension()).transpose());
-                    collapsed = TrainingPrior(factor, precision(factor), block, t.df + t.levels() - 1);
+                    collapsed = TrainingPrior(factor, precision(factor), block,
+                                               t.df + t.levels() - (batch_end - batch_begin));
                     prior = &collapsed;
                 }
                 const auto values = state.effects.row(c).segment(t.effect_offset + level * t.dimension(), t.dimension());

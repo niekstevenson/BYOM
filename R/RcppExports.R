@@ -25,10 +25,6 @@ cpp_compile_graph <- function(graph, options = NULL) {
     .Call(`_BYOM_cpp_compile_graph`, graph, options)
 }
 
-cpp_normal_likelihood <- function(observations, scales) {
-    .Call(`_BYOM_cpp_normal_likelihood`, observations, scales)
-}
-
 cpp_diagnostics <- function(values) {
     .Call(`_BYOM_cpp_diagnostics`, values)
 }

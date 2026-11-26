@@ -96,18 +96,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// cpp_normal_likelihood
-SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector scales);
-RcppExport SEXP _BYOM_cpp_normal_likelihood(SEXP observationsSEXP, SEXP scalesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type observations(observationsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type scales(scalesSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_normal_likelihood(observations, scales));
-    return rcpp_result_gen;
-END_RCPP
-}
 // cpp_diagnostics
 Rcpp::List cpp_diagnostics(Rcpp::NumericVector values);
 RcppExport SEXP _BYOM_cpp_diagnostics(SEXP valuesSEXP) {
@@ -288,7 +276,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_assessment_moments", (DL_FUNC) &_BYOM_cpp_assessment_moments, 4},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
-    {"_BYOM_cpp_normal_likelihood", (DL_FUNC) &_BYOM_cpp_normal_likelihood, 2},
     {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 1},
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
     {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 4},

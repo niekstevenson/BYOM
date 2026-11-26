@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
         output << std::setprecision(12) << "{\n\"benchmark\":\"" << fixture.name << "\",\"seed\":" << options.seed
             << ",\"chains\":" << options.chains << ",\"warmup\":" << run.warmup_completed
             << ",\"warmup_limit\":" << options.warmup << ",\"adapt\":" << run.adapt_completed
-            << ",\"adapt_limit\":" << options.adapt << ",\"refit_every\":" << options.refit_every
+            << ",\"adapt_limit\":" << options.adapt
             << ",\"iterations\":" << options.iterations << ",\"population_sweeps\":" << run.population_sweeps
             << ",\"wall_seconds\":" << run.wall_seconds
             << ",\"parity_record\":\"" << argv[2] << ".parity.json\"";

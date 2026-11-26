@@ -7,7 +7,8 @@ linear predictor or natural parameter scales. Every result retains joint
 chain and iteration alignment.}
 \usage{
 draws(x, selection = c("individual", "mean", "variance", "covariance", "correlation"),
-  scale = c("natural", "linear", "coefficient"), formula = NULL)
+  scale = c("natural", "linear", "coefficient"), formula = NULL,
+  regenerate = NULL, seed = 20260812)
 sample_prior(model, iterations = 1000L, seed = 20260812, effects = TRUE)
 }
 \arguments{
@@ -27,6 +28,12 @@ covariance and correlation return results for every random grouping structure;
 a bar optionally selects one. Addition and colon also specify retained variables.
 Not available on the coefficient scale. Explicit graphs need aligned reporting
 data for formulas and declared grouping tuples for population dispersion.}
+\item{regenerate}{Grouping names whose effects should be generated from each
+joint population draw, such as \code{"participant"} or
+\code{c("participant", "item")}. NULL or an empty character vector retains
+existing effects. Composite names use colons, such as \code{"site:participant"}.
+Explicit graphs without grouping metadata use random term names.
+Available only for \code{selection = "individual"}.}
 \item{model}{A BYOM model or fitted object declaring the prior. A likelihood
 provider is unnecessary for prior draws.}
 \item{iterations}{Number of independent prior draws, returned as one chain.}
@@ -48,6 +55,15 @@ operations on the original observation rows before formula averaging. Natural
 outputs include posttransform operations; linear outputs stop before the link.
 Population selections instead integrate all present Gaussian random terms;
 they measure population heterogeneity, not posterior uncertainty in the means.
+
+Regeneration replaces every level of the selected grouping structures before
+mapping and condition averaging. All terms sharing a selected grouping are
+regenerated together. Existing design rows determine which observations share
+each effect; unselected effects, population coefficients and covariances retain
+their joint draw alignment. A term's generated values for a given seed do not
+depend on which other groups are selected. No MCMC or likelihood evaluation is
+performed, and the original draws are unchanged. Prior draws without stored
+effects require regenerating all groups for individual extraction.
 
 Reporting formulas give distinct combinations of omitted nongroup design
 variables equal weight; a combination's weight is divided across its present
@@ -77,8 +93,8 @@ not a mixture over a randomly selected cell.
 
 Identity, exponential and probit links support Gaussian population moment
 identities; probit covariance uses deterministic numerical special functions.
-Logit supports individual parameters only. No inner participant simulation,
-model likelihood evaluations or delta-method approximations are used.
+Logit supports individual parameters only. Population moments use no inner
+participant simulation, model likelihood evaluations or delta-method approximations.
 Trend trajectories, arbitrary provider operations and likelihood bounds are
 not integrated. The model's links must match the provider's interpretation.
 
@@ -119,4 +135,5 @@ p <- sample_prior(m, 20, seed = 7)
 draws(p, "mean", "natural", ~ A)
 draws(p, "covariance", "linear", ~ A)
 draws(p, "individual", "coefficient")
+draws(p, "individual", "natural", ~ A, regenerate = "participant", seed = 8)
 }

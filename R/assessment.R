@@ -195,7 +195,6 @@ assess <- function(x, ...) UseMethod("assess")
   settings$cores <- cores
   unknown <- setdiff(names(settings), names(formals(sample_mcmc)))
   if (length(unknown)) stop("Unknown refit arguments: ", paste(unknown, collapse = ", "))
-  if (is.null(settings$population_sweeps)) settings$population_sweeps <- -1L
   settings
 }
 

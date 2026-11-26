@@ -41,11 +41,11 @@ struct ScatterScan {
             add_outer_product(suffix[g], effects.row(g).transpose());
         }
     }
-    Mat factor(int level) const {
+    Mat factor(int level, int count = 1) const {
         const int d = prefix.rows();
         Mat rows(2 * d, d);
         rows.topRows(d) = prefix.transpose();
-        rows.bottomRows(d) = suffix[level + 1].transpose();
+        rows.bottomRows(d) = suffix[level + count].transpose();
         return gram_factor(rows);
     }
     void advance(const Vec &value) { add_outer_product(prefix, value); }

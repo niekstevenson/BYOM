@@ -10,15 +10,6 @@
 #include <unordered_map>
 
 using namespace Rcpp;
-namespace {
-struct NormalLikelihood {
-    byom::Vec y, sd;
-    byom::Vec operator()(int index, const byom::Mat &rows) const {
-        return (-0.5 * ((rows.col(0).array() - y[index]) / sd[index]).square() -
-                std::log(sd[index]) - 0.5 * std::log(2 * byom::pi)).matrix();
-    }
-};
-}
 namespace byom_r {
 using namespace byom;
 Mat matrix(SEXP value) {
@@ -337,14 +328,9 @@ std::vector<Likelihood> likelihood_values(const Model& model, const List& pointe
         if (!p) stop("native likelihood pointer is null; reconstruct the provider");
         providers.push_back(*p);
     }
-    for (const auto& f : model.factors) {
+    for (const auto& f : model.factors)
         if (f.evaluator < 0 || f.evaluator >= int(providers.size()))
             stop("factor requires a likelihood provider");
-        if (const auto* normal = providers[f.evaluator].evaluate.target<NormalLikelihood>())
-            if (f.data_index >= normal->y.size() ||
-                (f.columns.empty() ? model.response_count() : int(f.columns.size())) != 1)
-                stop("normal likelihood requires one location parameter and a valid data index");
-    }
     return providers;
 }
 NumericVector draw_array(const std::vector<Mat> &trace,
@@ -465,18 +451,6 @@ Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) 
     return model_list(model);
 }
 // [[Rcpp::export]]
-SEXP cpp_normal_likelihood(Rcpp::NumericVector observations, Rcpp::NumericVector scales) {
-    byom::Vec y = vector(observations), sd = vector(scales);
-    if (y.size() == 0 || sd.size() != y.size() || !y.allFinite() || !sd.allFinite() ||
-        (sd.array() <= 0).any())
-        stop("normal likelihood requires finite observations and positive scales");
-    NormalLikelihood prepared{std::move(y), std::move(sd)};
-    auto callback = new byom::Likelihood{prepared, {},
-        [prepared](int index, const byom::Mat& rows, int) { return prepared(index, rows); },
-        [prepared](int index, const byom::Mat& rows, int) -> byom::Mat { return prepared(index, rows); }};
-    return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
-}
-// [[Rcpp::export]]
 Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
     IntegerVector dimensions = values.attr("dim");
     if (dimensions.size() != 3)
@@ -513,16 +487,12 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     o.chains = integer_option("chains", 4);
     o.cores = integer_option("cores", 1);
     o.warmup = integer_option("warmup", o.warmup);
-    o.population_sweeps = integer_option("population_sweeps", -1);
     o.checkpoint_every = integer_option("checkpoint_every", 1000);
     o.seed = sampler_seed(option<double>(options, "seed", 20260812));
     o.adapt = integer_option("adapt", o.adapt);
-    o.refit_every = integer_option("refit_every", o.refit_every);
-    o.early_stop = option<bool>(options, "early_stop", o.early_stop);
-    o.collapsed_every = integer_option("collapsed_every", o.collapsed_every);
-    o.hierarchy_sweeps = integer_option("hierarchy_sweeps", o.hierarchy_sweeps);
-    o.transport_every = integer_option("transport_every", o.transport_every);
+    o.collapsed_batch = integer_option("collapsed_batch", o.collapsed_batch);
     o.transport_acceptance = option<double>(options, "transport_acceptance", o.transport_acceptance);
+    o.coordinate_acceptance = option<double>(options, "coordinate_acceptance", o.coordinate_acceptance);
     o.store_predictors = option<bool>(options, "store_predictors", false);
     o.resume = option<bool>(options, "resume", false);
     o.checkpoint = option<std::string>(options, "checkpoint", "");
@@ -553,7 +523,14 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     List tuning;
     for (size_t i = 0; i < model.terms.size(); ++i)
         tuning[model.terms[i].name] =
-            List::create(_["step_size"] = wrap_vector(run.transport[i].steps),
+            List::create(_["step_size"] = run.transport[i].step_size,
+                         _["coordinate_step_size"] = wrap_vector(run.transport[i].steps),
+                         _["coordinate_frequency"] = run.transport[i].frequency,
+                         _["collapsed_frequency"] = run.sweep_allocation[i].collapsed,
+                         _["conditional_sweeps"] = run.sweep_allocation[i].production[0],
+                         _["collapsed_sweeps"] = run.sweep_allocation[i].production[1],
+                         _["batch_attempted"] = double(run.sweep_allocation[i].batch_attempted),
+                         _["batch_accepted"] = double(run.sweep_allocation[i].batch_accepted),
                          _["counts"] = wrap(run.transport[i].diagnostics));
     const Vec& frequency = run.fixed_allocation.probability;
     NumericVector fixed_frequency(frequency.data(), frequency.data() + frequency.size());

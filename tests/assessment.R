@@ -1,4 +1,5 @@
 library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 
 # Preserve loo's pointwise scores and diagnostics, including split-chain ESS.
 check <- function(ll, chains) {

@@ -37,12 +37,14 @@ are updated conditionally in sequence within each group. Supply either
 Infinite values are allowed only for constant-only observation parameter rows.}
 \item{links, offset, multiplier}{Parameter transformations, applied after the
 observation design: \code{offset + multiplier * link(value)}.}
-\item{mapping}{Optional zero-argument factory returning a native
-\code{ObservationMapping} pointer declared in \code{byom/mapping.hpp}.
+\item{mapping}{Optional factory accepting \code{population = FALSE} and returning
+a native \code{ObservationMapping} pointer declared in \code{byom/mapping.hpp}.
 Providers retain serializable preparation data in this factory. The native plans
 map complete individual coefficient draws onto the original observation rows,
-with linear outputs followed by natural outputs. Population summaries continue
-to use the declared observation designs and links.}
+with linear outputs followed by natural outputs. With \code{population = TRUE},
+the factory returns \code{NULL} if the declared reporting graph supports analytic
+population moments, or raises an error for unsupported transformations. It runs
+once per mapped query; coefficient-scale queries do not call it.}
 \item{target_id}{Identifier for checkpoint target checks.}
 \item{observation_count}{One positive integer or one per group, applied to each
 likelihood block. A named list matching \code{likelihood_blocks} supplies separate
@@ -60,9 +62,7 @@ data <- data.frame(participant = c("p1", "p2"))
 model <- coefficient_model(
   designs = list(a = matrix(1, 2, 1, dimnames = list(NULL, "a")),
                  b = matrix(1, 2, 1, dimnames = list(NULL, "b"))),
-  data = data, group = "participant",
-  likelihood_blocks = list(
-    task_a = list(coefficients = "a", likelihood = normal_likelihood(c(0, 1))),
-    task_b = list(coefficients = "b", likelihood = normal_likelihood(c(1, 2)))))
-# One joint 2-by-2 population covariance; two likelihood factors per participant.
+  data = data, group = "participant")
+prior <- sample_prior(model, 10)
+draws(prior, "covariance", "coefficient")
 }

@@ -1,4 +1,5 @@
 library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 
 set.seed(42)
 data <- expand.grid(participant = factor(seq_len(6)), item = factor(seq_len(4)))
