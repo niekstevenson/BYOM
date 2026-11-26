@@ -1,5 +1,6 @@
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
+#include "population_axis.hpp"
 #include <byom/local_transport.hpp>
 #include <atomic>
 #include <iostream>
@@ -164,6 +165,81 @@ void stationary_transition(const char *name, const Model &m, const State &old, c
                 "transition likelihood cache differs");
     }
 }
+void population_axes_audit() {
+    Model m=model();
+    FixedBlock b;
+    b.name = "location";
+    b.coefficient_names = {"intercept", "slope"};
+    b.prior_mean = Vec::Zero(2);
+    b.prior_covariance.resize(2, 2);
+    b.prior_covariance << .4, .18, .18, .3;
+    b.design.assign(2, Mat(1, 2));
+    b.design[0] << 1., 0.;
+    b.design[1] << .5, 1.;
+    m.fixed = {b};
+    m.compile();
+    const int C = 4096;
+    RNG exact(32439);
+    State start;
+    start.fixed.resize(C, 2);
+    start.effects.resize(C, 2);
+    start.covariance.resize(C, 1);
+    for (int c = 0; c < C;) {
+        Vec mu = m.fixed[0].prior_cholesky * normal_vector(exact, 2);
+        double sd = .7 * std::sqrt(2.3 * gamma(exact, .5) / gamma(exact, 1.15));
+        Vec u = sd * normal_vector(exact, 2);
+        double x = mu[0] + u[0], y = .5 * mu[0] + mu[1] + u[1];
+        if (std::log(uniform(exact)) > -2 * (x * x + y * y)) continue;
+        start.fixed.row(c) = mu.transpose();
+        start.effects.row(c) = u.transpose();
+        start.covariance(c++, 0) = std::log(sd);
+    }
+    start.predictors = m.predictors(start.fixed, start.effects);
+    Scorer scorer(m, {{likelihood, {}}});
+    start.loglik = scorer.panel(start.predictors, "initial", "audit");
+    QuadraticGuide chart;
+    chart.precisions.assign(2, Mat::Constant(1, 1, 4.));
+    auto axes = population_axes(m, Guide{{chart}});
+    require(axes.size() == 3 && axes[1].factors.size() == 1, "unexpected scalar proposal support");
+    for (int j = 0; j < 3; ++j) {
+        State next = start;
+        AxisTuning tuning;
+        tuning.width = Vec::Ones(3);
+        tuning.cumulative = Vec::Zero(3);
+        tuning.cumulative.tail(3 - j).setOnes();
+        std::vector<RNG> rng;
+        for (int c = 0; c < C; ++c) rng.emplace_back(8190 + c);
+        auto before = scorer.cost.factor_rows;
+        update_population_axis(m, scorer, next, rng, axes, tuning, 0);
+        require(scorer.cost.factor_rows - before == C * axes[j].factors.size(), "axis row accounting");
+        const auto moved = (next.loglik.array() != start.loglik.array()).rowwise().any().count();
+        require(moved > 0 && moved < C, "scalar proposal must exercise acceptance and rejection");
+        stationary_transition("population axis", m, start, next);
+        for (int k = 0; k < 2; ++k) {
+            Vec change = next.fixed.col(k) - start.fixed.col(k);
+            require(std::abs(change.mean()) <= 5 * change.norm() / C, "axis changed population mean");
+            change = next.fixed.col(k).array().square() - start.fixed.col(k).array().square();
+            require(std::abs(change.mean()) <= 5 * change.norm() / C,
+                    "axis changed population variance");
+        }
+    }
+    RandomTerm t;
+    t.coefficient_names = {"a", "b", "c"};
+    t.df = 3.5;
+    t.scale = Vec(3);
+    t.scale << .3, 1., 2.;
+    Vec packed(6);
+    packed << -1., .7, -.25, 1.3, -.8, .9;
+    for (int j = 0; j < 3; ++j) {
+        Vec next = packed;
+        next[j] += .73;
+        const double change =
+            hw_log_density(next, 3, t.df, t.scale) - hw_log_density(packed, 3, t.df, t.scale);
+        require(std::abs(change - hw_scale_change(t, packed, j, .73)) < 1e-10,
+                "conditional HW scale ratio");
+    }
+}
+
 void batched_transitions() {
     const Model m = model(9); // Nondivisible batch sizes also exercise the final singleton.
     const State start = stationary_starts(m, 4096);
@@ -219,6 +295,7 @@ void batched_transitions() {
 int main() {
     inverse_wishart_orientation();
     student_geometry();
+    population_axes_audit();
     batched_transitions();
     Model m = model();
     State start = stationary_starts(m, 4096);

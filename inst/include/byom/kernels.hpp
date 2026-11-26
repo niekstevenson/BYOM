@@ -16,6 +16,7 @@ Mat inverse_wishart_factor(RNG &rng, double degrees, const Mat &gram_rows);
 Vec hw_auxiliary(RNG &rng, const Mat &cholesky, double degrees, const Vec &scale);
 Mat hw_conditional_factor(RNG &rng, const Mat &effects, const Vec &auxiliary, double degrees);
 Mat hw_prior_factor(RNG &rng, int dimension, double degrees, const Vec &scale);
+double hw_scale_change(const RandomTerm&, const Vec& packed, int coordinate, double delta);
 double hw_log_density(const Vec &packed, int dimension, double degrees, const Vec &scale);
 
 struct KernelStats {

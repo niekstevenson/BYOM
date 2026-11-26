@@ -88,6 +88,13 @@ posterior draws. Only the subsequent MCMC is retained.
    the affine carry's Jacobian. Each step either conserves their sum with kinetic
    energy or reflects its momentum. The population metric, step sizes and
    allocation are learned during discarded windows and frozen before sampling.
+6. A final discarded pilot tests single-coefficient alternatives to spending all
+   of this transport budget on complete scans. A mean proposal shifts one fixed
+   coefficient. A scale proposal multiplies one population SD and its deviations
+   by the same factor, preserving their standardized values and the correlation
+   matrix. The Gaussian determinant and effect Jacobian cancel. The Metropolis
+   correction uses the Huang–Wand prior ratio and the affected likelihoods.
+   Widths and frequencies use measured movement and likelihood-row cost.
 
 Guides, local maps, step sizes, coordinate probabilities and transport cadence
 remain fixed throughout retention. Conditional references still use the current
@@ -246,7 +253,7 @@ never partially overwrite a state. Bounded factorwise buffers retain proposal
 pairs for guide learning; window-average rewards retain the evidence for local
 method selection.
 
-Version-7 checkpoints store the complete state, RNG streams, paid construction,
+Native checkpoints store the complete state, RNG streams, paid construction,
 guides, fitted local maps, stopping context, tuning, draws and cost. Unfinished
 adaptation includes its sweep count, partial window and up to 512 fixed/random/
 covariance coefficient states. Predictor and likelihood caches are not duplicated

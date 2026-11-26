@@ -532,6 +532,13 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                          _["batch_attempted"] = double(run.sweep_allocation[i].batch_attempted),
                          _["batch_accepted"] = double(run.sweep_allocation[i].batch_accepted),
                          _["counts"] = wrap(run.transport[i].diagnostics));
+    NumericVector axis_probability(run.axes.cumulative.size());
+    for (int j = 0; j < axis_probability.size(); ++j)
+        axis_probability[j] = run.axes.cumulative[j] - (j ? run.axes.cumulative[j-1] : 0.);
+    NumericVector axis_width = wrap_vector(run.axes.width);
+    CharacterVector axis_names = wrap(run.axes.names);
+    axis_width.names() = axis_names;
+    axis_probability.names() = axis_names;
     const Vec& frequency = run.fixed_allocation.probability;
     NumericVector fixed_frequency(frequency.data(), frequency.data() + frequency.size());
     CharacterVector fixed_blocks;
@@ -557,6 +564,8 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         _["factor_cost"] = cost_list(run.factor_cost),
         _["evaluator_cost"] = cost_list(run.evaluator_cost),
         _["fixed_acceptance"] = movement_list(run.fixed_movement),
+        _["population_axes"] = List::create(_["step_size"] = axis_width,
+                                            _["probability"] = axis_probability),
         _["fixed_frequency"] = fixed_frequency,
         _["term_acceptance"] = movement_list(run.term_movement),
         _["mechanism_diagnostics"] = controller_list(model, run),

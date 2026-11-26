@@ -29,6 +29,11 @@ struct TransportTuning {
     std::map<std::string,double> diagnostics;
     template<class A> void serialize(A& a){a(root,steps,accepted,attempts,windows,step_size,hmc_accepted,hmc_attempts,hmc_updates,frequency,disagreement,coordinate_rows,other_rows,coordinate_jump,other_jump,coordinate_rate,other_rate,allocation_windows,coordinate_sweeps,allocation_sweeps,diagnostics);}
 };
+struct AxisTuning {
+    std::vector<std::string> names;
+    Vec width, cumulative;
+    template<class A> void serialize(A& a){a(names,width,cumulative);}
+};
 struct LearningWindows {
     RNG rng;
     int completed=0,sweeps=0,length=64;
@@ -48,6 +53,9 @@ struct FixedAllocation {
     int windows=0;
     template<class A> void serialize(A& a){a(probability,fixed_jump,other_jump,fixed_rows,fixed_rate,other_rate,other_rows,windows);}
 };
+inline bool sweep_due(int index, double frequency) {
+    return std::floor((index + 1) * frequency) > std::floor(index * frequency);
+}
 struct SweepAllocation {
     double collapsed=.5;
     int windows=0;
@@ -55,7 +63,7 @@ struct SweepAllocation {
     Vec rows=Vec::Zero(2), sweeps=Vec::Zero(2), production=Vec::Zero(2);
     uint64_t batch_attempted=0,batch_accepted=0;
     bool collapse(int index) const {
-        return std::floor((index + 1) * collapsed) > std::floor(index * collapsed);
+        return sweep_due(index, collapsed);
     }
     template<class A> void serialize(A& a){a(collapsed,windows,jump,rate,rows,sweeps,production,batch_attempted,batch_accepted);}
 };
@@ -90,6 +98,7 @@ struct SamplerRun {
     std::vector<SweepAllocation> sweep_allocation;
     std::vector<Vec> term_scales,scale_probabilities;
     std::vector<TransportTuning> transport;
+    AxisTuning axes;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;
@@ -98,7 +107,7 @@ struct SamplerRun {
     Cost cost;
     CostMap factor_cost,kernel_cost,stage_cost,evaluator_cost;
     double wall_seconds=0;
-    template<class A> void serialize(A& a){a(fingerprint,state,rngs,population_completed,guides_ready,production_started,population_sweeps,warmup_completed,adapt_completed,population_reference_fits,population_brackets,stability,guidance,independent_guide,local,windows,warmup_learning,adapt_learning,fixed_scales,fixed_allocation,sweep_allocation,term_scales,scale_probabilities,transport,fixed_tuning,transport_history,local_transport,draws,fixed_movement,term_movement,cost,factor_cost,kernel_cost,stage_cost,evaluator_cost,wall_seconds);}
+    template<class A> void serialize(A& a){a(fingerprint,state,rngs,population_completed,guides_ready,production_started,population_sweeps,warmup_completed,adapt_completed,population_reference_fits,population_brackets,stability,guidance,independent_guide,local,windows,warmup_learning,adapt_learning,fixed_scales,fixed_allocation,sweep_allocation,term_scales,scale_probabilities,transport,axes,fixed_tuning,transport_history,local_transport,draws,fixed_movement,term_movement,cost,factor_cost,kernel_cost,stage_cost,evaluator_cost,wall_seconds);}
 };
 using Progress = std::function<void(const std::string&,int)>;
 SamplerRun sample_mcmc(const Model&,Scorer&,const SamplerOptions&,const Progress& progress={});

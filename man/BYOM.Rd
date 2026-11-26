@@ -125,7 +125,10 @@ pretransform and posttransform operations; no EMC2 dependency is required.}
 matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,
 costs and adaptation diagnostics. \code{fixed_frequency} gives the learned
 fraction of scheduled opportunities used by each fixed population-mean proposal.
-It is frozen after warmup and adaptation. Draw arrays place chain and iteration first.
+For hierarchical models, \code{population_axes} gives the frozen step sizes and
+per-sweep frequencies of single-coefficient mean and scale proposals.
+\code{stage_cost$axis_calibration} records their discarded likelihood evaluations.
+Draw arrays place chain and iteration first.
 Use \code{\link{draws}} for parameter selections and ordinary covariance matrices.
 diagnostics returns rank-normalized split Rhat and bulk effective sample sizes.}
 \examples{

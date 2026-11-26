@@ -2,6 +2,7 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
 #include "proposal_tape.hpp"
+#include "population_axis.hpp"
 #include <filesystem>
 #include <fstream>
 #include <tbb/global_control.h>
@@ -11,7 +12,7 @@ namespace {
 uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     std::ostringstream bytes(std::ios::binary);
     Writer a(bytes);
-    a(std::string("BYOM-21"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt,
+    a(std::string("BYOM-22"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt,
       o.seed, o.store_predictors, o.transport_acceptance, o.coordinate_acceptance, o.collapsed_batch);
     a(m.linear_offset);
     for (const auto &f : m.factors)
@@ -252,7 +253,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                       const std::vector<TransportGeometry>& geometry,
                       const std::vector<FixedGuide>& fixed_geometry, const SamplerOptions& o,
                       const std::vector<bool>& associated, LevelExecutor& levels,
-                      const LocalTransport* local_transport, const Mat& location) {
+                      const LocalTransport* local_transport, const Mat& location,
+                      const std::vector<PopulationAxis>& axes) {
     SweepStats out;
     out.fixed.resize(m.fixed.size());
     out.terms.resize(m.terms.size());
@@ -281,8 +283,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     int phase = 0;
     for (size_t i = 0; i < m.fixed.size(); ++i)
         if (!associated[i] || (int(i) == due &&
-            std::floor((index / m.fixed.size() + 1) * tuning.fixed_allocation.probability[i]) >
-            std::floor((index / m.fixed.size()) * tuning.fixed_allocation.probability[i]))) {
+            sweep_due(index / m.fixed.size(), tuning.fixed_allocation.probability[i]))) {
             const auto& b = m.fixed[i];
             Mat previous;
             if (learning) previous = state.fixed.middleCols(b.offset, b.dimension());
@@ -350,7 +351,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                 population_before[i]).array().square().colwise().sum().transpose());
     for (size_t i = 0; i < m.terms.size(); ++i) {
         const auto& transport = tuning.transport[i];
-        if (std::floor((index + 1) * transport.frequency) > std::floor(index * transport.frequency)) {
+        if (sweep_due(index, transport.frequency)) {
             Mat previous;
             if (stage != "production") previous = transport_features(m, state, i, geometry[i], location);
             scorer.proposal_order = {phase++, 0, 0};
@@ -362,6 +363,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
             }
         }
     }
+    if (stage == "production") update_population_axis(m, scorer, state, rngs, axes, tuning.axes, index);
     out.rows = scorer.cost.factor_rows - before;
     if (learning)
         out.other_jump = (fitted_location() - location_before)
@@ -614,7 +616,7 @@ struct ChainExecutor {
     void advance(SamplerRun& run, const Methods& methods, int count,
                        int index, const std::string& stage,
                        const std::vector<TransportGeometry>& geometry, const std::vector<FixedGuide>& fixed_geometry,
-                       const LocalTransport* local_transport) {
+                       const LocalTransport* local_transport, const std::vector<PopulationAxis>& axes) {
         try {
             parallel_for(cores, slots, [&](int slot) {
                 // Chains sharing a scratch slot execute sequentially when chains > cores.
@@ -629,7 +631,7 @@ struct ChainExecutor {
                             step.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
                         }) : ProposalObserver{};
                         step.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods,
-                                                index + i, stage, geometry, fixed_geometry, options, associated, chain.levels, local_transport, location);
+                                                index + i, stage, geometry, fixed_geometry, options, associated, chain.levels, local_transport, location, axes);
                         if (i + 1 < count) {
                             step.state.fixed = chain.state.fixed;
                             step.state.effects = chain.state.effects;
@@ -740,7 +742,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-19"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-20"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -763,7 +765,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-19" || endian != 0x01020304)
+    if (magic != "BYOM-native-checkpoint-20" || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -940,6 +942,8 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         std::unique_ptr<LevelExecutor> levels;
         if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated, location));
         else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
+        std::vector<PopulationAxis> axes;
+        if (run.production_started) axes = population_axes(m, run.guidance.guide);
         Methods full;
         for (const auto& term : m.terms)
             full.emplace_back(term.levels(), term.local_dimension());
@@ -948,10 +952,10 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             const Methods warmup = stage == "warmup" ? run.local.methods() : Methods{};
             const Methods& methods = stage == "warmup" ? warmup : full;
             const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
-            if (executor) executor->advance(run,methods,count,index,stage,geometry,fixed_geometry,map);
+            if (executor) executor->advance(run,methods,count,index,stage,geometry,fixed_geometry,map,axes);
             for (int i=0; i<count; ++i) {
                 auto stats = executor ? executor->merge(run,i)
-                    : transition(m,scorer,run.state,run.rngs,run,methods,index+i,stage,geometry,fixed_geometry,o,associated,*levels,map,location);
+                    : transition(m,scorer,run.state,run.rngs,run,methods,index+i,stage,geometry,fixed_geometry,o,associated,*levels,map,location,axes);
                 observe_sweep(m,run,stats,methods,index+i,stage,adapt,o);
                 observe();
             }
@@ -1050,6 +1054,8 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 run.local.update(0, true, o.cores);
             }
             scorer.observer = {};
+            axes = population_axes(m, run.guidance.guide);
+            calibrate_population_axes(m, scorer, run, axes, location);
             if (executor) executor->finish_learning();
             run.guidance.finish();
             run.transport_history.clear();

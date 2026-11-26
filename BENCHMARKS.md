@@ -2095,3 +2095,54 @@ logs are in [build/sequential-20261017](build/sequential-20261017). EMC2 is inst
 only in the private integration library under `build/trends-20261017/library`.
 Custom ordered kernels with only a full-history callback still require an
 incremental implementation before they can use generated feedback.
+
+## Single-coordinate population proposals, November 2026
+
+Four chains ran on R26 with eight cores, 500 warmup and 1,000 adaptation sweeps as upper bounds, and 2,000 retained draws per chain. The two builds used identical seeds (927 for Forstmann LBA and 20260924 for the other fixtures). The comparison build was `7d65301`. ESS is rank bulk ESS. Rows include construction and calibration. A row evaluates one likelihood factor at one parameter vector.
+
+| Model | Worst Rhat, original / new | Minimum ESS, original / new | Minimum ESS per million rows, original / new | New rows | New callbacks | Mean rows per callback | Grouped rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DDM25 | 1.010 / 1.010 | 601 / 554 | 287.6 / 255.9 | 2,165,916 | 1,802,649 | 1.20 | 17.9% |
+| DDM100 | 1.021 / 1.033 | 279 / 350 | 27.6 / 33.7 | 10,380,050 | 8,994,978 | 1.15 | 14.4% |
+| LNR | 1.007 / 1.007 | 342 / 342 | 136.0 / 131.1 | 2,610,985 | 1,872,028 | 1.39 | 30.7% |
+| Forstmann LBA | 1.031 / 1.017 | 141 / 399 | 44.1 / 121.9 | 3,268,912 | 2,368,760 | 1.38 | 29.5% |
+| Crossed DDM 8 × 5 | 1.011 / 1.010 | 568 / 518 | 102.7 / 91.5 | 5,661,698 | 4,593,855 | 1.23 | 20.3% |
+| Crossed DDM 32 × 20 | 1.009 / 1.006 | 407 / 713 | 4.5 / 7.7 | 92,107,680 | 79,639,149 | 1.16 | 14.6% |
+
+LNR retained identical draws and spent 95,456 rows on calibration. The LBA fit scheduled one added proposal per chain in 2,000 sweeps. Its ESS difference is a single-run result.
+
+The separate Bisset2014 interaction validation used the paper's 23 participants,
+26,595 trials, priors, 1 ms resolution and corrected AccumulatR likelihood.
+Both runs used four chains, seed 20261125, 30 cores and the replication's
+1,000-draw checkpoint interval. Diagnostics included population means,
+covariance elements and participant deviations. The validation continued from
+a discarded adaptation checkpoint. All construction, warmup, adaptation and
+resume costs are included.
+
+| Bisset interaction | Original, 5,000 | New, 5,000 | Original, 11,000 |
+|---|---:|---:|---:|
+| Maximum Rhat | 1.116 | 1.086 | 1.084 |
+| Minimum bulk ESS | 25 | 38 | 47 |
+| Median bulk ESS | 362 | 552 | 592 |
+| Population mean of S1.sigma, bulk ESS | 39 | 217 | 53 |
+| Population variance of S1.tau, bulk ESS | 34 | 94 | 47 |
+
+The new run first passed Rhat < 1.1 at 5,000 retained draws per chain. It took
+14,062,712 participant rows (8,668,528 retained-stage rows) and 12,980,829
+callbacks in 23.7 sampler minutes. The original first passed at 11,000 with
+24,454,382 rows (19,166,458 retained-stage rows) and 23,475,539 callbacks in
+38.6 minutes. Mean same-participant batch size rose from 1.042 to 1.083 and
+the fraction of rows in batches larger than one rose from 4.23% to 8.11%.
+Both timings include sampling under the R26 load at the time of the run.
+
+Calibration used 106,720 participant rows in 3,335 callbacks. It assigned
+38.5% of sweeps to the S1.sigma mean, 33.9% to its scale and 20.1% to the
+S1.mu scale. The slowest remaining quantity at the new endpoint was
+participant 17's t0 deviation. The largest difference between the twelve
+population means at the two stopping points was 1.65 combined estimated
+Monte Carlo standard errors (root sum of squared standard errors).
+
+The scripts and CSVs are under `run/population-axis` in the R26
+`StimSelect_BYOM` analysis. The standard comparisons used `bench.R` with
+`baseline` and `frozen`; `bisset-frozen.R` and `matched.R` ran and compared
+the Bisset fits.

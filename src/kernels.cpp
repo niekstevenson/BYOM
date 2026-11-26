@@ -158,6 +158,17 @@ Mat hw_prior_factor(RNG &rng, int d, double degrees, const Vec &scale) {
     }
     return inverse_wishart_factor(rng, degrees + d - 1, rows);
 }
+double hw_scale_change(const RandomTerm& term, const Vec& packed, int j, double delta) {
+    // At fixed correlation and standardized effects the Gaussian determinants cancel
+    // the effect Jacobian. Only the j-dependent part of the packed HW prior remains.
+    const int d = term.dimension();
+    const Mat L = unpack_covariance(packed, d);
+    const Vec inverse_column = L.triangularView<Eigen::Lower>().solve(Vec::Unit(d, j));
+    const double a = std::log(term.df) + 2 * std::log(inverse_column.stableNorm());
+    const double b = -2 * std::log(term.scale[j]);
+    return -(term.df+d-1)*delta - .5*(term.df+d)*(logadd(a-2*delta,b)-logadd(a,b));
+}
+
 double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale) {
     Mat L = unpack_covariance(packed, d), corr = L;
     for (int i = 0; i < d; ++i)

@@ -29,7 +29,7 @@ if(NOT TARGET TBB::tbb)
     INTERFACE_INCLUDE_DIRECTORIES "${TBB_INCLUDE_DIR}")
 endif()
 add_library(byom_core STATIC src/model.cpp src/design.cpp src/coefficient_model.cpp src/mapping.cpp src/scorer.cpp
-  src/kernels.cpp src/local_transport.cpp src/transport.cpp src/guides.cpp src/controllers.cpp src/discovery.cpp
+  src/kernels.cpp src/local_transport.cpp src/transport.cpp src/population_axis.cpp src/guides.cpp src/controllers.cpp src/discovery.cpp
   src/diagnostics.cpp src/sampler.cpp src/prior.cpp src/moments.cpp src/summary.cpp src/parameters.cpp
   src/bridge.cpp src/bridge_evaluator.cpp src/bridge_transport.cpp src/bridge_prior.cpp)
 target_include_directories(byom_core PUBLIC inst/include)
@@ -48,6 +48,7 @@ add_executable(byom_sampler_test tests/native/sampler.cpp)
 target_link_libraries(byom_sampler_test PRIVATE byom_core)
 add_test(NAME native_sampler COMMAND byom_sampler_test)
 add_executable(byom_transition_test tests/native/audit_transitions.cpp)
+target_include_directories(byom_transition_test PRIVATE src)
 target_link_libraries(byom_transition_test PRIVATE byom_core)
 add_test(NAME transition_stationarity COMMAND byom_transition_test)
 add_executable(byom_likelihood_blocks_test tests/native/likelihood_blocks.cpp)
