@@ -943,7 +943,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated, location));
         else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
         std::vector<PopulationAxis> axes;
-        if (run.production_started) axes = population_axes(m, run.guidance.guide);
+        if (run.axes.cumulative.size()) axes = population_axes(m);
         Methods full;
         for (const auto& term : m.terms)
             full.emplace_back(term.levels(), term.local_dimension());
@@ -1054,7 +1054,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 run.local.update(0, true, o.cores);
             }
             scorer.observer = {};
-            axes = population_axes(m, run.guidance.guide);
+            axes = population_axes(m);
             calibrate_population_axes(m, scorer, run, axes, location);
             if (executor) executor->finish_learning();
             run.guidance.finish();

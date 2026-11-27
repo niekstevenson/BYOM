@@ -197,9 +197,7 @@ void population_axes_audit() {
     start.predictors = m.predictors(start.fixed, start.effects);
     Scorer scorer(m, {{likelihood, {}}});
     start.loglik = scorer.panel(start.predictors, "initial", "audit");
-    QuadraticGuide chart;
-    chart.precisions.assign(2, Mat::Constant(1, 1, 4.));
-    auto axes = population_axes(m, Guide{{chart}});
+    auto axes = population_axes(m);
     require(axes.size() == 3 && axes[1].factors.size() == 1, "unexpected scalar proposal support");
     for (int j = 0; j < 3; ++j) {
         State next = start;

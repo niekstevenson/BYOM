@@ -3,6 +3,14 @@
 #include <atomic>
 
 namespace byom {
+namespace {
+bool input_changed(const Factor& factor, const Mat& previous, const Mat& proposed, int row) {
+    if (factor.columns.empty())
+        return (previous.row(row).array() != proposed.row(row).array()).any();
+    return std::any_of(factor.columns.begin(), factor.columns.end(),
+                       [&](int j) { return previous(row,j) != proposed(row,j); });
+}
+}
 Scorer::Scorer(const Model &m, std::vector<Likelihood> callbacks, int cores, int worker_offset)
     : model(m), evaluators(std::move(callbacks)), cores_(cores), worker_offset_(worker_offset) {
     for (const auto &factor : model.factors)
@@ -124,7 +132,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
         const int f = factors[j];
         result.col(j) = state.loglik.col(f);
         for (int c : chains)
-            if ((proposed[j].row(c).array() != state.predictors[f].row(c).array()).any())
+            if (input_changed(model.factors[f], state.predictors[f], proposed[j], c))
                 selected[j].push_back(c);
         if (selected[j].empty()) continue;
         rows[j].resize(selected[j].size(), P);
@@ -188,7 +196,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
 Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs,
                     const std::string &kernel, const std::string &stage) {
     if (new_rows.rows() == 1) {
-        if ((new_rows.row(0).array() == old_rows.row(0).array()).all())
+        if (!input_changed(model.factors[f], old_rows, new_rows, 0))
             return old_logs;
         Vec result = score(f, new_rows, kernel, stage);
         if (observer) observer(f, old_rows, new_rows, old_logs, result);
@@ -196,7 +204,7 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     }
     std::vector<int> selected;
     for (int i = 0; i < new_rows.rows(); ++i)
-        if ((new_rows.row(i).array() != old_rows.row(i).array()).any())
+        if (input_changed(model.factors[f], old_rows, new_rows, i))
             selected.push_back(i);
     if (selected.empty())
         return old_logs;

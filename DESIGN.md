@@ -94,7 +94,10 @@ posterior draws. Only the subsequent MCMC is retained.
    by the same factor, preserving their standardized values and the correlation
    matrix. The Gaussian determinant and effect Jacobian cancel. The Metropolis
    correction uses the Huang–Wand prior ratio and the affected likelihoods.
-   Widths and frequencies use measured movement and likelihood-row cost.
+   Widths and frequencies use measured movement and likelihood-row cost. The
+   pilot reuses the same discarded states and directions across widths. It tests
+   the widest step first and skips smaller steps once even accepting every
+   proposal would give less movement than the best step already evaluated.
 
 Guides, local maps, step sizes, coordinate probabilities and transport cadence
 remain fixed throughout retention. Conditional references still use the current

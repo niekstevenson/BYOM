@@ -40,6 +40,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
         if (std::isfinite(ratio[c])) valid.push_back(c);
     }
     std::vector<Mat> values;
+    values.reserve(axis.factors.size());
     for (int f : axis.factors) {
         values.emplace_back(state.predictors[f]);
         for (int c : valid) {
@@ -114,23 +115,21 @@ Vec axis_shares(const Vec &background, const Vec &gain, double sweep_cost, const
     // Compare one ordinary sweep with that sweep plus a scalar proposal.
     // Optimize the geometric mean of feature movement per likelihood row.
     // Multiplicative weights are row shares; divide by costs to get sweep shares.
-    Mat rates = background.replicate(1, K + 1);
-    rates.leftCols(K).diagonal() += gain;
+    // All alternatives share the background sweep. Only one feature gains per arm.
+    const Vec scale = background.cwiseMax(gain).unaryExpr([](double x) { return x > 0 ? x : 1.; });
+    const Vec base = background.cwiseQuotient(scale), extra = gain.cwiseQuotient(scale);
     Vec costs = Vec::Constant(K + 1, sweep_cost);
     costs.head(K) += cost;
-    for (int j = 0; j <= K; ++j) rates.col(j) /= costs[j];
-    for (int j = 0; j < K; ++j) {
-        double largest = rates.row(j).maxCoeff();
-        if (largest > 0) rates.row(j) /= largest;
-    }
     Vec shares = Vec::Constant(K + 1, 1. / (K + 1));
     for (int step = 0; step < 128; ++step) {
-        Vec rate = rates * shares;
-        Vec next =
-            shares.array() *
-            (rates.transpose() * rate.unaryExpr([](double x) { return x > 0 ? 1 / x : 0.; })).array();
-        if (!next.sum()) break;
-        next /= next.sum();
+        const Vec sweeps = shares.cwiseQuotient(costs);
+        const Vec rate = base * sweeps.sum() + extra.cwiseProduct(sweeps.head(K));
+        const Vec inv = rate.unaryExpr([](double x) { return x > 0 ? 1 / x : 0.; });
+        Vec next = sweeps * base.dot(inv);
+        next.head(K).array() += sweeps.head(K).array() * extra.array() * inv.array();
+        const double sum = next.sum();
+        if (!sum) break;
+        next /= sum;
         const double change = (next - shares).lpNorm<1>();
         shares.swap(next);
         if (change < 1e-6) break;
@@ -142,20 +141,16 @@ Vec axis_shares(const Vec &background, const Vec &gain, double sweep_cost, const
 
 } // namespace
 
-std::vector<PopulationAxis> population_axes(const Model &m, const Guide &guide) {
+std::vector<PopulationAxis> population_axes(const Model &m) {
     std::vector<PopulationAxis> out;
     if (m.terms.empty()) return out;
-    const auto &chart = guide.first_chart();
     for (int i = 0; i < int(m.fixed.size()); ++i) {
         const auto &b = m.fixed[i];
         const Mat Q = b.prior_covariance.llt().solve(Mat::Identity(b.dimension(), b.dimension()));
         for (int j = 0; j < b.dimension(); ++j) {
             auto factors = affected(b.affected, b.design, j);
             if (factors.empty()) continue;
-            double precision = Q(j, j);
-            for (int f : factors)
-                precision += b.design[f].col(j).dot(chart.precisions[f] * b.design[f].col(j));
-            out.push_back({i, j, false, std::move(factors), Q.col(j), 1 / std::sqrt(precision)});
+            out.push_back({i, j, false, std::move(factors), Q.col(j)});
         }
     }
     for (int i = 0; i < int(m.terms.size()); ++i) {
@@ -163,7 +158,7 @@ std::vector<PopulationAxis> population_axes(const Model &m, const Guide &guide) 
         for (int j = 0; j < t.dimension(); ++j) {
             auto factors = affected(t.affected, t.design, j);
             if (!factors.empty())
-                out.push_back({i, j, true, std::move(factors), {}, 1 / std::sqrt(double(t.levels()))});
+                out.push_back({i, j, true, std::move(factors), {}});
         }
     }
     return out;
@@ -196,7 +191,7 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
     pilot.effects.resize(samples, m.effect_dimension);
     pilot.covariance.resize(samples, m.covariance_dimension);
     for (int r = 0; r < samples; ++r) {
-        const int c = r % C;
+        const int c = C <= samples ? r % C : int((r + .5) * C / samples);
         const int i = int((r + .5) * n / samples);
         pilot.fixed.row(r) = history[i].fixed.row(c);
         pilot.effects.row(r) = history[i].effects.row(c);
@@ -228,23 +223,41 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
         const int col =
             a.scale ? m.terms[a.block].covariance_offset + a.column : m.fixed[a.block].offset + a.column;
         const Vec values = a.scale ? Vec(pilot.covariance.col(col)) : Vec(pilot.fixed.col(col));
-        const double low = .5 * a.guide_width;
-        const double high = std::max(6 * a.guide_width,
+        double precision = a.scale ? m.terms[a.block].levels() : a.precision_column[a.column];
+        if (!a.scale) {
+            const auto &design = m.fixed[a.block].design;
+            const auto &chart = run.guidance.guide.first_chart();
+            for (int f : a.factors) {
+                const auto direction = design[f].col(a.column);
+                precision += direction.dot(chart.precisions[f] * direction);
+            }
+        }
+        const double guide_width = 1 / std::sqrt(precision);
+        const double low = .5 * guide_width;
+        const double high = std::max(6 * guide_width,
                                      2.4 * std::sqrt((values.array() - values.mean()).square().mean()));
         fit.width[j] = low;
         cost[j] = a.factors.size();
-        for (int k = 0; k < 6; ++k) {
+        const double projection2 = !a.scale && location.size() ? std::pow(location(col, col), 2) : 1.;
+        for (int k = 5; k >= 0; --k) {
             const double width = low * std::pow(high / low, k / 5.);
-            const Vec delta = unit * width, ratio = propose(m, scorer, pilot, a, delta, rows, nullptr);
+            const Vec delta = unit * width;
+            // Even accepting every proposal cannot beat this jump bound. All
+            // remaining widths are smaller and use the same pilot directions.
+            double bound = 0;
+            for (double step : delta) bound += step * step;
+            if (bound * projection2 / samples < gain[j] || projection2 == 0) break;
+            const auto before = scorer.cost.factor_rows;
+            const Vec ratio = propose(m, scorer, pilot, a, delta, rows, nullptr);
             double score = 0;
             for (int c = 0; c < samples; ++c)
                 if (std::isfinite(ratio[c]))
                     score += delta[c] * delta[c] * std::exp(std::min(0., ratio[c]));
-            if (!a.scale && location.size()) score *= std::pow(location(col, col), 2);
-            score /= samples;
-            if (score > gain[j]) {
+            score = score * projection2 / samples;
+            if (score > 0 && score >= gain[j]) {
                 gain[j] = score;
                 fit.width[j] = width;
+                cost[j] = (scorer.cost.factor_rows - before) / double(samples);
             }
         }
     }

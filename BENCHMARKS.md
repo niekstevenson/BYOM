@@ -2146,3 +2146,36 @@ The scripts and CSVs are under `run/population-axis` in the R26
 `StimSelect_BYOM` analysis. The standard comparisons used `bench.R` with
 `baseline` and `frozen`; `bisset-frozen.R` and `matched.R` ran and compared
 the Bisset fits.
+
+### Calibration cost and transfer
+
+We compared the exhaustive pilot in `2ae0da4` and the descending width search on the same discarded states, with the same random directions. Elapsed seconds include construction of the scalar geometry. Each pilot ran once, exhaustive first. The fraction of fit rows includes all phases. The six cognitive benchmarks used the configurations above.
+
+| Model | Calibration rows | Rows saved vs exhaustive pilot | Calibration wall seconds | Calibration share of fit rows | Change in minimum ESS per row vs sampler before scalar proposals |
+|---|---:|---:|---:|---:|---:|
+| DDM25 | 58,400 | 24.7% | 0.236 | 2.72% | -10.2% |
+| DDM100 | 214,400 | 30.9% | 0.715 | 2.08% | +23.2% |
+| LNR | 83,904 | 12.1% | 0.329 | 3.23% | -3.2% |
+| Forstmann LBA | 63,840 | 3.7% | 0.244 | 1.95% | +176.9% |
+| Crossed DDM 8 × 5 | 88,320 | 33.0% | 0.029 | 1.57% | -10.2% |
+| Crossed DDM 32 × 20 | 1,720,320 | 18.4% | 0.541 | 1.88% | +72.1% |
+| Crossed Poisson | 184,320 | 22.6% | 0.009 | 0.75% | +13.3% |
+| Bisset interaction | 90,528 | 15.2% | 6.050 | 0.64% | See stopping comparison above |
+
+Every selected width matched the exhaustive pilot. The largest cumulative-probability difference across these fits was below 1e-14. For Bisset, the first 128 retained draws of each chain matched exactly for fixed coefficients, deviations, covariance coordinates and factor log likelihoods. Its calibration share uses the completed 5,000-draw fit, substituting the measured new calibration cost.
+
+The additional model used a Poisson log link, 120 subjects with correlated random intercepts and slopes in the fitted model, 12 crossed item intercepts, and 240 counts with unequal exposures. We used seed 20261127 for simulation and fitting, four chains and 2,000 retained draws per chain. The sampler before scalar proposals had minimum bulk ESS 854, median 6,404 and maximum Rhat 1.0042. The new sampler had 975, 6,370 and 1.0035. Its 24,703,964 factor rows used 19,693,825 callbacks, 1.25 rows per callback, with 22.1% of rows grouped. Scalar proposals accounted for 6.06% of retained-stage rows. Total retained-stage rows fell 0.02% relative to the earlier sampler.
+
+For a production-only comparison on Bisset we restored the same four chains
+at draw 128 and ran 300 further sweeps per chain on 30 cores. Using the
+original full-scan frequency with scalar proposals disabled took 52.30 and
+53.31 seconds (510,960 participant rows each). The learned mixture took 52.81
+and 51.76 seconds (520,083 rows each). We alternated the order as
+original, mixture, mixture, original. The observed 0.52-second difference
+between the averages is smaller than the within-configuration timing ranges.
+
+The width search and replay scripts, calibration timings, counts and diagnostics
+are in `run/population-axis/audit` on R26. The allocation calculation uses one
+background vector and one diagonal gain vector. A 768-coordinate arithmetic
+probe on R26 took 0.45 ms per solve, compared with 28.3 ms for the dense
+calculation, with maximum probability difference below 2e-16.

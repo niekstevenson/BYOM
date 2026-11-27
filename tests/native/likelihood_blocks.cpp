@@ -66,13 +66,23 @@ void projected_callbacks() {
     require(native_calls == 24, "parallel score did not split callbacks across eight workers");
     auto proposed = state.predictors;
     for (auto& values : proposed) values.bottomRows(rows - 1).array() += .25;
+    proposed[0](0,1) += .25; // The first factor reads only columns 2 and 0.
+    proposed[1](0,0) += .25; // The second factor reads only column 1.
     std::vector<int> chains(rows);
     std::iota(chains.begin(), chains.end(), 0);
+    const auto panel_before = native.cost.factor_rows;
     const Mat changed = native.changed_panel({0, 1, 2}, state, proposed, chains, "projection", "test");
     for (int f = 0; f < 3; ++f)
         require((changed.col(f) - expected(f, proposed[f])).norm() < 1e-12,
                 "native panel projected columns or unchanged rows incorrectly");
     require(native_calls == 27, "native panel did not batch each changed factor");
+    require(native.cost.factor_rows - panel_before == 3 * (rows - 1),
+            "panel charged for an unchanged likelihood input");
+    const auto single_before = serial.cost.factor_rows;
+    const Vec direct = serial.changed(1, state.predictors[1], proposed[1], state.loglik.col(1),
+                                      "projection", "test");
+    require((direct - changed.col(1)).norm() < 1e-12 && serial.cost.factor_rows - single_before == rows - 1,
+            "single-factor cache ignored the provider's selected columns");
     const auto before = serial.cost.factor_rows;
     const Guide guide = fit_quadratic(serial, state, 1);
     require(serial.cost.factor_rows - before == 28,

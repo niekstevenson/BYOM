@@ -9,10 +9,9 @@ struct PopulationAxis {
     bool scale;
     std::vector<int> factors;
     Vec precision_column;
-    double guide_width;
 };
 
-std::vector<PopulationAxis> population_axes(const Model &, const Guide &);
+std::vector<PopulationAxis> population_axes(const Model &);
 void calibrate_population_axes(const Model &, Scorer &, SamplerRun &,
                                const std::vector<PopulationAxis> &, const Mat &location);
 void update_population_axis(const Model &, Scorer &, State &, std::vector<RNG> &,
