@@ -465,6 +465,38 @@ double movement_budget(const Vec& first, const Vec& second, double upper=1) {
     }
     return .5 * (lower + upper);
 }
+double coordinate_frequency(const TransportTuning& t, double relative_cost, double disagreement) {
+    const double limit = 1 / (1 + relative_cost);
+    const double measured = movement_budget(t.other_rate, t.coordinate_rate, limit);
+    const double share = std::min(limit, measured + disagreement * (1 - measured));
+    return relative_cost * share / (1 - share);
+}
+void set_production_scan_widths(const SamplerRun& run, const CostMap& costs,
+                                std::vector<TransportGeometry>& geometry) {
+    const auto adaptation = costs.find("adaptation");
+    if (adaptation == costs.end()) return;
+
+    Vec rows(run.transport.size());
+    for (int i = 0; i < rows.size(); ++i) {
+        const auto& counts = run.transport[i].diagnostics;
+        const auto it = counts.find("adaptation_coordinate_likelihood_rows");
+        rows[i] = it == counts.end() ? 0 : it->second;
+    }
+    const double scan_rows = rows.sum();
+    const double other_rows = adaptation->second.factor_rows - scan_rows;
+    if (scan_rows <= other_rows || other_rows <= 0) return;
+
+    const double budget_ratio = other_rows / scan_rows;
+    const double other_per_sweep = other_rows / run.adapt_completed;
+    for (size_t i = 0; i < geometry.size(); ++i) {
+        const auto& t = run.transport[i];
+        if (!rows[i] || !t.frequency) continue;
+        const double relative_cost = other_per_sweep * (t.diagnostics.at("adaptation_coordinate_updates") / rows[i]);
+        const double earned = coordinate_frequency(t, relative_cost, 0);
+        const double fraction = std::clamp(earned / t.frequency, budget_ratio, 1.);
+        geometry[i].scan_width = std::max(1, int(std::lround(t.steps.size() * fraction)));
+    }
+}
 void update_epoch_tuning(SamplerRun& run, const SamplerOptions& o) {
     for (auto& a : run.sweep_allocation) {
         if ((a.rows.array() > 0).all()) {
@@ -501,9 +533,7 @@ void update_epoch_tuning(SamplerRun& run, const SamplerOptions& o) {
             t.other_rate += gain * (t.other_jump / t.other_rows - t.other_rate);
             const double relative_cost = (t.other_rows / t.allocation_sweeps) /
                                          (t.coordinate_rows / t.coordinate_sweeps);
-            const double share = std::min(1 / (1 + relative_cost),
-                1 - (1 - movement_budget(t.other_rate, t.coordinate_rate, 1 / (1 + relative_cost))) * (1 - t.disagreement));
-            const double frequency = relative_cost * share / (1 - share);
+            const double frequency = coordinate_frequency(t, relative_cost, t.disagreement);
             t.frequency += gain * (frequency - t.frequency);
         }
         t.coordinate_jump.setZero(); t.other_jump.setZero();
@@ -1065,6 +1095,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             at_boundary = true;
             save();
         }
+        set_production_scan_widths(run, scorer.stage_cost, geometry);
         while (run.draws.fixed.size() < size_t(o.iterations)) {
             int index = run.warmup_completed + run.adapt_completed + run.draws.fixed.size();
             notify("production", run.draws.fixed.size());

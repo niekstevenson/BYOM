@@ -67,7 +67,7 @@ Surrogate Hamiltonian moves update covariance and carry individual effects
 through their guide-conditioned Gaussian coordinates. Only the endpoint needs
 the true likelihood, with the hierarchy density and carry Jacobian included in
 the correction. Supplementary joint moves also update overlapping population
-means. They use two randomized coordinate sweeps with Laplace momentum and true
+means. They visit a shuffled set of coordinates twice with Laplace momentum and true
 likelihood differences, following
 [Nishimura, Dunson and Lu (2020)](https://doi.org/10.1093/biomet/asz083).
 
@@ -75,10 +75,10 @@ During discarded windows, joint moves receive a likelihood budget by comparing
 their movement per row with the other updates. The measured features are fitted
 coefficient means and covariances, so likelihood-free recentering does not count
 as exploration. A geometric-mean score balances movement across these features;
-disagreement between chains adds exploration weight. Measured proposal costs
-convert the budget to a frequency. Geometry, step sizes and frequency are frozen
-before sampling. No likelihood derivatives or dense covariance
-across individuals are needed. `transport_diagnostics` reports the frozen tuning
+disagreement between chains adds exploration weight. Measured costs set the scan
+frequency and can shorten scans that use most of the adaptation budget.
+No likelihood derivatives or dense covariance across individuals are needed.
+`transport_diagnostics` reports the frozen tuning
 and per-stage movement, acceptance and likelihood costs.
 
 ## Native model and design construction

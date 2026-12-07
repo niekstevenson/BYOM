@@ -264,6 +264,7 @@ TransportGeometry transport_geometry(const Model &model, int term_index, const G
         p += fixed.dimension();
         for (int f : fixed.affected) affected[f] = true;
     }
+    out.scan_width = p + term.covariance_dimension();
     out.design.resize(model.factor_count());
     for (int f = 0; f < model.factor_count(); ++f) {
         if (!affected[f]) continue;
@@ -421,7 +422,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     const int C = state.chains(), d = t.dimension(), G = t.levels(),
               q = t.covariance_dimension(), D = p + q, F = factors.size();
     const auto before = scorer.cost.factor_rows;
-    Mat origin(C, D), point = Mat::Zero(C, D), momentum(C, D), theta(C, D);
+    Mat origin(C, D), point = Mat::Zero(C, D), momentum(C, D), theta(C, D), fixed_delta(p, C);
     std::vector<Mat> local(C), residual(C), natural(C), candidate(C), base(F), proposed(F);
     Vec current(C), density(C), width(C), previous(C);
     std::vector<std::vector<int>> order(C);
@@ -429,7 +430,8 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     valid.reserve(C);
     const std::string kernel = "population_coordinate:" + t.name;
     KernelStats stats;
-    stats.accepted = Mat::Zero(C, D); stats.invalid = Vec::Zero(C);
+    const int visits = geometry.scan_width;
+    stats.accepted = Mat::Zero(C, visits); stats.invalid = Vec::Zero(C);
     for (int j = 0; j < p; ++j) origin.col(j) = state.fixed.col(columns[j]);
     origin.rightCols(q) = state.covariance.middleCols(t.covariance_offset, q);
     for (int j = 0; j < F; ++j) base[j] = state.predictors[factors[j]];
@@ -466,16 +468,17 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         for (int j = 0; j < D; ++j)
             momentum(c, j) = std::copysign(-std::log(uniform(rng[c])), momentum(c, j));
     });
-    for (int k = 0; k < scans * D; ++k) {
+    for (int k = 0; k < scans * visits; ++k) {
+        const int slot = k % visits;
         scorer.proposal_order[1] = k;
         parallel_for(cores, C, [&](int c) {
-            const int j = order[c][k % D];
+            const int j = order[c][slot];
             previous[c] = point(c, j);
             point(c, j) += std::copysign(width[c] * steps[j], momentum(c, j));
             theta.row(c) = origin.row(c) + (root * point.row(c).transpose()).transpose();
-            const Vec delta = (theta.row(c) - origin.row(c)).head(p).transpose();
+            fixed_delta.col(c) = (theta.row(c).head(p) - origin.row(c).head(p)).transpose();
             Mat n = natural[c];
-            for (int g = 0; g < G; ++g) n.row(g) -= (cross[g] * delta).transpose();
+            for (int g = 0; g < G; ++g) n.row(g) -= (cross[g] * fixed_delta.col(c)).transpose();
             const Mat L = unpack_covariance(theta.row(c).tail(q).transpose(), d);
             // Nonrepresentable covariance proposals have zero numerical density.
             density[c] = hw_log_density(theta.row(c).tail(q).transpose(), d, t.df, t.scale);
@@ -499,8 +502,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
             proposed[j] = base[j];
             for (int c = 0; c < C; ++c) {
                 if (!std::isfinite(density[c])) continue;
-                proposed[j].row(c) += (design[f] *
-                    (theta.row(c) - origin.row(c)).head(p).transpose()).transpose();
+                proposed[j].row(c) += (design[f] * fixed_delta.col(c)).transpose();
                 if (g >= 0) proposed[j].row(c) += (t.design[f] *
                     (candidate[c].row(g) - local[c].row(g)).transpose()).transpose();
             }
@@ -514,13 +516,15 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         for (int c = 0; c < C; ++c)
             for (int f = 0; f < F; ++f) density[c] += logs(c, f);
         for (int c = 0; c < C; ++c) {
-            const int j = order[c][k % D];
+            const int j = order[c][slot];
             const double loss = current[c] - density[c];
             if (!std::isfinite(density[c]) || !(std::abs(momentum(c, j)) > loss)) {
                 point(c, j) = previous[c]; momentum(c, j) = -momentum(c, j); continue;
             }
             momentum(c, j) = std::copysign(std::abs(momentum(c, j)) - loss, momentum(c, j));
-            current[c] = density[c]; ++stats.accepted(c, j);
+            current[c] = density[c];
+            // Full scans tune named coordinates. Frozen subsets count visits.
+            ++stats.accepted(c, visits == D ? j : slot);
             for (int b = 0; b < p; ++b) state.fixed(c, columns[b]) = theta(c, b);
             state.covariance.row(c).segment(t.covariance_offset, q) = theta.row(c).tail(q);
             for (int g = 0; g < G; ++g)
@@ -534,7 +538,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     stats.accepted /= scans;
     stats.squared_jump = (point * root.transpose()).array().square().matrix();
     stats.rows = scorer.cost.factor_rows - before;
-    stats.cheap_evaluations = C * (1 + scans * D);
+    stats.cheap_evaluations = C * (1 + scans * visits);
     return stats;
 }
 } // namespace byom

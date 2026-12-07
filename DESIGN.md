@@ -83,13 +83,16 @@ posterior draws. Only the subsequent MCMC is retained.
    leapfrog steps and include the kinetic-energy change in their correction.
 5. Supplement these with joint population/effect coordinate transport at its
    learned frequency. This includes overlapping fixed coefficients and holds
-   the other random terms conditional. Two randomly ordered coordinate sweeps
+   the other random terms conditional. Two passes over the same shuffled coordinates
    use Laplace momentum, actual likelihood differences, the declared priors and
    the affine carry's Jacobian. Each step either conserves their sum with kinetic
    energy or reflects its momentum. The population metric, step sizes and
    allocation are learned during discarded windows and frozen before sampling.
+   When scans use most of the adaptation budget, scale their width by the ratio
+   of other likelihood rows to scan rows, preserving the allocation earned by
+   movement per row.
 6. A final discarded pilot tests single-coefficient alternatives to spending all
-   of this transport budget on complete scans. A mean proposal shifts one fixed
+   of this transport budget on coordinate scans. A mean proposal shifts one fixed
    coefficient. A scale proposal multiplies one population SD and its deviations
    by the same factor, preserving their standardized values and the correlation
    matrix. The Gaussian determinant and effect Jacobian cancel. The Metropolis

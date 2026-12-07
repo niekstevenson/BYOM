@@ -60,6 +60,7 @@ Mat density_components(const Model &, const State &);
 struct TransportGeometry {
     std::vector<Mat> curvature, design, cross;
     std::vector<int> blocks, offsets, columns, factors;
+    int scan_width = 0;
 };
 TransportGeometry transport_geometry(const Model &, int term, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
