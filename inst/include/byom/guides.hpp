@@ -192,7 +192,7 @@ struct PopulationStability {
   long long reference_fits = 0, reference_density_rows = 0;
   std::vector<StabilityEvent> history;
   explicit PopulationStability(unsigned long long seed = 0);
-  void observe(const Model &, const State &, int completed);
+  void observe(const Model &, const State &, int completed, int cores = 1);
   template <class A> void serialize(A &a) {
     a(rng, comparison, stopped, reference_fits, reference_density_rows, history);
   }

@@ -1,6 +1,7 @@
 #include "scatter.hpp"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
+#include <byom/parallel.hpp>
 #include <set>
 
 namespace byom {
@@ -324,34 +325,20 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
   gibbs_sweeps(model, state, rngs, 8, false, cores);
   return result;
 }
-struct GeometryFit {
-  References references;
-  std::map<std::string, Mat> rows;
-};
-GeometryFit geometry_fit(const Model &model, const State &state) {
-  GeometryFit out;
-  for (const auto &block : fitting_blocks(model, state)) {
-    out.references.emplace(block.key, fit_robust_student(block.rows, block.covariance));
-    out.rows.emplace(block.key, block.rows);
-  }
-  return out;
-}
-double regret(const GeometryFit &left, const GeometryFit &right) {
-  double result = 0;
-  for (const auto &item : left.references) {
-    const std::string &key = item.first;
-    const StudentReference &a = item.second;
-    const StudentReference &b = right.references.find(key)->second;
-    double x = 0, y = 0;
-    const Mat &xr = left.rows.find(key)->second;
-    const Mat &yr = right.rows.find(key)->second;
-    for (int i = 0; i < xr.rows(); ++i)
-      x += a.logpdf(xr.row(i).transpose()) - b.logpdf(xr.row(i).transpose());
-    for (int i = 0; i < yr.rows(); ++i)
-      y += b.logpdf(yr.row(i).transpose()) - a.logpdf(yr.row(i).transpose());
-    result = std::max({result, x / xr.rows(), y / yr.rows()});
-  }
-  return result;
+double regret(const std::vector<FittingBlock> &left, const std::vector<FittingBlock> &right, int cores) {
+  std::vector<double> losses(left.size());
+  parallel_for(cores, left.size(), [&](int i) {
+    const auto &x = left[i].rows, &y = right[i].rows;
+    const auto a = fit_robust_student(x, left[i].covariance);
+    const auto b = fit_robust_student(y, right[i].covariance);
+    double forward = 0, reverse = 0;
+    for (int j = 0; j < x.rows(); ++j)
+      forward += a.logpdf(x.row(j).transpose()) - b.logpdf(x.row(j).transpose());
+    for (int j = 0; j < y.rows(); ++j)
+      reverse += b.logpdf(y.row(j).transpose()) - a.logpdf(y.row(j).transpose());
+    losses[i] = std::max({0., forward / x.rows(), reverse / y.rows()});
+  });
+  return losses.empty() ? 0. : *std::max_element(losses.begin(), losses.end());
 }
 } // namespace
 
@@ -549,17 +536,17 @@ PopulationReduction reduce_population(const Model &model, const State &state,
   return out;
 }
 PopulationStability::PopulationStability(unsigned long long seed) : rng(seed + 70231) {}
-void PopulationStability::observe(const Model &model, const State &state, int completed) {
+void PopulationStability::observe(const Model &model, const State &state, int completed, int cores) {
   constexpr int interval = 50, lookback = 25, bootstrap_pairs = 199;
   if (completed % interval == interval - lookback) {
     comparison = state;
   }
   if (completed % interval)
     return;
-  GeometryFit left = geometry_fit(model, comparison), right = geometry_fit(model, state);
+  const auto left = fitting_blocks(model, comparison), right = fitting_blocks(model, state);
   StabilityEvent event;
   event.sweep = completed;
-  event.regret = regret(left, right);
+  event.regret = regret(left, right, cores);
   event.bootstrap.resize(bootstrap_pairs);
   const int members = state.chains();
   int exceed = 0;
@@ -569,8 +556,8 @@ void PopulationStability::observe(const Model &model, const State &state, int co
       i = std::uniform_int_distribution<int>(0, members - 1)(rng);
     for (int &i : b)
       i = std::uniform_int_distribution<int>(0, members - 1)(rng);
-    event.bootstrap[replicate] = regret(geometry_fit(model, subset_state(state, a)),
-                                        geometry_fit(model, subset_state(state, b)));
+    event.bootstrap[replicate] = regret(fitting_blocks(model, subset_state(state, a)),
+                                        fitting_blocks(model, subset_state(state, b)), cores);
     if (event.bootstrap[replicate] >= event.regret)
       ++exceed;
   }
@@ -578,8 +565,8 @@ void PopulationStability::observe(const Model &model, const State &state, int co
   stopped = event.tail > .05;
   event.stop = stopped;
   history.push_back(std::move(event));
-  reference_fits += 2 * (bootstrap_pairs + 1) * right.references.size();
-  reference_density_rows += 4 * members * (bootstrap_pairs + 1) * right.references.size();
+  reference_fits += 2 * (bootstrap_pairs + 1) * right.size();
+  reference_density_rows += 4 * members * (bootstrap_pairs + 1) * right.size();
   comparison = State{};
 }
 } // namespace byom

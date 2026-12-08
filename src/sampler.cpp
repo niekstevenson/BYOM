@@ -923,7 +923,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 for (const auto &b : stats.brackets)
                     for (int n : b.second)
                         run.population_brackets += n;
-                run.stability.observe(m, run.state, run.population_sweeps);
+                run.stability.observe(m, run.state, run.population_sweeps, o.cores);
                 at_boundary = true;
                 if (run.population_sweeps % 25 == 0)
                     save();
