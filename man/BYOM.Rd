@@ -22,7 +22,7 @@ design_matrix(formula, data, contrasts = list())
 native_likelihood(pointer, observations = NULL)
 sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   seed = 20260812,
-  adapt = 1000L, store_predictors = FALSE,
+  adapt = 4096L, store_predictors = FALSE,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
   transport_acceptance = 0.65, coordinate_acceptance = 0.75,
@@ -81,12 +81,13 @@ candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
-These use full-block mapped slice and refine guides and tuning. Both learning
-phases can finish early after two stable windows. Checks reuse stored states
-without likelihood evaluations. Actual lengths and readiness history are returned
-in \code{learning}. All learning ends before retained sampling.}
+Both discarded phases can finish after two stable windows. Adaptation reviews
+the benefit of refitting at 1,000 sweeps, at successive 50 percent extensions
+and at the cap. Reviews use the stored likelihoods and population states.
+Actual lengths and refit decisions are returned in \code{learning}. All learning ends before retained sampling.}
 \item{store_predictors}{Retain factor predictor draws.}
-\item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session.}
+\item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session and use the original phase limits.
+For a checkpoint made with the previous default, supply \code{adapt = 1000L}.}
 \item{progress}{Print periodic progress, at window boundaries during sampling.}
 \item{x}{A fit or numerical array with chain, iteration and feature dimensions.}
 }

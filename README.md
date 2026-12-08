@@ -56,7 +56,7 @@ The main tuning arguments are:
 | Argument | Default | Effect |
 |---|---:|---|
 | `warmup` | `500L` | Maximum discarded sweeps before fitting the local maps. |
-| `adapt` | `1000L` | Maximum discarded sweeps with the fitted local maps, after warmup. |
+| `adapt` | `4096L` | Maximum discarded sweeps with the fitted local maps, after warmup. |
 | `transport_acceptance` | `0.65` | Surrogate Hamiltonian acceptance target during warmup and adaptation. |
 | `coordinate_acceptance` | `0.75` | Joint coordinate acceptance target during warmup and adaptation. |
 
@@ -220,12 +220,13 @@ four-chart Student proposals, subspace slice and a window-based mechanism
 controller. It fits one triangular local map per random level and likelihood
 block from up to 512 recent coefficient states per chain.
 
-The discarded `adapt` phase uses full-block mapped slice while refining guides
-and tuning. Maps are refitted every 125 sweeps before the final adaptation
-boundary, through sweep 875 if adaptation uses the default full allowance.
-Both learning phases can stop early. Window checks use chain agreement,
-effective sample sizes and, before freezing, proposal-scale stability.
-`fit$learning` reports actual lengths and the readiness history.
+During discarded adaptation, BYOM refits the participant maps every 125 sweeps.
+Both learning phases can finish after two stable windows. At 1,000 adaptation
+sweeps, BYOM reviews whether fitting over a longer stretch of the chain is worth
+the likelihood cost. If the chains still disagree and the later states support
+a better proposal, it refits and reviews again after another half-window.
+The supplied `adapt` limit also allows a final refit.
+`fit$learning$adapt` records the duration, readiness checks and refit decisions.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
 learned Student-t reference with five degrees of freedom and three guided references
 with 30. The learned and one guided reference use Yeo–Johnson-transformed shear

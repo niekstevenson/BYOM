@@ -91,7 +91,7 @@ native_likelihood <- function(pointer, observations = NULL) {
 #' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
 #' @export
 sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
-                        seed = 20260812, adapt = 1000L, store_predictors = FALSE,
+                        seed = 20260812, adapt = 4096L, store_predictors = FALSE,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
                         transport_acceptance = 0.65,

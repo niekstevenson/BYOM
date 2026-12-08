@@ -7,7 +7,7 @@
 namespace byom {
 struct SamplerOptions {
     int iterations=1000,chains=4,warmup=500,checkpoint_every=1000,cores=1;
-    int adapt=1000,collapsed_batch=1;
+    int adapt=4096,collapsed_batch=1;
     double transport_acceptance=0.65,coordinate_acceptance=0.75;
     uint64_t seed=20260812;
     bool store_predictors=false,resume=false;
@@ -93,6 +93,18 @@ struct PhaseLearning {
     std::vector<Vec> history;
     template<class A> void serialize(A& a){a(stopped,stable_windows,seconds,tuning,history);}
 };
+struct MapTraining {
+    static constexpr int capacity = 256;
+    int stride = 1;
+    std::deque<TransportState> states;
+    std::deque<Mat> logs;
+    std::vector<Vec> reviews;
+    void record(const State&, int);
+    bool review(const Model&, Guide&, int completed, double rhat, double cost, int cores);
+    Vec refit(const Model&, QuadraticGuide&, int cores) const;
+    Vec population_gain() const;
+    template<class A> void serialize(A& a){a(stride,states,logs,reviews);}
+};
 struct SamplerRun {
     uint64_t fingerprint=0;
     State state;
@@ -113,6 +125,7 @@ struct SamplerRun {
     std::vector<TransportTuning> transport;
     AxisTuning axes;
     DirectionalMove directional;
+    MapTraining training;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;

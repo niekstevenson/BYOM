@@ -558,6 +558,13 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         return List::create(_["iterations"] = iterations, _["limit"] = limit, _["check_seconds"] = phase.seconds,
                             _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
     };
+    List adaptation = learning(run.adapt_learning, run.adapt_completed, o.adapt);
+    NumericMatrix reviews(run.training.reviews.size(), 6);
+    for (size_t i = 0; i < run.training.reviews.size(); ++i)
+        for (int j = 0; j < reviews.ncol(); ++j) reviews(i,j) = run.training.reviews[i][j];
+    colnames(reviews) = CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain",
+                                              "log_cost", "refitted");
+    adaptation["reviews"] = reviews;
     List directional;
     const auto& dir = run.directional;
     if (dir.association >= 0) {
@@ -583,7 +590,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         _["mechanism_diagnostics"] = controller_list(model, run),
         _["transport_diagnostics"] = tuning,
         _["learning"] = List::create(_["warmup"] = learning(run.warmup_learning, run.warmup_completed, o.warmup),
-                                    _["adapt"] = learning(run.adapt_learning, run.adapt_completed, o.adapt)),
+                                    _["adapt"] = adaptation),
         _["construction"] = List::create(
             _["sweeps"] = run.population_sweeps,
             _["reference_fits"] = double(run.population_reference_fits),

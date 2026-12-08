@@ -760,7 +760,7 @@ struct ChainExecutor {
 void save_checkpoint(const std::string &path, const SamplerRun &run) {
     std::ostringstream memory(std::ios::binary);
     Writer archive(memory);
-    archive(run, run.directional);
+    archive(run, run.directional, run.training);
     std::string payload = memory.str();
     std::filesystem::path destination(path);
     if (destination.has_parent_path())
@@ -770,7 +770,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-21"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-22"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -793,7 +793,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if ((magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -805,7 +805,8 @@ SamplerRun load_checkpoint(const std::string &path) {
     Reader archive(memory, payload.size());
     SamplerRun result;
     archive(result);
-    if (magic == "BYOM-native-checkpoint-21") archive(result.directional);
+    if (magic != "BYOM-native-checkpoint-20") archive(result.directional);
+    if (magic == "BYOM-native-checkpoint-22") archive(result.training);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;
@@ -1025,10 +1026,17 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             run.warmup_learning.tuning.resize(0);
             run.independent_guide.components.clear();
             if (!m.fixed.empty() || !m.terms.empty()) {
-                auto refit_map = [&] {
+                constexpr int first_review = 1000;
+                if (run.training.states.empty()) {
+                    const int horizon = std::min(first_review, o.adapt);
+                    while (horizon > run.training.stride * MapTraining::capacity) run.training.stride *= 2;
+                }
+                auto refit_map = [&](bool final = false) {
                     Vec collapsed(m.terms.size());
                     for (int t = 0; t < collapsed.size(); ++t) collapsed[t] = run.sweep_allocation[t].collapsed;
-                    run.local_transport = LocalTransport(m, run.guidance.guide, run.transport_history,
+                    const auto& bank = final && run.training.states.size() >= 16
+                        ? run.training.states : run.transport_history;
+                    run.local_transport = LocalTransport(m, run.guidance.guide, bank,
                                                          o.cores, collapsed, o.collapsed_batch);
                     // Fixed-only maps learn directly from coefficient draws.
                     if (m.terms.empty()) scorer.observer = {};
@@ -1056,10 +1064,14 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     at_boundary = false;
                     const int remaining = o.adapt - run.adapt_completed;
                     const int until_refit = 125 - run.adapt_completed % 125;
-                    const int count = std::min({remaining, run.windows.length - run.windows.sweeps, until_refit,
+                    int64_t review = first_review;
+                    while (review <= run.adapt_completed) review += review / 2;
+                    const int until_check = std::min<int64_t>(remaining, review - run.adapt_completed);
+                    const int count = std::min({run.windows.length - run.windows.sweeps, until_refit, until_check,
                         o.checkpoint_every - run.adapt_completed % o.checkpoint_every});
                     advance(run.warmup_completed + run.adapt_completed, "adaptation", true, count, [&] {
                         ++run.adapt_completed;
+                        run.training.record(run.state, run.adapt_completed);
                         run.transport_history.emplace_back(run.state);
                         if (run.transport_history.size() > 512) run.transport_history.pop_front();
                         if (run.windows.sweeps >= run.windows.length) {
@@ -1067,14 +1079,32 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                             update_epoch_tuning(run, o);
                             fit_transport_metrics(m, run, geometry);
                             scale_probabilities(m, run, run.adapt_completed);
-                            if (learn_length && run.adapt_completed < o.adapt)
+                            if (learn_length && run.adapt_completed < std::min<int64_t>(o.adapt, review))
                                 learning_stable(m, run, run.adapt_learning, run.adapt_completed, false, o.cores);
                             run.windows.finish(run.adapt_completed == o.adapt || run.adapt_learning.stopped);
                             refresh_adapt_guides();
                         }
                     });
-                    if (!run.adapt_learning.stopped && run.adapt_completed < o.adapt && run.adapt_completed % 125 == 0)
-                        refit_map();
+                    bool refitted = false;
+                    auto& phase = run.adapt_learning;
+                    if ((run.adapt_completed == review || run.adapt_completed == o.adapt) &&
+                        !phase.stopped && !phase.history.empty() && run.training.states.size() >= 16) {
+                        const auto start = std::chrono::steady_clock::now();
+                        const double rows = scorer.stage_cost["adaptation"].factor_rows;
+                        const auto checked = o.resume ? scorer.stage_cost["resume"].factor_rows : 0;
+                        const double total = scorer.cost.factor_rows - checked + rows * o.iterations / run.adapt_completed;
+                        const double cost = total > 0 ? std::log1p(.5 * rows / total) : 0;
+                        refitted = run.training.review(m, run.guidance.guide, run.adapt_completed,
+                                                       phase.history.back()[1], cost, o.cores);
+                        phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+                        phase.stopped = !refitted && run.adapt_completed < o.adapt;
+                        if (refitted) {
+                            refresh_geometry();
+                            refit_map(true);
+                        }
+                    }
+                    if (!refitted && !phase.stopped && run.adapt_completed < o.adapt && run.adapt_completed % 125 == 0)
+                        refit_map(run.adapt_completed > first_review);
                     at_boundary = true;
                     save();
                 }
@@ -1087,6 +1117,8 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     refresh_adapt_guides();
                 }
                 scale_probabilities(m, run, run.adapt_completed);
+                run.training.states.clear();
+                run.training.logs.clear();
                 for (size_t t = 0; t < m.terms.size(); ++t)
                     std::fill(run.local.terms[t].methods.begin(), run.local.terms[t].methods.end(), m.terms[t].local_dimension());
             } else {

@@ -1,6 +1,6 @@
 # Adaptive guides and local transitions
 
-`sample_mcmc(..., warmup=500, adapt=1000)` learns during
+`sample_mcmc(..., warmup=500, adapt=4096)` learns during
 discarded warmup and adaptation, with those counts as upper bounds.
 Retained sampling uses frozen guides, maps,
 step sizes and coordinate probabilities. Local updates try independent mixture
@@ -150,11 +150,28 @@ folds select regression regularization and estimate the four mixture weights
 without likelihood calls. Context columns constant to floating-point precision
 are omitted during regression fitting.
 
-Maps are fitted at the end of warmup and every 125 adaptation sweeps before the
-final boundary, through sweep 875 if adaptation uses all 1,000 default discarded
-sweeps. Guide updates and
-step-size tuning continue during this phase. There is no final refit and no fitting
-during retention.
+Maps are fitted at the end of warmup and every 125 adaptation sweeps.
+The ordinary readiness checks can end adaptation after two stable windows.
+If adaptation reaches 1,000 sweeps, BYOM also reviews the return on a longer
+training window. The review recurs at 1,500, 2,250 and subsequent increases of
+50%, subject to the supplied cap. The cap allows one last review.
+
+Up to 256 evenly spaced states per chain retain their fixed coefficients, random
+effects, covariances and factor log likelihoods. The usual pair regression fits
+a candidate chart on the first two thirds. Pairing across chains and across time
+includes displacements missed by recent proposals. On the last third, BYOM
+scores the error in predicted log likelihood differences. Four contiguous blocks
+provide the scores, each using a blending weight fitted on the other three.
+A second score compares population location and spread estimates on later draws.
+
+For a proposed half-window, the log cost is
+`log1p(0.5 * adaptation_rows / projected_total_rows)`. The projection adds the
+requested retained sweeps at the observed mean adaptation cost to the rows
+already spent. A refit requires both log maximum Rhat and the larger of the two
+predictive gains to exceed this cost. Each gain uses the block mean plus one
+estimated standard error. These are decision statistics for proposal learning.
+The review uses cached likelihoods. A successful review refits the local maps
+from the same history and subsequent extension windows continue to tune them.
 
 Each mapped update draws a slice height and first tries an independent mixture
 proposal. If that proposal falls outside the slice, it selects a component from
@@ -299,7 +316,7 @@ fixed block; `fixed_acceptance` counts proposals actually attempted.
 `result.learning` gives actual and maximum warmup/adaptation lengths, whether
 each stopped early, readiness histories and time spent checking readiness.
 
-Version-17 checkpoints retain the active guides, separate RNGs for guides, mechanisms
+Native checkpoints retain the active guides, separate RNGs for guides, mechanisms
 and scheduling, partial windows, guide buffers, shadow candidates, archive
 coordinates and tuning. They also store fitted local maps, their cached geometry,
 the adaptation counter, proposal-allocation statistics and the bounded
