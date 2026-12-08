@@ -244,6 +244,15 @@ Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance
 step corrects the true likelihood change by subtracting the guide change.
 
+During discarded adaptation, BYOM looks for pairs of coefficients that move together
+within chains and mix slowly across chains. For a common, invertible fixed-to-random
+coefficient map, it can move the population mean along that direction and redraw the
+conditional covariance together with the individual deviations. Actual likelihood
+probes choose the direction and mean step size. Alternating adaptation windows
+compare bulk ESS per likelihood row for means, covariance and individual effects.
+The direction and both frequencies are frozen before retention and reported in
+`fit$directional`.
+
 `iterations` counts retained draws per chain. Construction is additional work
 and stops using the empirical geometry-stability rule. The rule is a geometry
 heuristic, not a convergence certificate.
@@ -264,9 +273,8 @@ history; that history is released before retention. Resume with the same
 model/settings and `resume = TRUE`;
 `iterations` is then the total retained horizon. Resume verifies predictors and
 pays for rechecking current likelihoods. Recreate native providers after restarting
-R: an external pointer is not a serializable model implementation. Native
-checkpoints use format version 7 and the current platform; earlier
-checkpoints cannot be resumed. There is no migration layer.
+R: an external pointer is not a serializable model implementation. The
+reader accepts native checkpoint formats 20 and 21 on the current platform.
 
 ## Marginal likelihood
 

@@ -3,6 +3,7 @@
 #include <byom/parallel.hpp>
 #include "proposal_tape.hpp"
 #include "population_axis.hpp"
+#include "directional.hpp"
 #include <filesystem>
 #include <fstream>
 #include <tbb/global_control.h>
@@ -26,15 +27,6 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     for (const auto &x : m.shifts)
         a(x.name, x.positive, x.negative, x.positive_direction, x.negative_direction);
     return checksum(bytes.str());
-}
-std::vector<RNG> make_rngs(uint64_t seed, int members) {
-    std::vector<RNG> out;
-    out.reserve(members);
-    for (int i = 0; i < members; ++i) {
-        std::seed_seq seq{uint32_t(seed), uint32_t(seed >> 32), uint32_t(i), uint32_t(20260928)};
-        out.emplace_back(seq);
-    }
-    return out;
 }
 double adapted(double old, double rate, double target, double gain) {
     return logistic(logit(std::clamp(old, 1e-12, 1 - 1e-12)) + gain * (rate - target));
@@ -362,6 +354,12 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                 out.coordinate_jump[i] = change.array().square().colwise().sum().transpose();
             }
         }
+    }
+    const auto& direction = tuning.directional;
+    if (direction.association >= 0 && (stage == "production" ||
+        (stage == "adaptation" && direction_trial_on(index - tuning.warmup_completed - direction.start)))) {
+        scorer.proposal_order = {phase++, 0, 0};
+        directional_update(m, scorer, state, rngs, direction, index, stage);
     }
     if (stage == "production") update_population_axis(m, scorer, state, rngs, axes, tuning.axes, index);
     out.rows = scorer.cost.factor_rows - before;
@@ -762,7 +760,7 @@ struct ChainExecutor {
 void save_checkpoint(const std::string &path, const SamplerRun &run) {
     std::ostringstream memory(std::ios::binary);
     Writer archive(memory);
-    archive(run);
+    archive(run, run.directional);
     std::string payload = memory.str();
     std::filesystem::path destination(path);
     if (destination.has_parent_path())
@@ -772,7 +770,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-20"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-21"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -795,7 +793,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if (magic != "BYOM-native-checkpoint-20" || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -807,6 +805,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     Reader archive(memory, payload.size());
     SamplerRun result;
     archive(result);
+    if (magic == "BYOM-native-checkpoint-21") archive(result.directional);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;
@@ -972,6 +971,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         std::unique_ptr<LevelExecutor> levels;
         if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated, location));
         else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
+        prepare_direction(m, run.directional);
         std::vector<PopulationAxis> axes;
         if (run.axes.cumulative.size()) axes = population_axes(m);
         Methods full;
@@ -988,6 +988,8 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     : transition(m,scorer,run.state,run.rngs,run,methods,index+i,stage,geometry,fixed_geometry,o,associated,*levels,map,location,axes);
                 observe_sweep(m,run,stats,methods,index+i,stage,adapt,o);
                 observe();
+                if (stage == "adaptation" && run.directional.association >= 0)
+                    score_direction(m, run, stats.rows, o.cores);
             }
         };
         while (run.warmup_completed < o.warmup && !run.warmup_learning.stopped) {
@@ -1043,6 +1045,13 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     refresh_geometry();
                 };
                 while (run.adapt_completed < o.adapt && !run.adapt_learning.stopped) {
+                    // Reserve complete control/treatment windows after choosing the direction.
+                    if (run.directional.start < 0 && run.adapt_completed >= std::min(250, o.adapt / 2)
+                        && o.adapt - run.adapt_completed >= 2 * direction_window) {
+                        auto observer = std::move(scorer.observer);
+                        learn_direction(m, scorer, run);
+                        scorer.observer = std::move(observer);
+                    }
                     notify("adaptation", run.adapt_completed);
                     at_boundary = false;
                     const int remaining = o.adapt - run.adapt_completed;
@@ -1084,6 +1093,15 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 run.local.update(0, true, o.cores);
             }
             scorer.observer = {};
+            auto& direction = run.directional;
+            if (direction.pairs) {
+                // A zero log gain is one neutral prior pair. Update the pilot odds
+                // with the measured change in ESS per row across discarded windows.
+                const double gain = std::exp(direction.log_gain / (1 + direction.pairs));
+                auto adjust = [gain](double p) { return p * gain / (1 - p + p * gain); };
+                direction.mean_frequency = adjust(direction.mean_frequency);
+                direction.row_frequency = adjust(direction.row_frequency);
+            }
             axes = population_axes(m);
             calibrate_population_axes(m, scorer, run, axes, location);
             if (executor) executor->finish_learning();

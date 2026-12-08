@@ -34,6 +34,19 @@ struct AxisTuning {
     Vec width, cumulative;
     template<class A> void serialize(A& a){a(names,width,cumulative);}
 };
+struct DirectionalMove {
+    int association=-1, pivot=0, start=-1, pairs=0;
+    Vec effects, mean;
+    double width=0, mean_frequency=0, row_frequency=0, coherence=0;
+    double reference=0, log_gain=0, window_rows=0;
+    // Derived once from the design, also when a checkpoint is reopened.
+    Mat to, from, mean_design, row_design;
+    Vec precision;
+    template<class A> void serialize(A& a) {
+        a(association,pivot,start,pairs,effects,mean,width,mean_frequency,row_frequency,
+          coherence,reference,log_gain,window_rows);
+    }
+};
 struct LearningWindows {
     RNG rng;
     int completed=0,sweeps=0,length=64;
@@ -99,6 +112,7 @@ struct SamplerRun {
     std::vector<Vec> term_scales,scale_probabilities;
     std::vector<TransportTuning> transport;
     AxisTuning axes;
+    DirectionalMove directional;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;

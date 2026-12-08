@@ -1,6 +1,8 @@
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
 #include "population_axis.hpp"
+#include "directional.hpp"
+#include <byom/prior.hpp>
 #include <byom/local_transport.hpp>
 #include <atomic>
 #include <iostream>
@@ -165,8 +167,87 @@ void stationary_transition(const char *name, const Model &m, const State &old, c
                 "transition likelihood cache differs");
     }
 }
+// Rejection sampling from the prior gives independent posterior starts. The
+// nonidentity design and unequal HW scales exercise both changes of basis.
+void directional_stationarity() {
+    Model m;
+    m.target_id = "directional";
+    m.response_names = {"x", "y"};
+    m.factors = {{"one", 0, 0, 1}, {"two", 0, 1, 1}, {"three", 0, 2, 1}};
+    RandomTerm t;
+    t.name = "subject";
+    t.coefficient_names = {"a", "b"};
+    t.level_names = {"A", "B"};
+    t.membership = (IVec(3) << 0, 1, 1).finished();
+    t.design.assign(3, Mat::Identity(2, 2));
+    t.df = 3;
+    t.scale = (Vec(2) << .3, .9).finished();
+    m.terms = {t};
+    FixedBlock b;
+    b.name = "mean";
+    b.coefficient_names = t.coefficient_names;
+    b.prior_mean = Vec::Zero(2);
+    b.prior_covariance = (Mat(2, 2) << 1, .3, .3, .7).finished();
+    b.design.assign(3, (Mat(2, 2) << 1., .4, -.2, 1.).finished());
+    m.fixed = {b};
+    m.compile();
+    Likelihood l;
+    l.evaluate = [](int, const Mat &x) -> Vec { return -.2 * x.rowwise().squaredNorm().array().log1p(); };
+    Scorer sc(m, {l});
+    sc.prepare(1);
+    DirectionalMove r;
+    r.association = 0;
+    r.pivot = 1;
+    r.effects = (Vec(2) << -.7, 1).finished();
+    r.mean = m.associations[0].map(0).fullPivLu().solve(r.effects);
+    r.width = .6;
+    prepare_direction(m, r);
+    auto features = [](const State &s) {
+        Vec v(9);
+        const Mat L = unpack_covariance(s.covariance.row(0).transpose(), 2);
+        v << s.fixed(0, 0), s.fixed(0, 1), s.effects.row(0).transpose(), std::log(L(0, 0)),
+            std::log(L.row(1).norm()), L(1, 0) / L.row(1).norm();
+        return v.array().atan().matrix().eval();
+    };
+    auto rng = make_rngs(31277, 1);
+    for (bool row : {false, true}) {
+        r.mean_frequency = !row;
+        r.row_frequency = row;
+        Vec sum = Vec::Zero(9), ss = sum;
+        int n = 0, moved = 0;
+        for (int i = 0; n < 8000; ++i) {
+            State s = sample_prior(m, 1, 67110 + i, true);
+            s.predictors = m.predictors(s.fixed, s.effects);
+            s.loglik.resize(1, 3);
+            for (int f = 0; f < 3; ++f)
+                s.loglik.col(f) = l.evaluate(f, s.predictors[f]);
+            if (std::log(uniform(rng[0])) > s.loglik.sum()) continue;
+            const Vec before = features(s);
+            directional_update(m, sc, s, rng, r, 0, "production");
+            const Vec delta = features(s) - before;
+            sum += delta;
+            ss += delta.cwiseProduct(delta);
+            ++n;
+            moved += delta.squaredNorm() > 0;
+            auto actual = m.predictors(s.fixed, s.effects);
+            for (int f = 0; f < 3; ++f) {
+                require(actual[f].isApprox(s.predictors[f], 1e-10), "directional predictor cache");
+                require(std::abs(l.evaluate(f, actual[f])[0] - s.loglik(0, f)) < 1e-10,
+                        "directional likelihood cache");
+            }
+        }
+        double worst = 0;
+        for (int j = 0; j < sum.size(); ++j)
+            if (ss[j] > 0)
+                worst =
+                    std::max(worst, std::abs(sum[j]) / std::sqrt((n * ss[j] - sum[j] * sum[j]) / (n - 1)));
+        require(moved > 0 && moved < n && worst < 5, "directional posterior stationarity");
+        std::cout << (row ? "directional covariance " : "directional mean ") << worst << " SE\n";
+    }
+}
+
 void population_axes_audit() {
-    Model m=model();
+    Model m = model();
     FixedBlock b;
     b.name = "location";
     b.coefficient_names = {"intercept", "slope"};
@@ -294,6 +375,7 @@ int main() {
     inverse_wishart_orientation();
     student_geometry();
     population_axes_audit();
+    directional_stationarity();
     batched_transitions();
     Model m = model();
     State start = stationary_starts(m, 4096);

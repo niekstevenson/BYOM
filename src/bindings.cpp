@@ -558,7 +558,19 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         return List::create(_["iterations"] = iterations, _["limit"] = limit, _["check_seconds"] = phase.seconds,
                             _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
     };
+    List directional;
+    const auto& dir = run.directional;
+    if (dir.association >= 0) {
+        const auto& a = model.associations[dir.association];
+        NumericVector u = wrap_vector(dir.effects);
+        u.names() = wrap(model.terms[a.term].coefficient_names);
+        directional = List::create(_["term"] = model.terms[a.term].name, _["direction"] = u,
+            _["width"] = dir.width, _["mean_frequency"] = dir.mean_frequency,
+            _["covariance_frequency"] = dir.row_frequency, _["coherence"] = dir.coherence,
+            _["window_pairs"] = dir.pairs, _["log_efficiency_gain"] = dir.pairs ? dir.log_gain / dir.pairs : NA_REAL);
+    }
     List result = List::create(
+        _["directional"] = directional,
         _["draws"] = draw_values, _["cost"] = cost_list(run.cost),
         _["stage_cost"] = cost_list(run.stage_cost), _["kernel_cost"] = cost_list(run.kernel_cost),
         _["factor_cost"] = cost_list(run.factor_cost),

@@ -20,6 +20,15 @@ using IVec = Eigen::VectorXi;
 using RNG = std::mt19937_64;
 constexpr double pi = 3.1415926535897932384626433832795;
 constexpr double neg_inf = -std::numeric_limits<double>::infinity();
+inline std::vector<RNG> make_rngs(uint64_t seed, int members) {
+    std::vector<RNG> out;
+    out.reserve(members);
+    for (int i = 0; i < members; ++i) {
+        std::seed_seq seq{uint32_t(seed), uint32_t(seed >> 32), uint32_t(i), uint32_t(20260928)};
+        out.emplace_back(seq);
+    }
+    return out;
+}
 inline double uniform(RNG& rng) {
     // Midpoints of 2^52 equal bins are exactly representable and strictly inside (0, 1).
     return (static_cast<double>(rng() >> 12) + 0.5) / 4503599627370496.0;
