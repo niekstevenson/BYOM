@@ -447,9 +447,9 @@ int main() {
     hmc.charts = {{std::vector<LocalHMCChart>(2,fitted_chart)}};
     std::vector<KernelStats> stats(1);
     const auto rows = scorer.cost.factor_rows;
-    local_hmc_sweep(m,next,rngs,levels,hmc,1,"audit",stats);
+    local_hmc_sweep(m,next,rngs,levels,hmc,1,"audit",stats,3);
     stationary_transition("local HMC",m,start,next);
-    require(scorer.cost.factor_rows-rows == start.chains()*m.factor_count(),
+    require(scorer.cost.factor_rows-rows == 3*start.chains()*m.factor_count(),
             "local HMC likelihood rows differ");
     std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
 }

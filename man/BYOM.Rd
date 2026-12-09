@@ -129,6 +129,7 @@ costs and adaptation diagnostics. \code{fixed_frequency} gives the learned
 fraction of scheduled opportunities used by each fixed population-mean proposal.
 For hierarchical models, \code{local_hmc_frequency} gives the frozen share of
 sweeps using a local Hamiltonian proposal fitted to discarded likelihood values.
+The pilot groups these steps to match the likelihood cost of an ordinary sweep.
 \code{population_axes} gives the frozen step sizes and
 per-sweep frequencies of single-coefficient mean and scale proposals.
 \code{stage_cost$axis_calibration} records their discarded likelihood evaluations.

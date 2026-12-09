@@ -584,6 +584,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         _["evaluator_cost"] = cost_list(run.evaluator_cost),
         _["fixed_acceptance"] = movement_list(run.fixed_movement),
         _["local_hmc_frequency"] = run.local_hmc.frequency,
+        _["local_hmc_steps"] = run.local_hmc.frequency ? run.local_hmc.steps : 0,
         _["population_axes"] = List::create(_["step_size"] = axis_width,
                                             _["probability"] = axis_probability),
         _["fixed_frequency"] = fixed_frequency,

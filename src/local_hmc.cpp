@@ -206,11 +206,20 @@ Mat overrelax_covariance(RNG& rng, const Mat& current, const Mat& effects, const
 }
 void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
                      const LocalHMCTuning& guide, int cores, const std::string& stage,
-                     std::vector<KernelStats>& stats) {
-    for (int t = 0; t < int(m.terms.size()); ++t)
-        stats[t] = levels.local_hmc(state, rngs, t, guide.charts[t], stage);
-    centered_updates(m, state, rngs, cores, -.75);
-    update_covariances(m, state, rngs, 1, cores, -.75);
+                     std::vector<KernelStats>& stats, int steps) {
+    for (int j = 0; j < steps; ++j) {
+        for (size_t t = 0; t < m.terms.size(); ++t) {
+            auto step = levels.local_hmc(state, rngs, t, guide.charts[t], stage);
+            if (j == 0) stats[t] = std::move(step);
+            else {
+                stats[t].accepted += step.accepted;
+                stats[t].squared_jump += step.squared_jump;
+                stats[t].rows += step.rows;
+            }
+        }
+        centered_updates(m, state, rngs, cores, -.75);
+        update_covariances(m, state, rngs, 1, cores, -.75);
+    }
 }
 
 namespace {
@@ -388,12 +397,22 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
     std::vector<Mat> stock{local_hmc_features(m, TransportState(a))}, local_hmc{stock[0]};
     for (int i = 0; i < n; ++i) {
         regular_sweep(pilot, a, r1, levels, i);
-        local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, "local HMC calibration", stats);
         stock.push_back(local_hmc_features(m, TransportState(a)));
-        local_hmc.push_back(local_hmc_features(m, TransportState(b)));
     }
     const double regular = pilot.stage_cost.at("production").factor_rows / double(n);
-    const double alternative = pilot.stage_cost.at("local HMC calibration").factor_rows / double(n);
+    auto step = [&] {
+        local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, "local HMC calibration", stats);
+    };
+    step();
+    const double unit = pilot.stage_cost.at("local HMC calibration").factor_rows;
+    // Compare complete transitions that spend about the same number of likelihood rows.
+    run.local_hmc.steps = std::max(1L, std::lround(regular / unit));
+    for (int i = 0; i < n; ++i) {
+        for (int j = (i == 0); j < run.local_hmc.steps; ++j)
+            step();
+        local_hmc.push_back(local_hmc_features(m, TransportState(b)));
+    }
+    const double alternative = unit * run.local_hmc.steps;
     pilot.stage_cost["local HMC calibration"] += pilot.stage_cost.at("production");
     pilot.stage_cost.erase("production");
     sc.collect(pilot);

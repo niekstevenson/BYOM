@@ -245,7 +245,8 @@ coefficient vectors and their cached log likelihoods. Each trajectory uses the
 fitted force and scores its endpoint once per affected likelihood factor.
 Discarded trials choose trajectory lengths for each random level and compare
 the move with an ordinary sweep on population means, covariances and individual
-coefficients. `fit$local_hmc_frequency` reports its frozen share of retained sweeps.
+coefficients. The pilot measures how many local Hamiltonian steps cost about one ordinary sweep.
+`fit$local_hmc_steps` reports that count and `fit$local_hmc_frequency` reports the fraction of retained sweeps that use it.
 
 Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance

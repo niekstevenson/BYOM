@@ -32,7 +32,7 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
 double adapted(double old, double rate, double target, double gain) {
     return logistic(logit(std::clamp(old, 1e-12, 1 - 1e-12)) + gain * (rate - target));
 }
-void record(Movement &m, const KernelStats &s) {
+void record(Movement &m, const KernelStats &s, int steps = 1) {
     int n = s.accepted.cols();
     if (!m.accepted.size()) {
         m.accepted = Vec::Zero(n);
@@ -40,7 +40,7 @@ void record(Movement &m, const KernelStats &s) {
         m.squared_jump = Vec::Zero(n);
     }
     m.accepted += s.accepted.colwise().sum().transpose();
-    m.attempted.array() += s.accepted.rows();
+    m.attempted.array() += steps * s.accepted.rows();
     m.squared_jump += s.squared_jump.colwise().sum().transpose();
 }
 void scale_probabilities(const Model &m, SamplerRun &run, int phase_length) {
@@ -259,7 +259,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
         const int pilot = tuning.warmup_completed + tuning.adapt_completed;
         const int i = index - pilot;
         if (sweep_due(i, tuning.local_hmc.frequency)) {
-            local_hmc_sweep(m, state, rngs, levels, tuning.local_hmc, o.cores, stage, out.terms);
+            local_hmc_sweep(m, state, rngs, levels, tuning.local_hmc, o.cores, stage, out.terms,
+                            tuning.local_hmc.steps);
             out.rows = scorer.cost.factor_rows - before;
             return out;
         }
@@ -435,7 +436,8 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
                 if (methods[i][g] == 0)
                     run.term_scales[i][g] = adapted(run.term_scales[i][g], acceptance.col(g).mean(), .35, gains[g]);
         }
-        if (stage == "production") record(run.term_movement[m.terms[i].name], stats.terms[i]);
+        if (stage == "production") record(run.term_movement[m.terms[i].name], stats.terms[i],
+                                          using_hmc ? run.local_hmc.steps : 1);
         auto& transport = run.transport[i];
         if (stats.hamiltonian[i].accepted.size()) {
             const Mat& acceptance = stats.hamiltonian[i].accepted;
@@ -785,7 +787,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-28"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-29"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -808,7 +810,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if ((magic != "BYOM-native-checkpoint-28" && magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-29" && magic != "BYOM-native-checkpoint-28" && magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -830,7 +832,8 @@ SamplerRun load_checkpoint(const std::string &path) {
             throw std::runtime_error("resume this frozen ensemble checkpoint with its original BYOM version");
         archive(result.local_hmc.frequency);
     }
-    if (magic == "BYOM-native-checkpoint-28") archive(result.local_hmc);
+    if (magic == "BYOM-native-checkpoint-28") archive(result.local_hmc.charts, result.local_hmc.frequency);
+    if (magic == "BYOM-native-checkpoint-29") archive(result.local_hmc);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;

@@ -107,7 +107,8 @@ struct MapTraining {
 struct LocalHMCTuning {
     std::vector<LocalHMCTerm> charts;
     double frequency = 0;
-    template<class A> void serialize(A& a) { a(charts, frequency); }
+    int steps = 1;
+    template<class A> void serialize(A& a) { a(charts, frequency, steps); }
 };
 struct SamplerRun {
     uint64_t fingerprint=0;
