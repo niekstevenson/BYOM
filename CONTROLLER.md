@@ -302,6 +302,36 @@ initial window length remain design choices. Numeric
 bounds and Metropolis/HMC acceptance targets also remain. Learning these choices
 recursively would add another controller without current supporting evidence.
 
+## Conditional ensembles
+
+The discarded draws supply a quadratic likelihood guide for each random level.
+For an individual coefficient vector $a=m+u$, write $g=\Sigma^{-1}u$.
+For smooth likelihoods with vanishing boundary terms, integration by parts gives
+$E[\nabla\log L]=E[g]$ and
+$\operatorname{Cov}(\nabla\log L,a)=\operatorname{Cov}(g,a)-I$ under the
+joint posterior. BYOM estimates those moments
+across chains, regularizes the scatter with one prior observation and retains
+positive curvature. The guide combines with the current Gaussian prior to give
+a full conditional Gaussian reference for each coefficient block.
+
+Given the incumbent, the sampler generates three further points from an
+exchangeable Gaussian ensemble. Their weights are the exact conditional density
+divided by the reference density. A half-turn with symmetric jitter around the
+weighted index intervals preserves these probabilities. Conditional on the
+individual coefficients, a Gaussian overrelaxation updates the population
+means. An antithetic Bartlett update preserves the conditional inverse-Wishart
+law. Ordinary sweeps continue to update every block and keep their original
+schedule.
+
+At a cost review, two guides trained on equal numbers of draws covering different
+spans of adaptation are replayed at four held-out times with the same random
+numbers. Their difference in posterior-scaled squared movement informs whether
+to extend adaptation. Before sampling, a short continuation compares the
+ensemble with an already paid trajectory from the same state. The allocation
+uses between-chain uncertainty in displacement per row at several lags.
+Training for the trial ends before the comparison. A selected ensemble is
+refitted on the stored adaptation history and frozen.
+
 ## Reporting and continuation
 
 `result.mechanism_diagnostics` reports guide promotions, window boundaries,

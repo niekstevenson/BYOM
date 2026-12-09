@@ -1,3 +1,4 @@
+#include "orbit.hpp"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
 #include "population_axis.hpp"
@@ -427,5 +428,14 @@ int main() {
     next = start;
     coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), "audit");
     stationary_transition("coordinate Hamiltonian transport", m, start, next);
+    next = start;
+    OrbitTuning ensemble;
+    ensemble.charts = {std::vector<OrbitChart>(2, {Mat::Constant(1,1,1.3), Vec::Constant(1,.4)})};
+    std::vector<KernelStats> stats(1);
+    const auto rows = scorer.cost.factor_rows;
+    orbit_sweep(m,next,rngs,levels,ensemble,1,"audit",stats);
+    stationary_transition("conditional ensemble",m,start,next);
+    require(scorer.cost.factor_rows-rows == 3*start.chains()*m.factor_count(),
+            "conditional ensemble likelihood rows differ");
     std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
 }

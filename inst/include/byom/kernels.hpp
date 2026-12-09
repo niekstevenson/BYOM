@@ -19,6 +19,12 @@ Mat hw_prior_factor(RNG &rng, int dimension, double degrees, const Vec &scale);
 double hw_scale_change(const RandomTerm&, const Vec& packed, int coordinate, double delta);
 double hw_log_density(const Vec &packed, int dimension, double degrees, const Vec &scale);
 
+struct OrbitChart {
+    Mat curvature;
+    Vec linear;
+    template<class A> void serialize(A& a) { a(curvature, linear); }
+};
+
 struct KernelStats {
     Mat accepted;
     Mat squared_jump;
@@ -36,6 +42,8 @@ class LevelExecutor {
 public:
     LevelExecutor(Scorer&, int chains, int cores);
     ~LevelExecutor();
+    KernelStats orbit(State&, std::vector<RNG>&, int term, const std::vector<OrbitChart>&,
+                      const std::string& stage);
     KernelStats update(State&, std::vector<RNG>&, int term, const Vec& scales,
                        const std::vector<int>& methods, const Guide&, const Guide& independent,
                        const std::string& stage, const LevelObserver& observer = {},
@@ -44,7 +52,7 @@ public:
 
 State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs,
                  int maximum_attempts = 64);
-void update_covariances(const Model &, State &, std::vector<RNG> &, int scans = 1, int cores = 1);
+void update_covariances(const Model &, State &, std::vector<RNG> &, int scans = 1, int cores = 1, double correlation = 0);
 KernelStats fixed_update(const Model &, Scorer &, State &, std::vector<RNG> &, int block,
                          double scale, const FixedGuide &, const std::string &stage,
                          const LocalTransport* transport = nullptr);
@@ -52,7 +60,7 @@ KernelStats collapsed_update(const Model &, Scorer &, State &, std::vector<RNG> 
                              const Vec &scales, const std::vector<int> &methods,
                              const Guide &, const Guide &independent, const std::string &stage,
                              const LevelObserver &observer = {}, const LocalTransport* transport = nullptr);
-void centered_updates(const Model &, State &, std::vector<RNG> &, int cores = 1);
+void centered_updates(const Model &, State &, std::vector<RNG> &, int cores = 1, double correlation = 0);
 void invariant_updates(const Model &, State &, std::vector<RNG> &, int cores = 1);
 void gibbs_sweeps(const Model &, State &, std::vector<RNG> &, int scans,
                   bool include_invariant, int cores = 1);

@@ -2,6 +2,7 @@
 #include "byom/kernels.hpp"
 #include "byom/guides.hpp"
 #include "scatter.hpp"
+#include "orbit.hpp"
 #include "proposal_tape.hpp"
 #include <byom/local_transport.hpp>
 #include <cmath>
@@ -280,7 +281,7 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
     return out;
 }
 
-void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs, int scans, int cores) {
+void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs, int scans, int cores, double correlation) {
     for (const auto &t : model.terms)
         parallel_for(cores, state.chains(), [&](int c) {
             Mat L = unpack_covariance(state.covariance.row(c)
@@ -290,7 +291,8 @@ void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs
             Mat u = term_values(state, t, c);
             for (int s = 0; s < scans; ++s) {
                 Vec aux = hw_auxiliary(rngs[c], L, t.df, t.scale);
-                L = hw_conditional_factor(rngs[c], u, aux, t.df);
+                L = correlation ? overrelax_covariance(rngs[c], L, u, aux, t.df, correlation)
+                                : hw_conditional_factor(rngs[c], u, aux, t.df);
             }
             state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
                 pack_covariance(L).transpose();
@@ -906,6 +908,36 @@ struct LevelExecutor::Impl {
 LevelExecutor::LevelExecutor(Scorer& scorer, int chains, int cores)
     : impl(new Impl(scorer, chains, cores)) {}
 LevelExecutor::~LevelExecutor() = default;
+KernelStats LevelExecutor::orbit(State& state, std::vector<RNG>& rngs, int term,
+                                const std::vector<OrbitChart>& charts, const std::string& stage) {
+    auto& work = *impl;
+    const auto& model = work.shared.model;
+    const auto& t = model.terms[term];
+    const int C = state.chains(), G = t.levels();
+    const auto before = work.shared.cost.factor_rows;
+    std::vector<Mat> precision_by_chain;
+    for (int c = 0; c < C; ++c) {
+        precision_by_chain.push_back(precision(unpack_covariance(state.covariance.row(c)
+            .segment(t.covariance_offset, t.covariance_dimension()).transpose(), t.dimension())));
+        for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
+    }
+    KernelStats stats;
+    stats.accepted = stats.squared_jump = Mat::Zero(C, G);
+    std::atomic<int> next{0};
+    try {
+        parallel_for(work.cores, work.cores, [&](int w) {
+            for (int j = next++; j < G; j = next++) {
+                const int g = work.order[term][j];
+                for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
+                orbit_level(model, *work.workers[w], state, work.rngs[g], term, g, charts[g],
+                            precision_by_chain, stats, stage);
+            }
+        });
+    } catch (...) { work.collect(); throw; }
+    work.collect();
+    stats.rows = work.shared.cost.factor_rows - before;
+    return stats;
+}
 KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term,
                                   const Vec& scales, const std::vector<int>& methods,
                                   const Guide& guide, const Guide& independent,
@@ -1029,7 +1061,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
     return stats;
 }
 
-void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, int cores) {
+void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, int cores, double correlation) {
     for (const auto &a : model.associations) {
         const auto &b = model.fixed[a.fixed];
         const auto &t = model.terms[a.term];
@@ -1060,7 +1092,8 @@ void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, 
                     .triangularView<Eigen::Lower>().solve(Vec(observation - H * mean));
                 factor = root.bottomRightCorner(p, p);
             }
-            const Vec draw = mean + factor * k_normal(rngs[c], p);
+            const Vec draw = mean + correlation * (beta - mean) +
+                std::sqrt(1 - correlation * correlation) * (factor * k_normal(rngs[c], p));
             state.fixed.row(c).segment(b.offset, p) = draw.transpose();
             for (int g = 0; g < G; ++g)
                 effects.row(g) = alpha.row(g) - (a.map(g) * draw).transpose();

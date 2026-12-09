@@ -241,6 +241,13 @@ Recomputing a reference from the held hierarchy and other coefficients is part
 of this fixed conditional kernel. Fixed-only models fit maps to their coefficient
 blocks. Models with random effects require at least eight warmup sweeps.
 
+When chains still disagree, BYOM can also fit a Gaussian guide for each random
+level. It tests a four-point conditional ensemble against a discarded stretch
+of the existing sampler, starting both at the same state. The test measures
+movement of population means, covariances and individual coefficients per
+likelihood row. `fit$orbit_frequency` gives the fraction of retained sweeps
+allocated to the ensemble. All three candidates for a level are scored together.
+
 Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance
 step corrects the true likelihood change by subtracting the guide change.

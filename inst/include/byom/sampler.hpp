@@ -100,10 +100,15 @@ struct MapTraining {
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
     void record(const State&, int);
-    bool review(const Model&, Guide&, int completed, double rhat, double cost, int cores);
+    bool review(Scorer&, Guide&, int completed, double rhat, double cost, int cores);
     Vec refit(const Model&, QuadraticGuide&, int cores) const;
     Vec population_gain() const;
     template<class A> void serialize(A& a){a(stride,states,logs,reviews);}
+};
+struct OrbitTuning {
+    std::vector<std::vector<OrbitChart>> charts;
+    double frequency = 0;
+    template<class A> void serialize(A& a) { a(charts, frequency); }
 };
 struct SamplerRun {
     uint64_t fingerprint=0;
@@ -126,6 +131,7 @@ struct SamplerRun {
     AxisTuning axes;
     DirectionalMove directional;
     MapTraining training;
+    OrbitTuning orbit;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;

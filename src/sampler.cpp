@@ -4,6 +4,7 @@
 #include "proposal_tape.hpp"
 #include "population_axis.hpp"
 #include "directional.hpp"
+#include "orbit.hpp"
 #include <filesystem>
 #include <fstream>
 #include <tbb/global_control.h>
@@ -256,6 +257,21 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     if (stage != "adaptation")
         for (const auto& t : m.terms) out.level_rows.emplace_back(t.levels(), 0);
     const auto before = scorer.cost.factor_rows;
+    if (stage == "production" && tuning.orbit.frequency > 0) {
+        const int pilot = tuning.warmup_completed + tuning.adapt_completed;
+        const int i = index - pilot;
+        if (sweep_due(i, tuning.orbit.frequency)) {
+            orbit_sweep(m, state, rngs, levels, tuning.orbit, o.cores, stage, out.terms);
+            for (int t = 0; t < int(m.terms.size()); ++t)
+                for (int g = 0; g < m.terms[t].levels(); ++g)
+                    for (const auto& b : m.terms[t].local_blocks)
+                        out.level_rows[t][g] += 3 * state.chains() * b.level_factors[g].size();
+            out.rows = scorer.cost.factor_rows - before;
+            return out;
+        }
+        // Advance the original schedule once per full sweep, including infrequent transports.
+        index -= int(std::floor(i * tuning.orbit.frequency));
+    }
     centered_updates(m, state, rngs, o.cores);
     std::vector<Mat> population_before;
     if (stage != "production") {
@@ -397,7 +413,10 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
     for (size_t i = 0; i < m.terms.size(); ++i) {
         const Mat& acceptance = stats.terms[i].accepted;
         auto& allocation = run.sweep_allocation[i];
-        const int method = allocation.collapse(index);
+        const int retained = index - run.warmup_completed - run.adapt_completed;
+        const bool orbital = stage == "production" && sweep_due(retained, run.orbit.frequency);
+        const int method = allocation.collapse(stage == "production"
+            ? index - int(std::floor(retained * run.orbit.frequency)) : index);
         if (adapt) {
             if (!allocation.jump.size()) {
                 allocation.jump = Mat::Zero(stats.local_jump[i].size(), 2);
@@ -407,7 +426,7 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
             allocation.rows[method] += stats.terms[i].rows;
             ++allocation.sweeps[method];
         } else {
-            ++allocation.production[method];
+            if (!orbital) ++allocation.production[method];
             allocation.batch_attempted += stats.terms[i].batch_attempted;
             allocation.batch_accepted += stats.terms[i].batch_accepted;
         }
@@ -760,7 +779,7 @@ struct ChainExecutor {
 void save_checkpoint(const std::string &path, const SamplerRun &run) {
     std::ostringstream memory(std::ios::binary);
     Writer archive(memory);
-    archive(run, run.directional, run.training);
+    archive(run, run.directional, run.training, run.orbit);
     std::string payload = memory.str();
     std::filesystem::path destination(path);
     if (destination.has_parent_path())
@@ -770,7 +789,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-22"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-23"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -793,7 +812,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if ((magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-23" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -806,7 +825,8 @@ SamplerRun load_checkpoint(const std::string &path) {
     SamplerRun result;
     archive(result);
     if (magic != "BYOM-native-checkpoint-20") archive(result.directional);
-    if (magic == "BYOM-native-checkpoint-22") archive(result.training);
+    if (magic == "BYOM-native-checkpoint-22" || magic == "BYOM-native-checkpoint-23") archive(result.training);
+    if (magic == "BYOM-native-checkpoint-23") archive(result.orbit);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;
@@ -1094,7 +1114,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                         const auto checked = o.resume ? scorer.stage_cost["resume"].factor_rows : 0;
                         const double total = scorer.cost.factor_rows - checked + rows * o.iterations / run.adapt_completed;
                         const double cost = total > 0 ? std::log1p(.5 * rows / total) : 0;
-                        refitted = run.training.review(m, run.guidance.guide, run.adapt_completed,
+                        refitted = run.training.review(scorer, run.guidance.guide, run.adapt_completed,
                                                        phase.history.back()[1], cost, o.cores);
                         phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
                         phase.stopped = !refitted && run.adapt_completed < o.adapt;
@@ -1117,8 +1137,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     refresh_adapt_guides();
                 }
                 scale_probabilities(m, run, run.adapt_completed);
-                run.training.states.clear();
-                run.training.logs.clear();
+
                 for (size_t t = 0; t < m.terms.size(); ++t)
                     std::fill(run.local.terms[t].methods.begin(), run.local.terms[t].methods.end(), m.terms[t].local_dimension());
             } else {
@@ -1136,6 +1155,9 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             }
             axes = population_axes(m);
             calibrate_population_axes(m, scorer, run, axes, location);
+            calibrate_orbits(m, scorer, run, o);
+            run.training.states.clear();
+            run.training.logs.clear();
             if (executor) executor->finish_learning();
             run.guidance.finish();
             run.transport_history.clear();

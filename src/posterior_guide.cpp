@@ -1,5 +1,6 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
+#include "orbit.hpp"
 
 namespace byom {
 void MapTraining::record(const State &state, int sweep) {
@@ -159,8 +160,9 @@ Vec MapTraining::population_gain() const {
     }
     return gain / std::max(1, families);
 }
-bool MapTraining::review(const Model &model, Guide &guide, int iteration, double rhat, double cost,
+bool MapTraining::review(Scorer &scorer, Guide &guide, int iteration, double rhat, double cost,
                          int cores) {
+    const Model &model = scorer.model;
     auto upper = [](const Vec &blocks) {
         const double n = blocks.size(), mean = blocks.mean();
         return mean + std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
@@ -172,6 +174,8 @@ bool MapTraining::review(const Model &model, Guide &guide, int iteration, double
         if (!model.terms.empty())
             local = upper(refit(model, trial, cores));
         population = upper(population_gain());
+        if (!model.terms.empty() && std::max(local, population) <= cost)
+            local = std::max(local, upper(orbit_training_gain(scorer, *this, cores)));
         refitted = std::max(local, population) > cost;
         if (refitted)
             guide.components[0] = std::move(trial);
