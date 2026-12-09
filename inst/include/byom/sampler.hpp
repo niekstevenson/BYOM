@@ -106,7 +106,7 @@ struct MapTraining {
     template<class A> void serialize(A& a){a(stride,states,logs,reviews);}
 };
 struct OrbitTuning {
-    std::vector<std::vector<OrbitChart>> charts;
+    std::vector<OrbitTerm> charts;
     double frequency = 0;
     template<class A> void serialize(A& a) { a(charts, frequency); }
 };

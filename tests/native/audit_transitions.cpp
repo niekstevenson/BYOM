@@ -211,9 +211,15 @@ void directional_stationarity() {
         return v.array().atan().matrix().eval();
     };
     auto rng = make_rngs(31277, 1);
-    for (bool row : {false, true}) {
-        r.mean_frequency = !row;
-        r.row_frequency = row;
+    OrbitTuning ensemble;
+    const OrbitChart chart{(Mat(2, 2) << 1.3, .4, .4, 1.).finished(), (Vec(2) << .4, -.1).finished(),
+                           (Vec(2) << -.2, .5).finished()};
+    ensemble.charts = {{(Mat(2, 2) << .8, -.2, -.2, 1.3).finished(), {chart, chart}}};
+    LevelExecutor levels(sc, 1, 1);
+    std::vector<KernelStats> stats(1);
+    for (const std::string method : {"directional mean", "directional covariance", "conditional ensemble"}) {
+        r.mean_frequency = method == "directional mean";
+        r.row_frequency = method == "directional covariance";
         Vec sum = Vec::Zero(9), ss = sum;
         int n = 0, moved = 0;
         for (int i = 0; n < 8000; ++i) {
@@ -224,7 +230,10 @@ void directional_stationarity() {
                 s.loglik.col(f) = l.evaluate(f, s.predictors[f]);
             if (std::log(uniform(rng[0])) > s.loglik.sum()) continue;
             const Vec before = features(s);
-            directional_update(m, sc, s, rng, r, 0, "production");
+            if (method == "conditional ensemble")
+                orbit_sweep(m, s, rng, levels, ensemble, 1, "audit", stats);
+            else
+                directional_update(m, sc, s, rng, r, 0, "production");
             const Vec delta = features(s) - before;
             sum += delta;
             ss += delta.cwiseProduct(delta);
@@ -242,8 +251,9 @@ void directional_stationarity() {
             if (ss[j] > 0)
                 worst =
                     std::max(worst, std::abs(sum[j]) / std::sqrt((n * ss[j] - sum[j] * sum[j]) / (n - 1)));
-        require(moved > 0 && moved < n && worst < 5, "directional posterior stationarity");
-        std::cout << (row ? "directional covariance " : "directional mean ") << worst << " SE\n";
+        require(moved > 0 && (method == "conditional ensemble" || moved < n) && worst < 5,
+                "mixed-design posterior stationarity");
+        std::cout << method << " " << worst << " SE\n";
     }
 }
 
@@ -430,7 +440,7 @@ int main() {
     stationary_transition("coordinate Hamiltonian transport", m, start, next);
     next = start;
     OrbitTuning ensemble;
-    ensemble.charts = {std::vector<OrbitChart>(2, {Mat::Constant(1,1,1.3), Vec::Constant(1,.4)})};
+    ensemble.charts = {{Mat::Constant(1,1,.6), std::vector<OrbitChart>(2, {Mat::Constant(1,1,1.3), Vec::Constant(1,.4), Vec::Constant(1,-.2)})}};
     std::vector<KernelStats> stats(1);
     const auto rows = scorer.cost.factor_rows;
     orbit_sweep(m,next,rngs,levels,ensemble,1,"audit",stats);

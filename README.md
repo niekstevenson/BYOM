@@ -242,8 +242,8 @@ of this fixed conditional kernel. Fixed-only models fit maps to their coefficien
 blocks. Models with random effects require at least eight warmup sweeps.
 
 When chains still disagree, BYOM can also fit a Gaussian guide for each random
-level. It tests a four-point conditional ensemble against a discarded stretch
-of the existing sampler, starting both at the same state. The test measures
+level. From the final adaptation state it runs two short, discarded continuations
+for each chain, one with the four-point ensemble and one with the ordinary sampler. The test measures
 movement of population means, covariances and individual coefficients per
 likelihood row. `fit$orbit_frequency` gives the fraction of retained sweeps
 allocated to the ensemble. All three candidates for a level are scored together.

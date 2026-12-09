@@ -21,8 +21,13 @@ double hw_log_density(const Vec &packed, int dimension, double degrees, const Ve
 
 struct OrbitChart {
     Mat curvature;
-    Vec linear;
-    template<class A> void serialize(A& a) { a(curvature, linear); }
+    Vec linear, prior_linear;
+    template<class A> void serialize(A& a) { a(curvature, linear, prior_linear); }
+};
+struct OrbitTerm {
+    Mat prior_precision;
+    std::vector<OrbitChart> levels;
+    template<class A> void serialize(A& a) { a(prior_precision, levels); }
 };
 
 struct KernelStats {
@@ -42,7 +47,7 @@ class LevelExecutor {
 public:
     LevelExecutor(Scorer&, int chains, int cores);
     ~LevelExecutor();
-    KernelStats orbit(State&, std::vector<RNG>&, int term, const std::vector<OrbitChart>&,
+    KernelStats orbit(State&, std::vector<RNG>&, int term, const OrbitTerm&,
                       const std::string& stage);
     KernelStats update(State&, std::vector<RNG>&, int term, const Vec& scales,
                        const std::vector<int>& methods, const Guide&, const Guide& independent,

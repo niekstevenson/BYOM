@@ -23,7 +23,9 @@ OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history
     for (int term = 0; term < int(m.terms.size()); ++term) {
         const auto& t = m.terms[term];
         const int d = t.dimension();
-        result.charts.emplace_back(t.levels());
+        auto& ref = result.charts.emplace_back();
+        ref.levels.resize(t.levels());
+        ref.prior_precision = Mat::Zero(d, d);
         std::vector<Mat> prior(N);
         Mat regularizer = Mat::Zero(d, d);
         for (int i = 0; i < N; ++i) {
@@ -33,26 +35,32 @@ OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history
                                                 .transpose(),
                                             d);
             prior[i] = precision(L);
+            ref.prior_precision += prior[i] / N;
             regularizer.noalias() += L * L.transpose();
         }
         parallel_for(cores, t.levels(), [&](int g) {
             Mat x(N, d), score(N, d);
+            auto& q = ref.levels[g];
+            q.prior_linear = Vec::Zero(d);
             for (int i = 0; i < int(history.size()); ++i) {
                 const auto u = history[i].effects.middleCols(t.effect_offset + g * d, d);
-                x.middleRows(i * C, C) = u + population_offset(m, history[i].fixed, term, g);
-                for (int c = 0; c < C; ++c)
+                const Mat offset = population_offset(m, history[i].fixed, term, g);
+                x.middleRows(i * C, C) = u + offset;
+                for (int c = 0; c < C; ++c) {
                     score.row(i * C + c).noalias() = u.row(c) * prior[i * C + c];
+                    q.prior_linear.noalias() += prior[i * C + c] * offset.row(c).transpose() / N;
+                }
             }
             const Vec center = x.colwise().mean(), gradient = score.colwise().mean();
             x.rowwise() -= center.transpose();
-            // Integration by parts gives E[likelihood score] and its linear projection.
-            // One prior observation regularizes directions absent from a short pilot.
+            // Integration by parts gives E[likelihood score] and its linear
+            // projection. One prior observation regularizes directions absent from a
+            // short pilot.
             const Mat L = cholesky((x.transpose() * x + regularizer / N) / (N + 1.));
             const Mat inv = L.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
             const Mat cross = (score.rowwise() - gradient.transpose()).transpose() * x / N;
             Eigen::SelfAdjointEigenSolver<Mat> eig(
                 symmetric(Mat::Identity(d, d) - L.transpose() * cross * inv.transpose()));
-            auto& q = result.charts[term][g];
             const Mat root =
                 eig.eigenvalues().cwiseMax(0).cwiseSqrt().asDiagonal() * eig.eigenvectors().transpose() * inv;
             q.curvature = root.transpose() * root;
@@ -63,25 +71,30 @@ OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history
 }
 
 void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs, int term, int g,
-                 const OrbitChart& q, const std::vector<Mat>& prior, KernelStats& stats,
+                 const OrbitTerm& ref, const std::vector<Mat>& prior, KernelStats& stats,
                  const std::string& stage) {
     const auto& t = m.terms[term];
     const int C = state.chains(), d = t.dimension();
+    const auto& q = ref.levels[g];
     auto effects = state.effects.middleCols(t.effect_offset + g * d, d);
     const Mat offset = population_offset(m, state.fixed, term, g);
     for (const auto& block : t.local_blocks) {
         const int p = block.dimension();
         const auto& factors = block.level_factors[g];
         const auto& design = block.design.empty() ? t.design : block.design;
-        Mat H(p, p);
+        Mat H(p, p), reference_precision(p, p);
         for (int j = 0; j < p; ++j)
-            for (int k = 0; k < p; ++k)
+            for (int k = 0; k < p; ++k) {
                 H(j, k) = q.curvature(block.columns[j], block.columns[k]);
-        Mat deltas(3 * C, p), weights = Mat::Zero(C, 4);
+                reference_precision(j, k) = ref.prior_precision(block.columns[j], block.columns[k]);
+            }
+        Mat deltas(3 * C, p), weights = Mat::Zero(C, 4), order_score = weights;
         for (int c = 0; c < C; ++c) {
             const Vec u = effects.row(c).transpose(), a = u + offset.row(c).transpose();
             const Vec slope = q.linear - q.curvature * a;
-            const Vec gradient = slope - prior[c] * u;
+            const Vec prior_score = prior[c] * u;
+            const Vec gradient = slope - prior_score;
+            const Vec tilt = ref.prior_precision * a - q.prior_linear - prior_score;
             Mat P(p, p);
             Vec v(p);
             for (int j = 0; j < p; ++j) {
@@ -91,8 +104,9 @@ void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>&
                     P(j, k) = prior[c](col, block.columns[k]);
             }
             Eigen::LLT<Mat> root(P + H);
-            // Draw the other three points conditional on the incumbent of an exchangeable quartet.
-            // Their residuals about a shared random center sum to zero.
+            // Draw the other three points conditional on the incumbent of an
+            // exchangeable quartet. Their residuals about a shared random center sum
+            // to zero.
             const double eta = .25 * uniform(rngs[c]);
             const Vec anchor = (1 - eta) * root.solve(v) +
                                std::sqrt(eta * (1 - eta)) * root.matrixU().solve(normal_vector(rngs[c], p));
@@ -105,9 +119,12 @@ void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>&
             delta = std::sqrt((1 - eta) * 4 / 3.) * root.matrixU().solve(noise).transpose();
             delta.rowwise() += (4. / 3. * anchor).transpose();
             for (int k = 0; k < 3; ++k) {
-                double linear = 0;
-                for (int j = 0; j < p; ++j)
+                double linear = 0, prior_tilt = 0;
+                for (int j = 0; j < p; ++j) {
                     linear += delta(k, j) * slope[block.columns[j]];
+                    prior_tilt += delta(k, j) * tilt[block.columns[j]];
+                }
+                order_score(c, k + 1) = prior_tilt + .5 * (delta.row(k) * (reference_precision - P)).dot(delta.row(k));
                 weights(c, k + 1) = .5 * (delta.row(k) * H).dot(delta.row(k)) - linear;
             }
         }
@@ -125,11 +142,31 @@ void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>&
         }
         for (int c = 0; c < C; ++c) {
             const Vec mass = (weights.row(c).array() - logsumexp(weights.row(c).transpose())).exp();
-            // Shift a uniform point on the incumbent arc by half a turn around the weighted orbit.
-            double phase = std::fmod(mass[0] * uniform(rngs[c]) + .5 + .25 * (uniform(rngs[c]) - .5), 1.);
-            int k = 0;
-            while (k < 3 && (phase -= mass[k]) > 0)
-                ++k;
+            // Shift a uniform point on the incumbent arc by half a turn around the
+            // weighted orbit. The log prior ratio orders the points in a direction
+            // that distinguishes this population state from the populations visited
+            // during adaptation.
+            std::array<int, 4> order{0, 1, 2, 3};
+            std::sort(order.begin(), order.end(),
+                      [&](int a, int b) { return order_score(c, a) < order_score(c, b); });
+            for (int first = 0, last; first < 4; first = last) {
+                last = first + 1;
+                while (last < 4 && order_score(c, order[first]) == order_score(c, order[last]))
+                    ++last;
+                if (last > first + 1)
+                    std::shuffle(order.begin() + first, order.begin() + last, rngs[c]);
+            }
+            double phase = mass[0] * uniform(rngs[c]) + .5 + .25 * (uniform(rngs[c]) - .5);
+            for (int j : order) {
+                if (!j)
+                    break;
+                phase += mass[j];
+            }
+            phase = std::fmod(phase, 1.);
+            int j = 0;
+            while (j < 3 && (phase -= mass[order[j]]) > 0)
+                ++j;
+            const int k = order[j];
             if (!k)
                 continue;
             const int row = 3 * c + k - 1;
@@ -219,8 +256,9 @@ Mat orbit_features(const Model& m, const TransportState& state) {
 }
 } // namespace
 
-// Replay both charts on the same held-out states and random numbers. Equal training
-// counts isolate the benefit of covering a longer part of the discarded trajectory.
+// Replay both charts on the same held-out states and random numbers. Equal
+// training counts isolate the benefit of covering a longer part of the
+// discarded trajectory.
 Vec orbit_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
     const auto& m = scorer.model;
     const auto& history = bank.states;
@@ -261,65 +299,56 @@ Vec orbit_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
             return .5 *
                    ((s.effects - h.effects).array().square().rowwise() / scale.transpose().array()).mean();
         };
-        // One independent posterior jump has expected standardized half-squared length one.
+        // One independent posterior jump has expected standardized half-squared
+        // length one.
         gain[k] = std::log1p(movement(current)) - std::log1p(movement(old));
     }
     return gain;
 }
 
-// Compare a frozen orbit against the already paid final adaptation trajectory from a common state.
-// Long-lag displacements detect directions whose one-step jump is quickly reversed.
-void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
+// Both fitted kernels start from the final discarded state. A separate random
+// stream keeps the choice independent of future production innovations.
+void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
+                      const FrozenSweep& regular_sweep) {
     if (m.terms.empty() || run.adapt_learning.stable_windows >= 2 || run.training.reviews.empty())
         return;
     const Vec& review = run.training.reviews.back();
     if (std::log(std::max(1., review[1])) <= review[4])
         return;
-    const auto& history = run.transport_history;
-    const int n = std::min({int(std::sqrt(o.iterations)), int(history.size()) - 1, run.adapt_completed});
-    if (n < 2)
-        return;
-    const int first = history.size() - n - 1, C = run.state.chains();
     const auto& bank = run.training.states;
-    const int trained = std::min(int(bank.size()), (run.adapt_completed - n) / run.training.stride);
-    if (trained < 2)
+    const int n = std::min(int(std::sqrt(o.iterations)), run.adapt_completed), C = run.state.chains();
+    if (n < 2 || bank.size() < 2)
         return;
-    run.orbit = fit_orbits(m, {bank.begin(), bank.begin() + trained}, o.cores);
-    const auto& start = history[first];
-    State test;
-    test.fixed = start.fixed;
-    test.covariance = start.covariance;
-    test.effects = start.effects;
-    test.predictors = m.predictors(test.fixed, test.effects);
-    const auto before = sc.cost.factor_rows;
-    const int sweep = run.adapt_completed - n;
-    if (sweep > 0 && sweep % run.training.stride == 0 &&
-        sweep / run.training.stride <= int(run.training.logs.size()))
-        test.loglik = run.training.logs[sweep / run.training.stride - 1];
-    else
-        test.loglik = sc.panel(test.predictors, "orbit reference", "orbit calibration");
-    LevelExecutor levels(sc, C, o.cores);
-    auto rngs = run.rngs;
+    run.orbit = fit_orbits(m, bank, o.cores);
+    Scorer pilot(m, sc.evaluators, o.cores);
+    LevelExecutor levels(pilot, C, o.cores);
+    State a = run.state, b = a;
+    auto r1 = make_rngs(o.seed ^ 0xb34599c7ULL, C), r2 = r1;
     std::vector<KernelStats> stats(m.terms.size());
-    std::vector<Mat> stock{orbit_features(m, start)}, orbit{stock[0]};
-    for (int i = 1; i <= n; ++i) {
-        orbit_sweep(m, test, rngs, levels, run.orbit, o.cores, "orbit calibration", stats);
-        stock.push_back(orbit_features(m, history[first + i]));
-        orbit.push_back(orbit_features(m, TransportState(test)));
+    std::vector<Mat> stock{orbit_features(m, TransportState(a))}, orbit{stock[0]};
+    for (int i = 0; i < n; ++i) {
+        regular_sweep(pilot, a, r1, levels, i);
+        orbit_sweep(m, b, r2, levels, run.orbit, o.cores, "orbit calibration", stats);
+        stock.push_back(orbit_features(m, TransportState(a)));
+        orbit.push_back(orbit_features(m, TransportState(b)));
     }
-    const double regular = sc.stage_cost.at("adaptation").factor_rows / double(run.adapt_completed);
-    const double alternative = (sc.cost.factor_rows - before) / double(n);
+    const double regular = pilot.stage_cost.at("production").factor_rows / double(n);
+    const double alternative = pilot.stage_cost.at("orbit calibration").factor_rows / double(n);
+    pilot.stage_cost["orbit calibration"] += pilot.stage_cost.at("production");
+    pilot.stage_cost.erase("production");
+    sc.collect(pilot);
     const double upstream = double(sc.cost.factor_rows) / o.iterations;
     const int width = stock.front().cols();
-    Mat chain_mean = Mat::Zero(C, width);
-    Vec scale = Vec::Zero(width);
-    for (const Mat& x : stock)
-        chain_mean += x;
-    chain_mean /= n + 1.;
-    const Vec mean = chain_mean.colwise().mean();
-    for (const Mat& x : stock)
-        scale += (x.rowwise() - mean.transpose()).colwise().squaredNorm();
-    scale /= C * (n + 1.);
+    Vec mean = Vec::Zero(width), scale = mean;
+    int count = 0;
+    for (const auto& h : bank) {
+        const Mat x = orbit_features(m, h);
+        const Vec block = x.colwise().mean(), delta = block - mean;
+        scale += (x.rowwise() - block.transpose()).colwise().squaredNorm().transpose()
+              + (double(C) * count / (count + 1)) * delta.cwiseProduct(delta);
+        mean += delta / (++count);
+    }
+    scale /= C * count - 1.;
     Mat jump[2] = {Mat::Zero(C, width), Mat::Zero(C, width)};
     for (int lag = 1; lag <= n / 2; lag *= 2) {
         for (int i = lag; i <= n; ++i) {
@@ -330,12 +359,10 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
     const Vec prior = (jump[0] + jump[1]).colwise().mean().transpose() * .5 + scale / std::sqrt(n);
     for (Mat& j : jump)
         j.rowwise() += (prior / n).transpose();
-    const auto& checks = run.adapt_learning.history;
-    if (checks.empty())
-        return;
-    const double r = std::max(1., checks.back()[1]), limit = 1 - std::max(1. / n, 1 / (r * r));
-    // Compare the slow-coordinate cost of mixtures, pairing all alternatives within chain.
-    // Choose the least change supported by one standard error across independent chains.
+    const double r = std::max(1., review[1]), limit = 1 - std::max(1. / n, 1 / (r * r));
+    // Compare the slow-coordinate cost of mixtures, pairing all alternatives
+    // within chain. Choose the least change supported by one standard error
+    // across independent chains.
     int trials = std::max(2, int(std::sqrt(n)));
     Mat loss = Mat::Zero(C, trials + 1);
     for (int k = 0; k <= trials; ++k) {
@@ -364,9 +391,7 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
             break;
         }
     }
-    if (run.orbit.frequency)
-        run.orbit.charts = fit_orbits(m, bank, o.cores).charts;
-    else
+    if (!run.orbit.frequency)
         run.orbit.charts.clear();
 }
 } // namespace byom

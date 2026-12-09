@@ -909,7 +909,7 @@ LevelExecutor::LevelExecutor(Scorer& scorer, int chains, int cores)
     : impl(new Impl(scorer, chains, cores)) {}
 LevelExecutor::~LevelExecutor() = default;
 KernelStats LevelExecutor::orbit(State& state, std::vector<RNG>& rngs, int term,
-                                const std::vector<OrbitChart>& charts, const std::string& stage) {
+                                const OrbitTerm& charts, const std::string& stage) {
     auto& work = *impl;
     const auto& model = work.shared.model;
     const auto& t = model.terms[term];
@@ -929,7 +929,7 @@ KernelStats LevelExecutor::orbit(State& state, std::vector<RNG>& rngs, int term,
             for (int j = next++; j < G; j = next++) {
                 const int g = work.order[term][j];
                 for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
-                orbit_level(model, *work.workers[w], state, work.rngs[g], term, g, charts[g],
+                orbit_level(model, *work.workers[w], state, work.rngs[g], term, g, charts,
                             precision_by_chain, stats, stage);
             }
         });

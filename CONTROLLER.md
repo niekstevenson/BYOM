@@ -316,7 +316,9 @@ a full conditional Gaussian reference for each coefficient block.
 
 Given the incumbent, the sampler generates three further points from an
 exchangeable Gaussian ensemble. Their weights are the exact conditional density
-divided by the reference density. A half-turn with symmetric jitter around the
+divided by the reference density. The points are ordered by the log ratio of
+the current Gaussian prior to the reference prior estimated during adaptation.
+A half-turn with symmetric jitter around the
 weighted index intervals preserves these probabilities. Conditional on the
 individual coefficients, a Gaussian overrelaxation updates the population
 means. An antithetic Bartlett update preserves the conditional inverse-Wishart
@@ -326,11 +328,10 @@ schedule.
 At a cost review, two guides trained on equal numbers of draws covering different
 spans of adaptation are replayed at four held-out times with the same random
 numbers. Their difference in posterior-scaled squared movement informs whether
-to extend adaptation. Before sampling, a short continuation compares the
-ensemble with an already paid trajectory from the same state. The allocation
-uses between-chain uncertainty in displacement per row at several lags.
-Training for the trial ends before the comparison. A selected ensemble is
-refitted on the stored adaptation history and frozen.
+to extend adaptation. After fitting both kernels on the discarded history, short paired
+continuations from each chain’s terminal state compare movement per row at
+several lags. Both trajectories are discarded and charged to calibration. The
+chosen frequency and proposal parameters stay fixed throughout sampling.
 
 ## Reporting and continuation
 
