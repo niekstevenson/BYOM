@@ -400,8 +400,11 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
         stock.push_back(local_hmc_features(m, TransportState(a)));
     }
     const double regular = pilot.stage_cost.at("production").factor_rows / double(n);
+    MapTraining pilot_states;
+    int pilot_sweep = 0;
     auto step = [&] {
         local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, "local HMC calibration", stats);
+        pilot_states.record(b, ++pilot_sweep, int(bank.size()));
     };
     step();
     const double unit = pilot.stage_cost.at("local HMC calibration").factor_rows;
@@ -470,7 +473,18 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
             break;
         }
     }
-    if (!run.local_hmc.frequency)
+    if (!run.local_hmc.frequency) {
         run.local_hmc.charts.clear();
+        return;
+    }
+    // The pilot reached later population states and paid for their site likelihoods.
+    // Include them in the final force while preserving the calibrated durations.
+    for (auto& h : pilot_states.states) run.training.states.push_back(std::move(h));
+    for (auto& l : pilot_states.logs) run.training.logs.push_back(std::move(l));
+    auto updated = fit_local_hmc(m, run.training, bank.size(), o.cores);
+    for (size_t t = 0; t < updated.charts.size(); ++t)
+        for (size_t g = 0; g < updated.charts[t].levels.size(); ++g)
+            updated.charts[t].levels[g].duration_cdf = run.local_hmc.charts[t].levels[g].duration_cdf;
+    run.local_hmc.charts = std::move(updated.charts);
 }
 } // namespace byom

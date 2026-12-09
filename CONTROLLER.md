@@ -330,8 +330,10 @@ weighted by its Metropolis acceptance probability. The mixture weights maximize
 average log movement across coordinates and pilot contexts, with one uniform
 pseudo-observation. Two short discarded trajectories then compare ordinary and
 Hamiltonian sweeps on changes in population means, covariances and individual
-coefficients at several lags. The final allocation uses their measured likelihood
-costs and stays fixed along with all fitted forces and duration weights.
+coefficients at several lags, at approximately equal likelihood cost. If the
+Hamiltonian move is selected, its discarded pilot states and cached likelihoods
+join the original training data for one final force fit. This needs no further
+likelihood calls. Sampling freezes the forces, durations and allocation.
 
 ## Reporting and continuation
 
