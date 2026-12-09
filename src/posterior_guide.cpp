@@ -88,23 +88,26 @@ Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
         const QuadraticGuide base{{center}, {gradient - precision * (center - anchor)}, {precision}};
         auto q = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, train, chains));
         const auto held = long_pairs(x, y, train, n - train, chains);
-        const auto shorter = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, train / 2, chains));
+        const int half = train / 2;
+        const auto early = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, half, chains));
+        const auto recent = fit_quadratic_pairs(base, 0, long_pairs(x, y, train - half, half, chains));
         Vec residual(held.size());
-        Mat change(held.size(), 2);
+        Mat change(held.size(), 3);
         for (int i = 0; i < int(held.size()); ++i) {
             const auto& pair = held[i];
             const double old = base.difference(0, pair.old_value, pair.new_value);
             residual[i] = pair.new_log - pair.old_log - old;
-            change(i, 0) = shorter.difference(0, pair.old_value, pair.new_value) - old;
-            change(i, 1) = q.difference(0, pair.old_value, pair.new_value) - old;
+            change(i, 0) = early.difference(0, pair.old_value, pair.new_value) - old;
+            change(i, 1) = recent.difference(0, pair.old_value, pair.new_value) - old;
+            change(i, 2) = q.difference(0, pair.old_value, pair.new_value) - old;
         }
         // Shrink each fit against the incumbent on exactly the same held-out pairs.
         // Leave the scored block out when estimating its shrinkage.
         double fraction = 0;
-        Mat overlap(4, 3);
+        Mat overlap(4, 4);
         auto score = [](const Vec& r) { return .5 + (-r.array().abs()).exp().sum(); };
         auto blend = [](double a, double b) { return b > 0 ? std::clamp(a / b, 0., 1.) : 0.; };
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < change.cols(); ++j) {
             const Vec step = change.col(j);
             const Vec weights = (1 + residual.array().abs() + step.array().abs()).inverse().square();
             const Vec cross = weights.cwiseProduct(residual.cwiseProduct(step));
@@ -119,11 +122,11 @@ Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
                     overlap(batch, 0) = score(old);
                 overlap(batch, j + 1) = score(old - weight * step.segment(off, size));
             }
-            if (j == 1)
+            if (j == change.cols() - 1)
                 fraction = blend(numerator, denominator);
         }
-        gains.col(f).head(4) = (overlap.col(2).array() / overlap.col(0).array()).log();
-        gains.col(f).tail(4) = (overlap.col(2).array() / overlap.col(1).array()).log();
+        gains.col(f).head(4) = (overlap.col(3).array() / overlap.col(0).array()).log();
+        gains.col(f).tail(4) = (overlap.col(3).array() / overlap.col(1).cwiseMax(overlap.col(2)).array()).log();
         if (!fraction)
             return;
         q = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, n, chains));
@@ -155,9 +158,9 @@ Vec MapTraining::population_gain() const {
         Mat x(n * C, p);
         for (int i = 0; i < n; ++i)
             x.middleRows(i * C, C) = values(i);
-        auto prediction = [&](int age) {
+        auto prediction = [&](int start, int age) {
             const int k = age * C;
-            auto train = x.middleRows((n / 4) * C, k);
+            auto train = x.middleRows(start * C, k);
             const Vec mean = train.colwise().mean();
             const Vec sd =
                 ((train.rowwise() - mean.transpose()).colwise().squaredNorm().transpose() / (k - 1))
@@ -168,40 +171,48 @@ Vec MapTraining::population_gain() const {
             return Vec((-.5 * 7 * (z.array().square() / 6).log1p().rowwise().mean()).matrix().array() -
                        sd.array().log().mean());
         };
-        const Vec difference = prediction(n / 2) - prediction(n / 4);
+        const int first = n / 4, span = n / 2, half = span / 2;
+        const Vec longer = prediction(first, span), early = prediction(first, half),
+                  recent = prediction(first + span - half, half);
         for (int k = 0; k < 4; ++k) {
-            const int lo = k * difference.size() / 4, hi = (k + 1) * difference.size() / 4;
-            gain[k] += difference.segment(lo, hi - lo).mean();
+            const int lo = k * longer.size() / 4, len = (k + 1) * longer.size() / 4 - lo;
+            gain[k] += longer.segment(lo, len).mean() -
+                std::max(early.segment(lo, len).mean(), recent.segment(lo, len).mean());
         }
     }
     return gain / std::max(1, families);
 }
-bool MapTraining::review(Scorer& scorer, Guide& guide, int iteration, double rhat, double cost, int cores,
-                         bool& refitted) {
-    const Model& model = scorer.model;
-    auto upper = [](const Vec& blocks) {
+bool MapTraining::review(Scorer& scorer, Guide& guide, int iteration, double rhat, int cores, bool& refitted) {
+    // Use the paired variation across held-out time blocks to discount noisy gains.
+    auto gain = [](const Vec& blocks) {
         const double n = blocks.size(), mean = blocks.mean();
-        return mean + std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
+        return mean - std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
     };
-    double local = 0, population = 0;
+    const bool hierarchy = !scorer.model.terms.empty();
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    double local = missing, hmc = missing;
     refitted = false;
-    if (std::log(std::max(1., rhat)) > cost) {
+    if (hierarchy) {
         auto trial = guide.first_chart();
-        if (!model.terms.empty()) {
-            const Mat gains = refit(model, trial, cores);
-            local = upper(gains.col(1));
-            if (gains.col(0).mean() > 0) {
-                guide.components[0] = std::move(trial);
-                refitted = true;
-            }
+        const Mat scores = refit(scorer.model, trial, cores);
+        local = gain(scores.col(1));
+        if (gain(scores.col(0)) > 0) {
+            guide.components[0] = std::move(trial);
+            refitted = true;
         }
-        population = upper(population_gain());
-        if (!model.terms.empty() && std::max(local, population) <= cost)
-            local = std::max(local, upper(local_hmc_training_gain(scorer, *this, cores)));
     }
-    Vec result(6);
-    result << iteration, rhat, local, population, cost, double(refitted);
+    const double population = gain(population_gain());
+    bool improving = local > 0 || population > 0;
+    if (!improving && hierarchy && rhat > 1.1) {
+        hmc = gain(local_hmc_training_gain(scorer, *this, cores));
+        improving = hmc > 0;
+    }
+    // Earlier checkpoint formats stored a horizon-dependent cost in their reviews.
+    if (!reviews.empty() && reviews.back().size() == 6) reviews.clear();
+    const bool plateau = !improving && !reviews.empty() && reviews.back()[5] == 0;
+    Vec result(7);
+    result << iteration, rhat, local, population, hmc, double(improving), double(refitted);
     reviews.push_back(std::move(result));
-    return std::max(local, population) > cost;
+    return plateau;
 }
 } // namespace byom

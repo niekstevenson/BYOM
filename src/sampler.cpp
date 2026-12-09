@@ -603,9 +603,8 @@ bool learning_stable(const Model& m, SamplerRun& run, PhaseLearning& phase,
     Vec event(6);
     event << completed, rhat.maxCoeff(), minimum_ess, spread_ess, change, phase.stable_windows;
     phase.history.push_back(std::move(event));
-    phase.stopped = phase.stable_windows >= 2;
     phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    return phase.stopped;
+    return phase.stable_windows >= 2;
 }
 void copy_chain(State& to, int destination, const State& from, int source) {
     to.fixed.row(destination) = from.fixed.row(source);
@@ -1035,9 +1034,11 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     update_fixed_allocation(m, run.fixed_allocation, associated);
                     update_epoch_tuning(run, o);
                     fit_transport_metrics(m, run, geometry);
-                    if (learn_length && !final)
+                    if (learn_length && !final) {
                         final = learning_stable(m, run, run.warmup_learning, run.warmup_completed,
                                                 o.adapt > 0, o.cores);
+                        run.warmup_learning.stopped = final;
+                    }
                     run.local.update(run.windows.sweeps, final, o.cores);
                     run.windows.finish(final);
                     run.guidance.update(final && o.adapt == 0, o.cores);
@@ -1055,10 +1056,9 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             run.independent_guide.components.clear();
             if (!m.fixed.empty() || !m.terms.empty()) {
                 const int direction_start = std::min(250, o.adapt / 2);
-                const int first_review = direction_start + 2 * direction_window;
-                // Training is released before sampling. Its history may use at most
-                // as many full states as the requested retained chain.
-                const int training_capacity = std::max(2, o.iterations);
+                // Two reviews span the first paired directional windows.
+                const int first_review = (direction_start + 2 * direction_window + 1) * 2 / 3;
+                constexpr int training_capacity = 4096;
                 auto refit_map = [&](bool final = false) {
                     Vec collapsed(m.terms.size());
                     for (int t = 0; t < collapsed.size(); ++t) collapsed[t] = run.sweep_allocation[t].collapsed;
@@ -1107,34 +1107,23 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                             update_epoch_tuning(run, o);
                             fit_transport_metrics(m, run, geometry);
                             scale_probabilities(m, run, run.adapt_completed);
-                            if (learn_length && run.adapt_completed < std::min<int64_t>(o.adapt, review))
-                                learning_stable(m, run, run.adapt_learning, run.adapt_completed, false, o.cores);
-                            run.windows.finish(run.adapt_completed == o.adapt || run.adapt_learning.stopped);
+                            run.windows.finish(run.adapt_completed == o.adapt);
                             refresh_adapt_guides();
                         }
                     });
                     bool refitted = false;
                     auto& phase = run.adapt_learning;
                     if ((run.adapt_completed == review || run.adapt_completed == o.adapt) &&
-                        !phase.stopped && !phase.history.empty() && run.training.states.size() >= 16) {
+                        run.training.states.size() >= 16) {
+                        learning_stable(m, run, phase, run.adapt_completed, false, o.cores);
                         const auto start = std::chrono::steady_clock::now();
-                        // Compare another half-window with the sampling still ahead.
-                        const double cost = std::log1p(.5 * run.adapt_completed / o.iterations);
-                        const double rhat = phase.history.back()[1];
-                        // Under stationary mixing, excess between-chain variance falls
-                        // inversely with the length of the chain mean.
-                        const double observed = std::min<double>(phase.history.back()[0], run.transport_history.size());
-                        const double projected = .5 * std::log1p(std::max(0., rhat*rhat - 1.) *
-                                                                 observed / o.iterations);
-                        if (projected > cost || !run.training.reviews.empty()) {
-                            const bool extend = run.training.review(scorer, run.guidance.guide,
-                                run.adapt_completed, rhat, cost, o.cores, refitted);
-                            phase.stopped = !extend && run.adapt_completed < o.adapt;
-                            if (refitted) {
-                                refresh_geometry();
-                                refit_map(true);
-                            }
-                        }
+                        const double rhat = phase.history.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                                                  : phase.history.back()[1];
+                        const bool plateau = run.training.review(scorer, run.guidance.guide,
+                            run.adapt_completed, rhat, o.cores, refitted);
+                        phase.stopped = plateau && run.adapt_completed < o.adapt;
+                        if (refitted) refresh_geometry();
+                        if (refitted || phase.stopped || run.adapt_completed == o.adapt) refit_map(true);
                         phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
                     }
                     if (!refitted && !phase.stopped && run.adapt_completed < o.adapt && run.adapt_completed % 125 == 0)

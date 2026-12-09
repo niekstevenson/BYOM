@@ -221,11 +221,11 @@ controller. It fits one triangular local map per random level and likelihood
 block from up to 512 recent coefficient states per chain.
 
 During discarded adaptation, BYOM refits the participant maps every 125 sweeps.
-Both learning phases can finish after two stable windows. If the chains still
-disagree, BYOM tests whether a longer training window improves predictions
-on later discarded draws. It stops when the estimated gain no longer pays for
-the extra sweeps or reaches the supplied `adapt` limit.
-`fit$learning$adapt` records the duration, readiness checks and refit decisions.
+Warmup ends after two stable windows or at its cap. During adaptation, BYOM
+tests whether proposals fitted on more discarded draws score better on later
+draws. It freezes after two successive reviews without a measurable gain, or
+at the `adapt` limit. The initial number of retained draws does not affect training.
+`fit$learning$adapt$reviews` records the scores and refit decisions.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
 learned Student-t reference with five degrees of freedom and three guided references
 with 30. The learned and one guided reference use Yeo–Johnson-transformed shear

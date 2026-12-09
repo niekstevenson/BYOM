@@ -559,11 +559,13 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                             _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
     };
     List adaptation = learning(run.adapt_learning, run.adapt_completed, o.adapt);
-    NumericMatrix reviews(run.training.reviews.size(), 6);
+    const bool previous = !run.training.reviews.empty() && run.training.reviews.front().size() == 6;
+    NumericMatrix reviews(run.training.reviews.size(), previous ? 6 : 7);
     for (size_t i = 0; i < run.training.reviews.size(); ++i)
         for (int j = 0; j < reviews.ncol(); ++j) reviews(i,j) = run.training.reviews[i][j];
-    colnames(reviews) = CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain",
-                                              "log_cost", "refitted");
+    colnames(reviews) = previous
+        ? CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain", "log_cost", "refitted")
+        : CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain", "hmc_gain", "improving", "refitted");
     adaptation["reviews"] = reviews;
     List directional;
     const auto& dir = run.directional;

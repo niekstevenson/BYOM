@@ -99,7 +99,7 @@ struct MapTraining {
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
     void record(const State&, int sweep, int capacity);
-    bool review(Scorer&, Guide&, int completed, double rhat, double cost, int cores, bool &refitted);
+    bool review(Scorer&, Guide&, int completed, double rhat, int cores, bool &refitted);
     Mat refit(const Model&, QuadraticGuide&, int cores) const;
     Vec population_gain() const;
     template<class A> void serialize(A& a){a(stride,states,logs,reviews);}

@@ -151,29 +151,28 @@ without likelihood calls. Context columns constant to floating-point precision
 are omitted during regression fitting.
 
 Maps are fitted at the end of warmup and every 125 adaptation sweeps.
-The ordinary readiness checks can end adaptation after two stable windows.
-The first cost review follows the first opportunity to compare the directional
-move with an ordinary window (378 sweeps for adaptation limits of 500 or more).
-Further reviews are spaced 50% farther into adaptation, with a final opportunity
-at the cap. The history thins by a factor of two whenever it reaches the number
-of requested retained sweeps. It is released before sampling.
+For adaptation limits of 500 or more, reviews start at 252 sweeps and recur at
+50% extensions (378, 567, 850, …). The first two span the initial paired
+directional windows. BYOM also reviews at the cap if it has enough training
+data. It keeps at most 4,096 states per chain, doubling the thinning stride
+whenever the history fills, and releases the history before retained sampling.
 
-Let $H$ be the requested number of retained sweeps, $a$ the completed adaptation
-sweeps and $w$ the span of the recent diagnostic. The first review compares
-$\tfrac12\log(1+(\widehat R^2-1)_+ w/H)$ with $\log(1+a/(2H))$.
-The first quantity projects excess between-chain variance under inverse-length
-decay. The second prices another half-window at the running average sweep cost.
-If the projected disagreement is small, ordinary readiness checks continue.
+Each review fits a quadratic likelihood chart on the first two thirds of the
+history and compares it with fits on each half of that training span. All
+three score the same subsequent likelihood differences, using cached pairs
+across times and chains. Each scored block has its blending weight estimated
+on the other three. A longer fit can replace the incumbent chart if it improves
+on it. A separate predictive score compares population location and spread
+in the same way, using a Student density for each coordinate.
 
-At a substantive review, BYOM fits quadratic charts on the first third and
-first two thirds of the recorded states. It compares both with the incumbent
-on the final third, using pairs across times and chains and estimating the
-blending weight outside each of four scored blocks. An improved long-window
-chart replaces the incumbent. Whether to buy more adaptation depends on the
-gain of the long over the short fit, a held-out score for population location
-and spread, and, if needed, a replay of local Hamiltonian moves. The estimate
-adds one block standard error to the mean gain. A review can adopt a chart
-and finish adaptation at the same time.
+For both scores the longer fit must beat the better short fit in the
+held-out comparison. The reported gain is the mean paired difference minus
+one block standard error. When neither score improves and the recent maximum
+Rhat exceeds 1.1, a replay compares local Hamiltonian movement after shorter
+and longer training on the same held-out states and momenta. Two successive
+reviews without a positive gain end adaptation. The final Hamiltonian pilot,
+when used, takes the square root of the number of stored chain-states in
+sweeps, up to the number of discarded sweeps completed.
 
 Each mapped update draws a slice height and first tries an independent mixture
 proposal. If that proposal falls outside the slice, it selects a component from
@@ -188,32 +187,17 @@ not update fitted coefficients, powers or mixture weights.
 
 ## Schedule
 
-Warmup and adaptation can finish at a complete learning-window boundary, starting
-after 128 sweeps. The readiness calculation reuses up to 512 recent coefficient
-states, including fixed effects, individual deviations and every covariance
-coordinate. Rank-normalized split Rhat includes folding to detect differences in
-dispersion. Bulk ESS measures the information available for fitting. No new
-likelihood values are requested. Coordinates are checked in the shared thread pool.
+Warmup readiness is checked at window boundaries after 128 sweeps. It uses
+up to 512 recent states and covers fixed effects, individual deviations and
+every covariance coordinate. Two consecutive windows with maximum rank-normalized
+split Rhat below 1.2 and minimum bulk ESS of at least `2 * (d + 1)` qualify,
+where `d` is the largest fixed-block or local-update dimension.
 
-Let `d` be the largest fixed-block or local-update dimension. Initial warmup
-requires maximum Rhat below 1.2 and minimum ESS at least `2 * (d + 1)`.
-This is enough to start map learning; adaptation has the stronger requirements
-of Rhat below 1.1 and ESS at least `12 * (d + 1)` for both location and absolute
-deviations from the pooled median. The latter checks exploration of spread;
-coordinates that never move prevent early stopping. Fixed proposal scales,
-transport step sizes and the population metric's Cholesky diagonal
-must change by less than 0.15 in log units between windows. Normalized Cholesky
-loadings and proposal frequencies must change by less than 0.15.
-Both phases require two consecutive qualifying windows. If no adaptation phase
-will follow, warmup uses the stronger criterion too.
-
-These are fitting-precision tolerances, selected in the recorded experiments,
-not retained-sample convergence thresholds. The effective-sample requirement
-grows with local dimension rather than the number of participants. All sampled
-coordinates enter the maxima and minima, so slow levels cannot disappear into
-an average. Warmup can end while its step sizes are still changing because the
-following adaptation phase continues tuning them. No readiness checks or learning
-run during retained sampling. The requested retained horizon is unchanged.
+When no adaptation phase follows, warmup uses the stricter readiness diagnostic.
+This requires Rhat below 1.1, bulk and folded ESS of at least `12 * (d + 1)`,
+and a maximum change below 0.15 in log scales, normalized Cholesky loadings
+and proposal frequencies. Adaptation records these diagnostics at proposal
+reviews. All fitting and readiness checks finish before retained sampling.
 
 The first window spans 64 sweeps. After `j` completed windows, its length is
 `64 + j + U{0,...,floor(sqrt(64+j))}`. The slowly growing randomized schedule

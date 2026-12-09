@@ -378,13 +378,11 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
 // stream keeps the choice independent of future production innovations.
 void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
                          const FrozenSweep& regular_sweep) {
-    if (m.terms.empty() || run.adapt_learning.stable_windows >= 2 || run.training.reviews.empty())
-        return;
-    const Vec& review = run.training.reviews.back();
-    if (std::log(std::max(1., review[1])) <= review[4])
+    if (m.terms.empty() || run.training.reviews.empty() || !(run.training.reviews.back()[1] > 1.1))
         return;
     const auto& bank = run.training.states;
-    const int n = std::min(int(std::sqrt(o.iterations)), run.adapt_completed), C = run.state.chains();
+    const int C = run.state.chains();
+    const int n = std::min(int(std::sqrt(double(bank.size()) * C)), run.adapt_completed);
     if (n < 2 || bank.size() < 2)
         return;
     run.local_hmc = fit_local_hmc(m, run.training, bank.size(), o.cores);

@@ -300,6 +300,7 @@ void checkpoint_continuation(bool crossed) {
     auto path = std::filesystem::temp_directory_path() / "byom-native-sampler-checkpoint.bin";
     std::filesystem::remove(path);
     o.checkpoint = path.string();
+    o.iterations = 25;  // A shorter initial request must learn the same frozen kernel.
     for (const std::string stage : {"construction", "warmup", "adaptation", "production"}) {
         Scorer scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
         bool interrupted = false;
@@ -319,6 +320,7 @@ void checkpoint_continuation(bool crossed) {
         o.resume = true;
         o.cores = stage == "construction" ? 2 : 8;
     }
+    o.iterations = baseline.draws.fixed.size();
     Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
     auto resumed = sample_mcmc(m, resumed_scorer, o);
     require(resumed.adapt_completed <= o.adapt && resumed.local.frozen,

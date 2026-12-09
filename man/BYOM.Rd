@@ -81,10 +81,9 @@ candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
-Both discarded phases can finish after two stable windows. When projected chain
-disagreement warrants a cost review, BYOM compares proposals trained on shorter
-and longer spans against later discarded states. Reviews recur at 50 percent
-extensions up to the cap.
+BYOM compares proposals trained on different spans against later discarded
+states. Two successive reviews without a measurable gain end adaptation.
+The retained draw count does not affect the reviews or final calibration.
 Actual lengths and refit decisions are returned in \code{learning}. All learning ends before retained sampling.}
 \item{store_predictors}{Retain factor predictor draws.}
 \item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session and use the original phase limits.
@@ -109,7 +108,7 @@ reporting on existing rows. Reporting formulas do not create new design rows.
 The hierarchy is on the declared Gaussian coordinates; decoding in a likelihood
 adds no Jacobian. Costs include construction, rejected proposals, warmup,
 adaptation and retained evaluations. Routine map updates use at most 512 recent coefficient states per chain.
-Cost reviews can refit from the longer discarded history. Each map combines a learned Student-t reference with
+Proposal reviews can refit from the longer discarded history. Each map combines a learned Student-t reference with
 five degrees of freedom and three guided references with 30. The learned and one
 guided reference use Yeo--Johnson-transformed shear coordinates. The other guides
 use shear and affine coordinates. Cross-validation sets the mixture weights during
