@@ -94,19 +94,18 @@ struct PhaseLearning {
     template<class A> void serialize(A& a){a(stopped,stable_windows,seconds,tuning,history);}
 };
 struct MapTraining {
-    static constexpr int capacity = 256;
     int stride = 1;
     std::deque<TransportState> states;
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
-    void record(const State&, int);
-    bool review(Scorer&, Guide&, int completed, double rhat, double cost, int cores);
-    Vec refit(const Model&, QuadraticGuide&, int cores) const;
+    void record(const State&, int sweep, int capacity);
+    bool review(Scorer&, Guide&, int completed, double rhat, double cost, int cores, bool &refitted);
+    Mat refit(const Model&, QuadraticGuide&, int cores) const;
     Vec population_gain() const;
     template<class A> void serialize(A& a){a(stride,states,logs,reviews);}
 };
-struct OrbitTuning {
-    std::vector<OrbitTerm> charts;
+struct LocalHMCTuning {
+    std::vector<LocalHMCTerm> charts;
     double frequency = 0;
     template<class A> void serialize(A& a) { a(charts, frequency); }
 };
@@ -131,7 +130,7 @@ struct SamplerRun {
     AxisTuning axes;
     DirectionalMove directional;
     MapTraining training;
-    OrbitTuning orbit;
+    LocalHMCTuning local_hmc;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;

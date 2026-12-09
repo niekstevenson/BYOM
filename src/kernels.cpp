@@ -2,7 +2,7 @@
 #include "byom/kernels.hpp"
 #include "byom/guides.hpp"
 #include "scatter.hpp"
-#include "orbit.hpp"
+#include "local_hmc.hpp"
 #include "proposal_tape.hpp"
 #include <byom/local_transport.hpp>
 #include <cmath>
@@ -908,8 +908,8 @@ struct LevelExecutor::Impl {
 LevelExecutor::LevelExecutor(Scorer& scorer, int chains, int cores)
     : impl(new Impl(scorer, chains, cores)) {}
 LevelExecutor::~LevelExecutor() = default;
-KernelStats LevelExecutor::orbit(State& state, std::vector<RNG>& rngs, int term,
-                                const OrbitTerm& charts, const std::string& stage) {
+KernelStats LevelExecutor::local_hmc(State& state, std::vector<RNG>& rngs, int term,
+                                const LocalHMCTerm& charts, const std::string& stage, Mat* expected_jump) {
     auto& work = *impl;
     const auto& model = work.shared.model;
     const auto& t = model.terms[term];
@@ -929,8 +929,8 @@ KernelStats LevelExecutor::orbit(State& state, std::vector<RNG>& rngs, int term,
             for (int j = next++; j < G; j = next++) {
                 const int g = work.order[term][j];
                 for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
-                orbit_level(model, *work.workers[w], state, work.rngs[g], term, g, charts,
-                            precision_by_chain, stats, stage);
+                local_hmc_level(model, *work.workers[w], state, work.rngs[g], term, g, charts,
+                            precision_by_chain, stats, stage, expected_jump);
             }
         });
     } catch (...) { work.collect(); throw; }

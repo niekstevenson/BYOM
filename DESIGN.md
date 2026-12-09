@@ -48,9 +48,9 @@ transformations use the density and Jacobian for those coordinates.
 6. Fit a local triangular map for every random level and likelihood block from
    up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
    (default cap 4,096) with the mapped local transition. Refit maps every 125
-   sweeps. Both phases can finish after two stable windows. At 1,000 adaptation
-   sweeps and successive 50% extensions, compare the cost of more training with
-   chain disagreement and held-out predictive gains. A favorable review refits
+   sweeps. Both phases can finish after two stable windows. After the first paired directional windows, compare the cost of more training
+   with projected chain disagreement and held-out gains in proposal quality.
+   Reviews recur at successive 50% extensions. A favorable review refits
    from the discarded trajectory. Freeze the proposals and release the training
    history before retention.
 
@@ -62,6 +62,11 @@ stopping rule and starting-state selection still produce initializations, not
 posterior draws. Only the subsequent MCMC is retained.
 
 ## One retained sweep
+
+When discarded trials favor a local Hamiltonian sweep, each block follows a
+fitted residual force in Gaussian-whitened coordinates and scores the true
+endpoint. Centered population means and covariances update conditionally.
+The learned allocation gives the other sweeps the schedule below.
 
 1. Update every certified fixed/random association conditionally while keeping
    predictors unchanged. The compiler permits level-specific maps H_g; these

@@ -4,7 +4,7 @@
 #include "proposal_tape.hpp"
 #include "population_axis.hpp"
 #include "directional.hpp"
-#include "orbit.hpp"
+#include "local_hmc.hpp"
 #include <filesystem>
 #include <fstream>
 #include <tbb/global_control.h>
@@ -255,16 +255,16 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
     out.coordinate.resize(m.terms.size());
     out.scalar.resize(m.terms.size());
     const auto before = scorer.cost.factor_rows;
-    if (stage == "production" && tuning.orbit.frequency > 0) {
+    if (stage == "production" && tuning.local_hmc.frequency > 0) {
         const int pilot = tuning.warmup_completed + tuning.adapt_completed;
         const int i = index - pilot;
-        if (sweep_due(i, tuning.orbit.frequency)) {
-            orbit_sweep(m, state, rngs, levels, tuning.orbit, o.cores, stage, out.terms);
+        if (sweep_due(i, tuning.local_hmc.frequency)) {
+            local_hmc_sweep(m, state, rngs, levels, tuning.local_hmc, o.cores, stage, out.terms);
             out.rows = scorer.cost.factor_rows - before;
             return out;
         }
         // Advance the original schedule once per full sweep, including infrequent transports.
-        index -= int(std::floor(i * tuning.orbit.frequency));
+        index -= int(std::floor(i * tuning.local_hmc.frequency));
     }
     if (stage != "adaptation")
         for (const auto& t : m.terms) out.level_rows.emplace_back(t.levels(), 0);
@@ -410,9 +410,9 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
         const Mat& acceptance = stats.terms[i].accepted;
         auto& allocation = run.sweep_allocation[i];
         const int retained = index - run.warmup_completed - run.adapt_completed;
-        const bool orbital = stage == "production" && sweep_due(retained, run.orbit.frequency);
+        const bool using_hmc = stage == "production" && sweep_due(retained, run.local_hmc.frequency);
         const int method = allocation.collapse(stage == "production"
-            ? index - int(std::floor(retained * run.orbit.frequency)) : index);
+            ? index - int(std::floor(retained * run.local_hmc.frequency)) : index);
         if (adapt) {
             if (!allocation.jump.size()) {
                 allocation.jump = Mat::Zero(stats.local_jump[i].size(), 2);
@@ -422,11 +422,11 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
             allocation.rows[method] += stats.terms[i].rows;
             ++allocation.sweeps[method];
         } else {
-            if (!orbital) ++allocation.production[method];
+            if (!using_hmc) ++allocation.production[method];
             allocation.batch_attempted += stats.terms[i].batch_attempted;
             allocation.batch_accepted += stats.terms[i].batch_accepted;
         }
-        if (stage != "adaptation" && !orbital)
+        if (stage != "adaptation" && !using_hmc)
             for (int g = 0; g < m.terms[i].levels(); ++g)
                 run.local.observe_level(i, g, methods[i][g], stats.level_rows[i][g]);
         if (tune) {
@@ -775,7 +775,7 @@ struct ChainExecutor {
 void save_checkpoint(const std::string &path, const SamplerRun &run) {
     std::ostringstream memory(std::ios::binary);
     Writer archive(memory);
-    archive(run, run.directional, run.training, run.orbit);
+    archive(run, run.directional, run.training, run.local_hmc);
     std::string payload = memory.str();
     std::filesystem::path destination(path);
     if (destination.has_parent_path())
@@ -785,7 +785,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-24"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-28"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -808,7 +808,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if ((magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-28" && magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -821,8 +821,16 @@ SamplerRun load_checkpoint(const std::string &path) {
     SamplerRun result;
     archive(result);
     if (magic != "BYOM-native-checkpoint-20") archive(result.directional);
-    if (magic == "BYOM-native-checkpoint-22" || magic == "BYOM-native-checkpoint-24") archive(result.training);
-    if (magic == "BYOM-native-checkpoint-24") archive(result.orbit);
+    if (magic != "BYOM-native-checkpoint-20" && magic != "BYOM-native-checkpoint-21")
+        archive(result.training);
+    if (magic == "BYOM-native-checkpoint-24") {
+        uint64_t charts;
+        archive(charts);
+        if (charts)
+            throw std::runtime_error("resume this frozen ensemble checkpoint with its original BYOM version");
+        archive(result.local_hmc.frequency);
+    }
+    if (magic == "BYOM-native-checkpoint-28") archive(result.local_hmc);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;
@@ -995,13 +1003,14 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         for (const auto& term : m.terms)
             full.emplace_back(term.levels(), term.local_dimension());
         auto advance = [&](int index, const std::string& stage, bool adapt, int count,
-                           const auto& observe) {
+                           const auto& observe, bool batched = false) {
+            auto* chains = batched ? nullptr : executor.get();
             const Methods warmup = stage == "warmup" ? run.local.methods() : Methods{};
             const Methods& methods = stage == "warmup" ? warmup : full;
             const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
-            if (executor) executor->advance(run,methods,count,index,stage,geometry,fixed_geometry,map,axes);
+            if (chains) chains->advance(run,methods,count,index,stage,geometry,fixed_geometry,map,axes);
             for (int i=0; i<count; ++i) {
-                auto stats = executor ? executor->merge(run,i)
+                auto stats = chains ? chains->merge(run,i)
                     : transition(m,scorer,run.state,run.rngs,run,methods,index+i,stage,geometry,fixed_geometry,o,associated,*levels,map,location,axes);
                 observe_sweep(m,run,stats,methods,index+i,stage,adapt,o);
                 observe();
@@ -1042,11 +1051,11 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             run.warmup_learning.tuning.resize(0);
             run.independent_guide.components.clear();
             if (!m.fixed.empty() || !m.terms.empty()) {
-                constexpr int first_review = 1000;
-                if (run.training.states.empty()) {
-                    const int horizon = std::min(first_review, o.adapt);
-                    while (horizon > run.training.stride * MapTraining::capacity) run.training.stride *= 2;
-                }
+                const int direction_start = std::min(250, o.adapt / 2);
+                const int first_review = direction_start + 2 * direction_window;
+                // Training is released before sampling. Its history may use at most
+                // as many full states as the requested retained chain.
+                const int training_capacity = std::max(2, o.iterations);
                 auto refit_map = [&](bool final = false) {
                     Vec collapsed(m.terms.size());
                     for (int t = 0; t < collapsed.size(); ++t) collapsed[t] = run.sweep_allocation[t].collapsed;
@@ -1070,7 +1079,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 };
                 while (run.adapt_completed < o.adapt && !run.adapt_learning.stopped) {
                     // Reserve complete control/treatment windows after choosing the direction.
-                    if (run.directional.start < 0 && run.adapt_completed >= std::min(250, o.adapt / 2)
+                    if (run.directional.start < 0 && run.adapt_completed >= direction_start
                         && o.adapt - run.adapt_completed >= 2 * direction_window) {
                         auto observer = std::move(scorer.observer);
                         learn_direction(m, scorer, run);
@@ -1087,7 +1096,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                         o.checkpoint_every - run.adapt_completed % o.checkpoint_every});
                     advance(run.warmup_completed + run.adapt_completed, "adaptation", true, count, [&] {
                         ++run.adapt_completed;
-                        run.training.record(run.state, run.adapt_completed);
+                        run.training.record(run.state, run.adapt_completed, training_capacity);
                         run.transport_history.emplace_back(run.state);
                         if (run.transport_history.size() > 512) run.transport_history.pop_front();
                         if (run.windows.sweeps >= run.windows.length) {
@@ -1106,21 +1115,27 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                     if ((run.adapt_completed == review || run.adapt_completed == o.adapt) &&
                         !phase.stopped && !phase.history.empty() && run.training.states.size() >= 16) {
                         const auto start = std::chrono::steady_clock::now();
-                        const double rows = scorer.stage_cost["adaptation"].factor_rows;
-                        const auto checked = o.resume ? scorer.stage_cost["resume"].factor_rows : 0;
-                        const double total = scorer.cost.factor_rows - checked + rows * o.iterations / run.adapt_completed;
-                        const double cost = total > 0 ? std::log1p(.5 * rows / total) : 0;
-                        refitted = run.training.review(scorer, run.guidance.guide, run.adapt_completed,
-                                                       phase.history.back()[1], cost, o.cores);
-                        phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-                        phase.stopped = !refitted && run.adapt_completed < o.adapt;
-                        if (refitted) {
-                            refresh_geometry();
-                            refit_map(true);
+                        // Compare another half-window with the sampling still ahead.
+                        const double cost = std::log1p(.5 * run.adapt_completed / o.iterations);
+                        const double rhat = phase.history.back()[1];
+                        // Under stationary mixing, excess between-chain variance falls
+                        // inversely with the length of the chain mean.
+                        const double observed = std::min<double>(phase.history.back()[0], run.transport_history.size());
+                        const double projected = .5 * std::log1p(std::max(0., rhat*rhat - 1.) *
+                                                                 observed / o.iterations);
+                        if (projected > cost || !run.training.reviews.empty()) {
+                            const bool extend = run.training.review(scorer, run.guidance.guide,
+                                run.adapt_completed, rhat, cost, o.cores, refitted);
+                            phase.stopped = !extend && run.adapt_completed < o.adapt;
+                            if (refitted) {
+                                refresh_geometry();
+                                refit_map(true);
+                            }
                         }
+                        phase.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
                     }
                     if (!refitted && !phase.stopped && run.adapt_completed < o.adapt && run.adapt_completed % 125 == 0)
-                        refit_map(run.adapt_completed > first_review);
+                        refit_map(!run.training.reviews.empty());
                     at_boundary = true;
                     save();
                 }
@@ -1152,7 +1167,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             axes = population_axes(m);
             calibrate_population_axes(m, scorer, run, axes, location);
             set_production_scan_widths(run, scorer.stage_cost, geometry);
-            calibrate_orbits(m, scorer, run, o, [&](Scorer& pilot, State& state, std::vector<RNG>& rng,
+            calibrate_local_hmc(m, scorer, run, o, [&](Scorer& pilot, State& state, std::vector<RNG>& rng,
                                                     LevelExecutor& trial, int i) {
                 const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
                 transition(m, pilot, state, rng, run, full, run.warmup_completed + run.adapt_completed + i,
@@ -1171,14 +1186,26 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         } else {
             set_production_scan_widths(run, scorer.stage_cost, geometry);
         }
+        if (executor && run.local_hmc.frequency > 0)
+            levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
         while (run.draws.fixed.size() < size_t(o.iterations)) {
             int index = run.warmup_completed + run.adapt_completed + run.draws.fixed.size();
             notify("production", run.draws.fixed.size());
             at_boundary = false;
             const int completed = run.draws.fixed.size();
-            const int count = std::min({o.iterations - completed,
+            int count = std::min({o.iterations - completed,
                 o.checkpoint_every - completed % o.checkpoint_every,
                 run.windows.length});
+            bool batched = false;
+            if (executor && levels) {
+                // All chains use the same frozen schedule. Evaluate HMC endpoints
+                // together at each site and leave ordinary runs chain-parallel.
+                batched = sweep_due(completed, run.local_hmc.frequency);
+                int span = 1;
+                while (span < count && sweep_due(completed + span, run.local_hmc.frequency) == batched)
+                    ++span;
+                count = span;
+            }
             advance(index,"production",false,count,[&] {
                 run.draws.fixed.push_back(run.state.fixed);
                 run.draws.effects.push_back(run.state.effects);
@@ -1186,7 +1213,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 run.draws.loglik.push_back(run.state.loglik);
                 if (o.store_predictors)
                     run.draws.predictors.push_back(run.state.predictors);
-            });
+            }, batched);
             at_boundary = true;
             if (run.draws.fixed.size() % o.checkpoint_every == 0)
                 save();

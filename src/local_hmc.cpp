@@ -1,4 +1,4 @@
-#include "orbit.hpp"
+#include "local_hmc.hpp"
 #include "scatter.hpp"
 #include <byom/parallel.hpp>
 
@@ -13,19 +13,18 @@ Mat population_offset(const Model& m, const Mat& fixed, int term, int level) {
         }
     return result;
 }
-} // namespace
 
-OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history, int cores) {
-    OrbitTuning result;
-    if (history.size() < 2)
+LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count, int cores) {
+    const auto& history = bank.states;
+    LocalHMCTuning result;
+    if (count < 2)
         return result;
-    const int C = history.front().fixed.rows(), N = C * history.size();
+    const int C = history.front().fixed.rows(), N = C * count;
     for (int term = 0; term < int(m.terms.size()); ++term) {
         const auto& t = m.terms[term];
         const int d = t.dimension();
         auto& ref = result.charts.emplace_back();
         ref.levels.resize(t.levels());
-        ref.prior_precision = Mat::Zero(d, d);
         std::vector<Mat> prior(N);
         Mat regularizer = Mat::Zero(d, d);
         for (int i = 0; i < N; ++i) {
@@ -35,20 +34,17 @@ OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history
                                                 .transpose(),
                                             d);
             prior[i] = precision(L);
-            ref.prior_precision += prior[i] / N;
             regularizer.noalias() += L * L.transpose();
         }
         parallel_for(cores, t.levels(), [&](int g) {
             Mat x(N, d), score(N, d);
             auto& q = ref.levels[g];
-            q.prior_linear = Vec::Zero(d);
-            for (int i = 0; i < int(history.size()); ++i) {
+            for (int i = 0; i < count; ++i) {
                 const auto u = history[i].effects.middleCols(t.effect_offset + g * d, d);
                 const Mat offset = population_offset(m, history[i].fixed, term, g);
                 x.middleRows(i * C, C) = u + offset;
                 for (int c = 0; c < C; ++c) {
                     score.row(i * C + c).noalias() = u.row(c) * prior[i * C + c];
-                    q.prior_linear.noalias() += prior[i * C + c] * offset.row(c).transpose() / N;
                 }
             }
             const Vec center = x.colwise().mean(), gradient = score.colwise().mean();
@@ -65,14 +61,24 @@ OrbitTuning fit_orbits(const Model& m, const std::deque<TransportState>& history
                 eig.eigenvalues().cwiseMax(0).cwiseSqrt().asDiagonal() * eig.eigenvectors().transpose() * inv;
             q.curvature = root.transpose() * root;
             q.linear = gradient + q.curvature * center;
+            Vec loglik = Vec::Zero(N);
+            for (int i = 0; i < count; ++i)
+                for (int f : t.level_factors[g])
+                    loglik.segment(i * C, C) += bank.logs[i].col(f);
+            if (loglik.allFinite())
+                q.force = fit_residual_force(
+                    x, center,
+                    loglik + .5 * ((x * q.curvature).array() * x.array()).rowwise().sum().matrix() -
+                        x * gradient);
         });
     }
     return result;
 }
+} // namespace
 
-void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs, int term, int g,
-                 const OrbitTerm& ref, const std::vector<Mat>& prior, KernelStats& stats,
-                 const std::string& stage) {
+void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs, int term, int g,
+                     const LocalHMCTerm& ref, const std::vector<Mat>& prior, KernelStats& stats,
+                     const std::string& stage, Mat* expected_jump) {
     const auto& t = m.terms[term];
     const int C = state.chains(), d = t.dimension();
     const auto& q = ref.levels[g];
@@ -82,104 +88,91 @@ void orbit_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>&
         const int p = block.dimension();
         const auto& factors = block.level_factors[g];
         const auto& design = block.design.empty() ? t.design : block.design;
-        Mat H(p, p), reference_precision(p, p);
-        for (int j = 0; j < p; ++j)
-            for (int k = 0; k < p; ++k) {
+        Mat H(p, p), axes(q.force.axes.rows(), p);
+        for (int j = 0; j < p; ++j) {
+            if (axes.rows())
+                axes.col(j) = q.force.axes.col(block.columns[j]);
+            for (int k = 0; k < p; ++k)
                 H(j, k) = q.curvature(block.columns[j], block.columns[k]);
-                reference_precision(j, k) = ref.prior_precision(block.columns[j], block.columns[k]);
-            }
-        Mat deltas(3 * C, p), weights = Mat::Zero(C, 4), order_score = weights;
+        }
+        Mat deltas(C, p);
+        Vec ratio(C);
         for (int c = 0; c < C; ++c) {
             const Vec u = effects.row(c).transpose(), a = u + offset.row(c).transpose();
-            const Vec slope = q.linear - q.curvature * a;
-            const Vec prior_score = prior[c] * u;
-            const Vec gradient = slope - prior_score;
-            const Vec tilt = ref.prior_precision * a - q.prior_linear - prior_score;
+            const Vec prior_score = prior[c] * u, gradient = q.linear - q.curvature * a - prior_score;
             Mat P(p, p);
-            Vec v(p);
+            Vec g(p), gu(p);
             for (int j = 0; j < p; ++j) {
-                const int col = block.columns[j];
-                v[j] = gradient[col];
+                g[j] = gradient[block.columns[j]];
+                gu[j] = prior_score[block.columns[j]];
                 for (int k = 0; k < p; ++k)
-                    P(j, k) = prior[c](col, block.columns[k]);
+                    P(j, k) = prior[c](block.columns[j], block.columns[k]);
             }
             Eigen::LLT<Mat> root(P + H);
-            // Draw the other three points conditional on the incumbent of an
-            // exchangeable quartet. Their residuals about a shared random center sum
-            // to zero.
-            const double eta = .25 * uniform(rngs[c]);
-            const Vec anchor = (1 - eta) * root.solve(v) +
-                               std::sqrt(eta * (1 - eta)) * root.matrixU().solve(normal_vector(rngs[c], p));
-            Mat noise(p, 3);
-            for (int k = 0; k < 3; ++k)
-                noise.col(k) = normal_vector(rngs[c], p);
-            const Vec average = noise.rowwise().mean();
-            noise.colwise() -= average;
-            auto delta = deltas.middleRows(3 * c, 3);
-            delta = std::sqrt((1 - eta) * 4 / 3.) * root.matrixU().solve(noise).transpose();
-            delta.rowwise() += (4. / 3. * anchor).transpose();
-            for (int k = 0; k < 3; ++k) {
-                double linear = 0, prior_tilt = 0;
-                for (int j = 0; j < p; ++j) {
-                    linear += delta(k, j) * slope[block.columns[j]];
-                    prior_tilt += delta(k, j) * tilt[block.columns[j]];
+            // Whiten the conditional Gaussian. Its Hamiltonian flow is an exact rotation.
+            const Vec start = -root.matrixL().solve(g);
+            Vec z = start, momentum = normal_vector(rngs[c], p);
+            const double draw = uniform(rngs[c]);
+            const auto begin = q.duration_cdf.data();
+            const int halvings = std::lower_bound(begin, begin + q.duration_cdf.size(), draw) - begin;
+            const double initial = momentum.squaredNorm();
+            const double time = std::ldexp(pi * (.30 + .68 * uniform(rngs[c])), -halvings);
+            if (q.force.patches.empty()) {
+                const Vec next = std::cos(time) * z + std::sin(time) * momentum;
+                momentum = std::cos(time) * momentum - std::sin(time) * z;
+                z = next;
+            } else {
+                const Mat projection = root.matrixL().solve(axes.transpose()).transpose();
+                const Vec origin = q.force.axes * (a - q.force.center) - projection * start;
+                auto acceleration = [&](const Vec& position) -> Vec {
+                    return projection.transpose() * q.force.gradient(origin + projection * position);
+                };
+                const int steps = 8;
+                const double dt = time / steps, cs = std::cos(dt), sn = std::sin(dt);
+                momentum += .5 * dt * acceleration(z);
+                for (int k = 1; k <= steps; ++k) {
+                    const Vec next = cs * z + sn * momentum;
+                    momentum = cs * momentum - sn * z;
+                    z = next;
+                    momentum += (k == steps ? .5 : 1.) * dt * acceleration(z);
                 }
-                order_score(c, k + 1) = prior_tilt + .5 * (delta.row(k) * (reference_precision - P)).dot(delta.row(k));
-                weights(c, k + 1) = .5 * (delta.row(k) * H).dot(delta.row(k)) - linear;
             }
+            const Vec dx = root.matrixU().solve(z - start);
+            deltas.row(c) = dx.transpose();
+            ratio[c] = .5 * (initial - momentum.squaredNorm()) - dx.dot(gu + .5 * P * dx);
         }
         std::vector<Mat> predictors;
-        Mat logs(3 * C, factors.size());
+        predictors.reserve(factors.size());
+        Mat logs(C, factors.size());
         for (int j = 0; j < int(factors.size()); ++j) {
             const int f = factors[j];
-            predictors.push_back(deltas * design[f].transpose());
-            for (int c = 0; c < C; ++c)
-                predictors.back().middleRows(3 * c, 3).rowwise() += state.predictors[f].row(c);
-            logs.col(j) = scorer.score(f, predictors.back(), "conditional orbit", stage);
-            for (int c = 0; c < C; ++c)
-                weights.row(c).tail(3).array() +=
-                    logs.col(j).segment(3 * c, 3).transpose().array() - state.loglik(c, f);
+            predictors.push_back(state.predictors[f] + deltas * design[f].transpose());
+            logs.col(j) = scorer.score(f, predictors.back(), "local HMC", stage);
+            ratio += logs.col(j) - state.loglik.col(f);
+        }
+        if (expected_jump) {
+            // Integrate over the MH uniform when scoring durations on discarded states.
+            for (int c = 0; c < C; ++c) {
+                if (!(ratio[c] > -std::numeric_limits<double>::infinity()))
+                    continue;
+                const double probability = std::exp(std::min(0., ratio[c]));
+                for (int j = 0; j < p; ++j)
+                    (*expected_jump)(c, g* d + block.columns[j]) += probability * deltas(c, j) * deltas(c, j);
+            }
         }
         for (int c = 0; c < C; ++c) {
-            const Vec mass = (weights.row(c).array() - logsumexp(weights.row(c).transpose())).exp();
-            // Shift a uniform point on the incumbent arc by half a turn around the
-            // weighted orbit. The log prior ratio orders the points in a direction
-            // that distinguishes this population state from the populations visited
-            // during adaptation.
-            std::array<int, 4> order{0, 1, 2, 3};
-            std::sort(order.begin(), order.end(),
-                      [&](int a, int b) { return order_score(c, a) < order_score(c, b); });
-            for (int first = 0, last; first < 4; first = last) {
-                last = first + 1;
-                while (last < 4 && order_score(c, order[first]) == order_score(c, order[last]))
-                    ++last;
-                if (last > first + 1)
-                    std::shuffle(order.begin() + first, order.begin() + last, rngs[c]);
-            }
-            double phase = mass[0] * uniform(rngs[c]) + .5 + .25 * (uniform(rngs[c]) - .5);
-            for (int j : order) {
-                if (!j)
-                    break;
-                phase += mass[j];
-            }
-            phase = std::fmod(phase, 1.);
-            int j = 0;
-            while (j < 3 && (phase -= mass[order[j]]) > 0)
-                ++j;
-            const int k = order[j];
-            if (!k)
+            if (!(std::log(uniform(rngs[c])) < ratio[c]))
                 continue;
-            const int row = 3 * c + k - 1;
             Vec jump = Vec::Zero(d);
             for (int j = 0; j < p; ++j) {
-                jump[block.columns[j]] = deltas(row, j);
-                effects(c, block.columns[j]) += deltas(row, j);
+                jump[block.columns[j]] = deltas(c, j);
+                effects(c, block.columns[j]) += deltas(c, j);
             }
             stats.accepted(c, g) += 1. / t.local_blocks.size();
             stats.squared_jump(c, g) += jump.dot(prior[c] * jump) / d;
             for (int j = 0; j < int(factors.size()); ++j) {
-                state.predictors[factors[j]].row(c) = predictors[j].row(row);
-                state.loglik(c, factors[j]) = logs(row, j);
+                state.predictors[factors[j]].row(c) = predictors[j].row(c);
+                state.loglik(c, factors[j]) = logs(c, j);
             }
         }
     }
@@ -211,11 +204,11 @@ Mat overrelax_covariance(RNG& rng, const Mat& current, const Mat& effects, const
     }
     return B.transpose().triangularView<Eigen::Upper>().solve(L.transpose()).transpose();
 }
-void orbit_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
-                 const OrbitTuning& guide, int cores, const std::string& stage,
-                 std::vector<KernelStats>& stats) {
+void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
+                     const LocalHMCTuning& guide, int cores, const std::string& stage,
+                     std::vector<KernelStats>& stats) {
     for (int t = 0; t < int(m.terms.size()); ++t)
-        stats[t] = levels.orbit(state, rngs, t, guide.charts[t], stage);
+        stats[t] = levels.local_hmc(state, rngs, t, guide.charts[t], stage);
     centered_updates(m, state, rngs, cores, -.75);
     update_covariances(m, state, rngs, 1, cores, -.75);
 }
@@ -233,7 +226,7 @@ Mat individuals(const Model& m, const TransportState& state) {
     }
     return x;
 }
-Mat orbit_features(const Model& m, const TransportState& state) {
+Mat local_hmc_features(const Model& m, const TransportState& state) {
     const int C = state.fixed.rows();
     Mat x(C, m.fixed_dimension + m.covariance_dimension + m.effect_dimension);
     x.leftCols(m.fixed_dimension) = state.fixed;
@@ -256,22 +249,15 @@ Mat orbit_features(const Model& m, const TransportState& state) {
 }
 } // namespace
 
-// Replay both charts on the same held-out states and random numbers. Equal
-// training counts isolate the benefit of covering a longer part of the
-// discarded trajectory.
-Vec orbit_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
+// Replay both training spans on the same held-out states and random numbers.
+Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
     const auto& m = scorer.model;
     const auto& history = bank.states;
     const int n = history.size(), early = n / 2, late = 3 * n / 4;
-    auto chart = [&](int span) {
-        std::deque<TransportState> subset;
-        for (int j = 0; j < early; ++j)
-            subset.push_back(history[(2 * j + 1) * span / (2 * early)]);
-        return fit_orbits(m, subset, cores);
-    };
-    const auto old = chart(early), current = chart(late);
+    const auto old = fit_local_hmc(m, bank, early, cores), current = fit_local_hmc(m, bank, late, cores);
     const int C = history.front().fixed.rows();
-    LevelExecutor levels(scorer, C, cores);
+    Scorer pilot(m, scorer.evaluators, cores);
+    LevelExecutor levels(pilot, C, cores);
     Vec mean = Vec::Zero(m.effect_dimension), squares = mean;
     for (int i = 0; i < late; ++i) {
         const Mat x = individuals(m, history[i]);
@@ -291,11 +277,11 @@ Vec orbit_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
         start.covariance = h.covariance;
         start.predictors = m.predictors(h.fixed, h.effects);
         start.loglik = bank.logs[i];
-        auto movement = [&](const OrbitTuning& q) {
+        auto movement = [&](const LocalHMCTuning& q) {
             State s = start;
             auto rng = make_rngs(k + 1, C);
             for (int t = 0; t < int(m.terms.size()); ++t)
-                levels.orbit(s, rng, t, q.charts[t], "orbit review");
+                levels.local_hmc(s, rng, t, q.charts[t], "local HMC review");
             return .5 *
                    ((s.effects - h.effects).array().square().rowwise() / scale.transpose().array()).mean();
         };
@@ -303,13 +289,86 @@ Vec orbit_training_gain(Scorer& scorer, const MapTraining& bank, int cores) {
         // length one.
         gain[k] = std::log1p(movement(current)) - std::log1p(movement(old));
     }
+    scorer.collect(pilot);
     return gain;
 }
 
+namespace {
+// A half turn can be useful on most individuals and miss a narrow ridge on a few.
+// Replay dyadic durations on the same discarded states and random innovations.
+void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& bank, LocalHMCTuning& tuning,
+                     uint64_t seed, int cores) {
+    constexpr int choices = 5, repeats = 4;
+    const int epochs = std::min<int>(8, bank.states.size()), C = bank.states.front().fixed.rows();
+    const int contexts = epochs * C;
+    std::array<Mat, choices> rates;
+    for (auto& r : rates)
+        r = Mat::Zero(contexts, m.effect_dimension);
+    for (int k = 0; k < choices; ++k) {
+        for (auto& term : tuning.charts)
+            for (auto& level : term.levels) {
+                level.duration_cdf.setOnes();
+                level.duration_cdf.head(k).setZero();
+            }
+        for (int j = 0; j < epochs; ++j) {
+            const int index = (2LL * j + 1) * bank.states.size() / (2 * epochs);
+            const auto& h = bank.states[index];
+            State start;
+            start.fixed = h.fixed;
+            start.effects = h.effects;
+            start.covariance = h.covariance;
+            start.predictors = m.predictors(h.fixed, h.effects);
+            start.loglik = bank.logs[index];
+            for (int rep = 0; rep < repeats; ++rep) {
+                auto rng = make_rngs(seed + j * repeats + rep, C);
+                for (int t = 0; t < int(m.terms.size()); ++t) {
+                    State state = start;
+                    const auto& term = m.terms[t];
+                    const int off = term.effect_offset, width = term.dimension() * term.levels();
+                    Mat jump = Mat::Zero(C, width);
+                    levels.local_hmc(state, rng, t, tuning.charts[t], "trajectory calibration", &jump);
+                    rates[k].block(j * C, off, C, width) += jump / repeats;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < int(m.terms.size()); ++i) {
+        const auto& term = m.terms[i];
+        parallel_for(cores, term.levels(), [&](int level) {
+            const int d = term.dimension(), offset = term.effect_offset + d * level;
+            Vec pseudo = Vec::Zero(d);
+            for (const Mat& h : rates)
+                pseudo += h.middleCols(offset, d).colwise().mean().transpose() / choices;
+            pseudo = (pseudo / (contexts * repeats)).cwiseMax(1e-100);
+            Vec weight = Vec::Constant(choices, 1. / choices);
+            // Maximize mean log movement over contexts and coordinates, with
+            // one uniform pseudo-context for durations poorly represented in the pilot.
+            for (int step = 0; step < 100; ++step) {
+                Mat total = pseudo.transpose().replicate(contexts, 1);
+                for (int k = 0; k < choices; ++k)
+                    total.noalias() += weight[k] * rates[k].middleCols(offset, d);
+                Vec next(choices);
+                for (int k = 0; k < choices; ++k) {
+                    const Mat candidate = rates[k].middleCols(offset, d).rowwise() + pseudo.transpose();
+                    next[k] = (1. / choices + weight[k] * (candidate.array() / total.array()).sum() / d) /
+                              (1 + contexts);
+                }
+                const double change = (next - weight).norm();
+                weight = std::move(next);
+                if (change < 1e-7)
+                    break;
+            }
+            auto& cdf = tuning.charts[i].levels[level].duration_cdf;
+            std::partial_sum(weight.data(), weight.data() + choices - 1, cdf.data());
+        });
+    }
+}
+} // namespace
+
 // Both fitted kernels start from the final discarded state. A separate random
 // stream keeps the choice independent of future production innovations.
-void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
-                      const FrozenSweep& regular_sweep) {
+void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
+                         const FrozenSweep& regular_sweep) {
     if (m.terms.empty() || run.adapt_learning.stable_windows >= 2 || run.training.reviews.empty())
         return;
     const Vec& review = run.training.reviews.back();
@@ -319,33 +378,33 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
     const int n = std::min(int(std::sqrt(o.iterations)), run.adapt_completed), C = run.state.chains();
     if (n < 2 || bank.size() < 2)
         return;
-    run.orbit = fit_orbits(m, bank, o.cores);
+    run.local_hmc = fit_local_hmc(m, run.training, bank.size(), o.cores);
     Scorer pilot(m, sc.evaluators, o.cores);
     LevelExecutor levels(pilot, C, o.cores);
+    learn_durations(m, levels, run.training, run.local_hmc, o.seed ^ 0x94d049bb133111ebULL, o.cores);
     State a = run.state, b = a;
     auto r1 = make_rngs(o.seed ^ 0xb34599c7ULL, C), r2 = r1;
     std::vector<KernelStats> stats(m.terms.size());
-    std::vector<Mat> stock{orbit_features(m, TransportState(a))}, orbit{stock[0]};
+    std::vector<Mat> stock{local_hmc_features(m, TransportState(a))}, local_hmc{stock[0]};
     for (int i = 0; i < n; ++i) {
         regular_sweep(pilot, a, r1, levels, i);
-        orbit_sweep(m, b, r2, levels, run.orbit, o.cores, "orbit calibration", stats);
-        stock.push_back(orbit_features(m, TransportState(a)));
-        orbit.push_back(orbit_features(m, TransportState(b)));
+        local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, "local HMC calibration", stats);
+        stock.push_back(local_hmc_features(m, TransportState(a)));
+        local_hmc.push_back(local_hmc_features(m, TransportState(b)));
     }
     const double regular = pilot.stage_cost.at("production").factor_rows / double(n);
-    const double alternative = pilot.stage_cost.at("orbit calibration").factor_rows / double(n);
-    pilot.stage_cost["orbit calibration"] += pilot.stage_cost.at("production");
+    const double alternative = pilot.stage_cost.at("local HMC calibration").factor_rows / double(n);
+    pilot.stage_cost["local HMC calibration"] += pilot.stage_cost.at("production");
     pilot.stage_cost.erase("production");
     sc.collect(pilot);
-    const double upstream = double(sc.cost.factor_rows) / o.iterations;
     const int width = stock.front().cols();
     Vec mean = Vec::Zero(width), scale = mean;
     int count = 0;
     for (const auto& h : bank) {
-        const Mat x = orbit_features(m, h);
+        const Mat x = local_hmc_features(m, h);
         const Vec block = x.colwise().mean(), delta = block - mean;
-        scale += (x.rowwise() - block.transpose()).colwise().squaredNorm().transpose()
-              + (double(C) * count / (count + 1)) * delta.cwiseProduct(delta);
+        scale += (x.rowwise() - block.transpose()).colwise().squaredNorm().transpose() +
+                 (double(C) * count / (count + 1)) * delta.cwiseProduct(delta);
         mean += delta / (++count);
     }
     scale /= C * count - 1.;
@@ -353,13 +412,14 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
     for (int lag = 1; lag <= n / 2; lag *= 2) {
         for (int i = lag; i <= n; ++i) {
             jump[0].array() += (stock[i] - stock[i - lag]).array().square() / (lag * (n - lag + 1.));
-            jump[1].array() += (orbit[i] - orbit[i - lag]).array().square() / (lag * (n - lag + 1.));
+            jump[1].array() += (local_hmc[i] - local_hmc[i - lag]).array().square() / (lag * (n - lag + 1.));
         }
     }
     const Vec prior = (jump[0] + jump[1]).colwise().mean().transpose() * .5 + scale / std::sqrt(n);
     for (Mat& j : jump)
         j.rowwise() += (prior / n).transpose();
-    const double r = std::max(1., review[1]), limit = 1 - std::max(1. / n, 1 / (r * r));
+    // Keep at least one ordinary transition per pilot-length interval.
+    const double limit = 1 - 1. / n;
     // Compare the slow-coordinate cost of mixtures, pairing all alternatives
     // within chain. Choose the least change supported by one standard error
     // across independent chains.
@@ -378,7 +438,7 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
                     loss(c, k) += std::log(std::max(1e-300, rate.segment(span.first, span.second).mean()));
             loss(c, k) = loss(c, k) / ((m.fixed_dimension > 0) + (m.covariance_dimension > 0) +
                                        (m.effect_dimension > 0)) +
-                         std::log(upstream + (1 - f) * regular + f * alternative);
+                         std::log((1 - f) * regular + f * alternative);
         }
     }
     Eigen::Index best;
@@ -387,11 +447,11 @@ void calibrate_orbits(const Model& m, Scorer& sc, SamplerRun& run, const Sampler
         Vec diff = loss.col(k) - loss.col(best);
         double se = C > 1 ? std::sqrt((diff.array() - diff.mean()).square().sum() / (C * (C - 1.))) : 0.;
         if (diff.mean() <= se) {
-            run.orbit.frequency = limit * k / trials;
+            run.local_hmc.frequency = limit * k / trials;
             break;
         }
     }
-    if (!run.orbit.frequency)
-        run.orbit.charts.clear();
+    if (!run.local_hmc.frequency)
+        run.local_hmc.charts.clear();
 }
 } // namespace byom

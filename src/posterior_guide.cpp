@@ -1,22 +1,23 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
-#include "orbit.hpp"
+#include "local_hmc.hpp"
 
 namespace byom {
-void MapTraining::record(const State &state, int sweep) {
+void MapTraining::record(const State& state, int sweep, int capacity) {
     if (sweep % stride)
         return;
-    if (states.size() == capacity) {
-        for (size_t j = 0; j < states.size() / 2; ++j) {
+    while (int(states.size()) >= capacity) {
+        const auto half = states.size() / 2;
+        for (size_t j = 0; j < half; ++j) {
             states[j] = std::move(states[2 * j + 1]);
             logs[j] = std::move(logs[2 * j + 1]);
         }
-        states.resize(capacity / 2);
-        logs.resize(capacity / 2);
+        states.resize(half);
+        logs.resize(half);
         stride *= 2;
-        if (sweep % stride)
-            return;
     }
+    if (sweep % stride)
+        return;
     states.emplace_back(state);
     logs.push_back(state.loglik);
 }
@@ -24,7 +25,7 @@ void MapTraining::record(const State &state, int sweep) {
 namespace {
 // Pair different chains and different times, so a chart also sees displacements
 // across separated chains. All likelihood values came from accepted states.
-std::deque<PaidPair> long_pairs(const Mat &x, const Vec &y, int first, int count, int chains) {
+std::deque<PaidPair> long_pairs(const Mat& x, const Vec& y, int first, int count, int chains) {
     const int half = count / 2;
     std::deque<PaidPair> result;
     for (int i = 0; i < half; ++i)
@@ -37,13 +38,13 @@ std::deque<PaidPair> long_pairs(const Mat &x, const Vec &y, int first, int count
 }
 } // namespace
 
-Vec MapTraining::refit(const Model &m, QuadraticGuide &guide, int cores) const {
+Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
     const int n = states.size(), chains = states.front().fixed.rows();
-    Mat gains = Mat::Zero(4, m.factor_count());
+    Mat gains = Mat::Zero(8, m.factor_count());
     parallel_for(cores, m.factor_count(), [&](int f) {
         std::vector<int> active;
         for (int j = 0; j < m.response_count(); ++j) {
-            const auto &columns = m.factors[f].columns;
+            const auto& columns = m.factors[f].columns;
             if ((columns.empty() || std::find(columns.begin(), columns.end(), j) != columns.end()) &&
                 (!m.linear_offset.size() || std::isfinite(m.linear_offset(f, j))))
                 active.push_back(j);
@@ -59,10 +60,10 @@ Vec MapTraining::refit(const Model &m, QuadraticGuide &guide, int cores) const {
             for (int i = 0; i < n; ++i) {
                 auto values = x.col(k).segment(i * chains, chains);
                 values.setConstant(m.linear_offset.size() ? m.linear_offset(f, j) : 0.);
-                for (const auto &b : m.fixed)
+                for (const auto& b : m.fixed)
                     values.noalias() +=
                         states[i].fixed.middleCols(b.offset, b.dimension()) * b.design[f].row(j).transpose();
-                for (const auto &t : m.terms)
+                for (const auto& t : m.terms)
                     if (t.membership[f] >= 0)
                         values.noalias() +=
                             states[i].effects.middleCols(t.effect_offset + t.membership[f] * t.dimension(),
@@ -87,28 +88,42 @@ Vec MapTraining::refit(const Model &m, QuadraticGuide &guide, int cores) const {
         const QuadraticGuide base{{center}, {gradient - precision * (center - anchor)}, {precision}};
         auto q = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, train, chains));
         const auto held = long_pairs(x, y, train, n - train, chains);
-        Vec baseline(held.size()), change(held.size());
+        const auto shorter = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, train / 2, chains));
+        Vec residual(held.size());
+        Mat change(held.size(), 2);
         for (int i = 0; i < int(held.size()); ++i) {
-            const auto &pair = held[i];
+            const auto& pair = held[i];
             const double old = base.difference(0, pair.old_value, pair.new_value);
-            baseline[i] = pair.new_log - pair.old_log - old;
-            change[i] = q.difference(0, pair.old_value, pair.new_value) - old;
+            residual[i] = pair.new_log - pair.old_log - old;
+            change(i, 0) = shorter.difference(0, pair.old_value, pair.new_value) - old;
+            change(i, 1) = q.difference(0, pair.old_value, pair.new_value) - old;
         }
-        // Robust, out-of-time shrinkage towards the incumbent.
-        const Vec weights = (1 + baseline.array().abs() + change.array().abs()).inverse().square();
-        const Vec cross = weights.cwiseProduct(baseline.cwiseProduct(change));
-        const Vec squares = weights.cwiseProduct(change.cwiseProduct(change));
-        const double numerator = cross.sum(), denominator = squares.sum();
+        // Shrink each fit against the incumbent on exactly the same held-out pairs.
+        // Leave the scored block out when estimating its shrinkage.
+        double fraction = 0;
+        Mat overlap(4, 3);
+        auto score = [](const Vec& r) { return .5 + (-r.array().abs()).exp().sum(); };
         auto blend = [](double a, double b) { return b > 0 ? std::clamp(a / b, 0., 1.) : 0.; };
-        const double fraction = blend(numerator, denominator);
-        for (int batch = 0; batch < 4; ++batch) {
-            const int off = batch * held.size() / 4, size = (batch + 1) * held.size() / 4 - off;
-            const double weight = blend(numerator - cross.segment(off, size).sum(),
-                                        denominator - squares.segment(off, size).sum());
-            const Vec old = baseline.segment(off, size), next = old - weight * change.segment(off, size);
-            auto overlap = [](const Vec &r) { return .5 + (-r.array().abs()).exp().sum(); };
-            gains(batch, f) = std::log(overlap(next) / overlap(old));
+        for (int j = 0; j < 2; ++j) {
+            const Vec step = change.col(j);
+            const Vec weights = (1 + residual.array().abs() + step.array().abs()).inverse().square();
+            const Vec cross = weights.cwiseProduct(residual.cwiseProduct(step));
+            const Vec squares = weights.cwiseProduct(step.cwiseProduct(step));
+            const double numerator = cross.sum(), denominator = squares.sum();
+            for (int batch = 0; batch < 4; ++batch) {
+                const int off = batch * held.size() / 4, size = (batch + 1) * held.size() / 4 - off;
+                const double weight = blend(numerator - cross.segment(off, size).sum(),
+                                            denominator - squares.segment(off, size).sum());
+                const auto old = residual.segment(off, size);
+                if (j == 0)
+                    overlap(batch, 0) = score(old);
+                overlap(batch, j + 1) = score(old - weight * step.segment(off, size));
+            }
+            if (j == 1)
+                fraction = blend(numerator, denominator);
         }
+        gains.col(f).head(4) = (overlap.col(2).array() / overlap.col(0).array()).log();
+        gains.col(f).tail(4) = (overlap.col(2).array() / overlap.col(1).array()).log();
         if (!fraction)
             return;
         q = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, n, chains));
@@ -121,7 +136,8 @@ Vec MapTraining::refit(const Model &m, QuadraticGuide &guide, int cores) const {
                     (1 - fraction) * precision(j, k) + fraction * q.precisions[0](j, k);
         }
     });
-    return gains.rowwise().mean();
+    const Vec mean = gains.rowwise().mean();
+    return Eigen::Map<const Mat>(mean.data(), 4, 2);
 }
 // Proper held-out scores for the location and spread of the population coordinates.
 Vec MapTraining::population_gain() const {
@@ -129,7 +145,7 @@ Vec MapTraining::population_gain() const {
     Vec gain = Vec::Zero(4);
     int families = 0;
     for (bool covariance : {false, true}) {
-        auto values = [&](int i) -> const Mat & {
+        auto values = [&](int i) -> const Mat& {
             return covariance ? states[i].covariance : states[i].fixed;
         };
         const int p = values(0).cols();
@@ -160,29 +176,32 @@ Vec MapTraining::population_gain() const {
     }
     return gain / std::max(1, families);
 }
-bool MapTraining::review(Scorer &scorer, Guide &guide, int iteration, double rhat, double cost,
-                         int cores) {
-    const Model &model = scorer.model;
-    auto upper = [](const Vec &blocks) {
+bool MapTraining::review(Scorer& scorer, Guide& guide, int iteration, double rhat, double cost, int cores,
+                         bool& refitted) {
+    const Model& model = scorer.model;
+    auto upper = [](const Vec& blocks) {
         const double n = blocks.size(), mean = blocks.mean();
         return mean + std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
     };
     double local = 0, population = 0;
-    bool refitted = false;
+    refitted = false;
     if (std::log(std::max(1., rhat)) > cost) {
         auto trial = guide.first_chart();
-        if (!model.terms.empty())
-            local = upper(refit(model, trial, cores));
+        if (!model.terms.empty()) {
+            const Mat gains = refit(model, trial, cores);
+            local = upper(gains.col(1));
+            if (gains.col(0).mean() > 0) {
+                guide.components[0] = std::move(trial);
+                refitted = true;
+            }
+        }
         population = upper(population_gain());
         if (!model.terms.empty() && std::max(local, population) <= cost)
-            local = std::max(local, upper(orbit_training_gain(scorer, *this, cores)));
-        refitted = std::max(local, population) > cost;
-        if (refitted)
-            guide.components[0] = std::move(trial);
+            local = std::max(local, upper(local_hmc_training_gain(scorer, *this, cores)));
     }
     Vec result(6);
     result << iteration, rhat, local, population, cost, double(refitted);
     reviews.push_back(std::move(result));
-    return refitted;
+    return std::max(local, population) > cost;
 }
 } // namespace byom

@@ -152,26 +152,28 @@ are omitted during regression fitting.
 
 Maps are fitted at the end of warmup and every 125 adaptation sweeps.
 The ordinary readiness checks can end adaptation after two stable windows.
-If adaptation reaches 1,000 sweeps, BYOM also reviews the return on a longer
-training window. The review recurs at 1,500, 2,250 and subsequent increases of
-50%, subject to the supplied cap. The cap allows one last review.
+The first cost review follows the first opportunity to compare the directional
+move with an ordinary window (378 sweeps for adaptation limits of 500 or more).
+Further reviews are spaced 50% farther into adaptation, with a final opportunity
+at the cap. The history thins by a factor of two whenever it reaches the number
+of requested retained sweeps. It is released before sampling.
 
-Up to 256 evenly spaced states per chain retain their fixed coefficients, random
-effects, covariances and factor log likelihoods. The usual pair regression fits
-a candidate chart on the first two thirds. Pairing across chains and across time
-includes displacements missed by recent proposals. On the last third, BYOM
-scores the error in predicted log likelihood differences. Four contiguous blocks
-provide the scores, each using a blending weight fitted on the other three.
-A second score compares population location and spread estimates on later draws.
+Let $H$ be the requested number of retained sweeps, $a$ the completed adaptation
+sweeps and $w$ the span of the recent diagnostic. The first review compares
+$\tfrac12\log(1+(\widehat R^2-1)_+ w/H)$ with $\log(1+a/(2H))$.
+The first quantity projects excess between-chain variance under inverse-length
+decay. The second prices another half-window at the running average sweep cost.
+If the projected disagreement is small, ordinary readiness checks continue.
 
-For a proposed half-window, the log cost is
-`log1p(0.5 * adaptation_rows / projected_total_rows)`. The projection adds the
-requested retained sweeps at the observed mean adaptation cost to the rows
-already spent. A refit requires both log maximum Rhat and the larger of the two
-predictive gains to exceed this cost. Each gain uses the block mean plus one
-estimated standard error. These are decision statistics for proposal learning.
-The review uses cached likelihoods. A successful review refits the local maps
-from the same history and subsequent extension windows continue to tune them.
+At a substantive review, BYOM fits quadratic charts on the first third and
+first two thirds of the recorded states. It compares both with the incumbent
+on the final third, using pairs across times and chains and estimating the
+blending weight outside each of four scored blocks. An improved long-window
+chart replaces the incumbent. Whether to buy more adaptation depends on the
+gain of the long over the short fit, a held-out score for population location
+and spread, and, if needed, a replay of local Hamiltonian moves. The estimate
+adds one block standard error to the mean gain. A review can adopt a chart
+and finish adaptation at the same time.
 
 Each mapped update draws a slice height and first tries an independent mixture
 proposal. If that proposal falls outside the slice, it selects a component from
@@ -293,7 +295,7 @@ Before retention, the last window is finalized, scalar-coordinate probabilities
 are fixed, proposal observation stops, and fitting history is released, including
 guide pairs, archives and unused shadows. Retained
 chains use the fixed mapped transition without drawing controller methods. They share
-read-only geometry and join only to collect output or save checkpoints. The fixed
+read-only geometry. Local Hamiltonian sweeps can group endpoint evaluations across chains. The fixed
 likelihood-corrected transitions preserve the declared target.
 
 The memory bounds, feature family, reward lags/quantile, first-window whitening,
@@ -302,36 +304,34 @@ initial window length remain design choices. Numeric
 bounds and Metropolis/HMC acceptance targets also remain. Learning these choices
 recursively would add another controller without current supporting evidence.
 
-## Conditional ensembles
+## Local Hamiltonian proposals
 
-The discarded draws supply a quadratic likelihood guide for each random level.
 For an individual coefficient vector $a=m+u$, write $g=\Sigma^{-1}u$.
-For smooth likelihoods with vanishing boundary terms, integration by parts gives
+Under the joint posterior, integration by parts gives
 $E[\nabla\log L]=E[g]$ and
-$\operatorname{Cov}(\nabla\log L,a)=\operatorname{Cov}(g,a)-I$ under the
-joint posterior. BYOM estimates those moments
-across chains, regularizes the scatter with one prior observation and retains
-positive curvature. The guide combines with the current Gaussian prior to give
-a full conditional Gaussian reference for each coefficient block.
+$\operatorname{Cov}(\nabla\log L,a)=\operatorname{Cov}(g,a)-I$
+when the boundary terms vanish. Discarded draws estimate these moments.
+The Gaussian prior at the current population state supplies exact conditional
+precision. The fit keeps positive likelihood curvature and estimates the
+remaining log likelihood from cached values using penalized, piecewise bilinear
+surfaces in pairs of coefficient directions.
 
-Given the incumbent, the sampler generates three further points from an
-exchangeable Gaussian ensemble. Their weights are the exact conditional density
-divided by the reference density. The points are ordered by the log ratio of
-the current Gaussian prior to the reference prior estimated during adaptation.
-A half-turn with symmetric jitter around the
-weighted index intervals preserves these probabilities. Conditional on the
-individual coefficients, a Gaussian overrelaxation updates the population
-means. An antithetic Bartlett update preserves the conditional inverse-Wishart
-law. Ordinary sweeps continue to update every block and keep their original
-schedule.
+In whitened block coordinates, eight symmetric steps alternate Gaussian
+Hamiltonian rotations and kicks from the fitted residual. A momentum reversal
+makes the volume-preserving proposal an involution. Its Metropolis ratio uses
+the true endpoint log likelihood, the Gaussian prior difference and the change
+in kinetic energy. Each affected factor scores one new row per chain.
+Centered population means and covariances then use antithetic Gaussian and
+Bartlett updates. Ordinary sweeps retain opportunities to move every block.
 
-At a cost review, two guides trained on equal numbers of draws covering different
-spans of adaptation are replayed at four held-out times with the same random
-numbers. Their difference in posterior-scaled squared movement informs whether
-to extend adaptation. After fitting both kernels on the discarded history, short paired
-continuations from each chain’s terminal state compare movement per row at
-several lags. Both trajectories are discarded and charged to calibration. The
-chosen frequency and proposal parameters stay fixed throughout sampling.
+Discarded states and common random numbers compare five dyadic trajectory
+lengths separately for each random level. Each squared proposal displacement is
+weighted by its Metropolis acceptance probability. The mixture weights maximize
+average log movement across coordinates and pilot contexts, with one uniform
+pseudo-observation. Two short discarded trajectories then compare ordinary and
+Hamiltonian sweeps on changes in population means, covariances and individual
+coefficients at several lags. The final allocation uses their measured likelihood
+costs and stays fixed along with all fitted forces and duration weights.
 
 ## Reporting and continuation
 

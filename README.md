@@ -221,11 +221,10 @@ controller. It fits one triangular local map per random level and likelihood
 block from up to 512 recent coefficient states per chain.
 
 During discarded adaptation, BYOM refits the participant maps every 125 sweeps.
-Both learning phases can finish after two stable windows. At 1,000 adaptation
-sweeps, BYOM reviews whether fitting over a longer stretch of the chain is worth
-the likelihood cost. If the chains still disagree and the later states support
-a better proposal, it refits and reviews again after another half-window.
-The supplied `adapt` limit also allows a final refit.
+Both learning phases can finish after two stable windows. If the chains still
+disagree, BYOM tests whether a longer training window improves predictions
+on later discarded draws. It stops when the estimated gain no longer pays for
+the extra sweeps or reaches the supplied `adapt` limit.
 `fit$learning$adapt` records the duration, readiness checks and refit decisions.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
 learned Student-t reference with five degrees of freedom and three guided references
@@ -241,12 +240,12 @@ Recomputing a reference from the held hierarchy and other coefficients is part
 of this fixed conditional kernel. Fixed-only models fit maps to their coefficient
 blocks. Models with random effects require at least eight warmup sweeps.
 
-When chains still disagree, BYOM can also fit a Gaussian guide for each random
-level. From the final adaptation state it runs two short, discarded continuations
-for each chain, one with the four-point ensemble and one with the ordinary sampler. The test measures
-movement of population means, covariances and individual coefficients per
-likelihood row. `fit$orbit_frequency` gives the fraction of retained sweeps
-allocated to the ensemble. All three candidates for a level are scored together.
+For difficult fits, BYOM can learn a local Hamiltonian proposal from discarded
+coefficient vectors and their cached log likelihoods. Each trajectory uses the
+fitted force and scores its endpoint once per affected likelihood factor.
+Discarded trials choose trajectory lengths for each random level and compare
+the move with an ordinary sweep on population means, covariances and individual
+coefficients. `fit$local_hmc_frequency` reports its frozen share of retained sweeps.
 
 Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance

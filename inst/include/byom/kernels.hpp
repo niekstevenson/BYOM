@@ -19,15 +19,29 @@ Mat hw_prior_factor(RNG &rng, int dimension, double degrees, const Vec &scale);
 double hw_scale_change(const RandomTerm&, const Vec& packed, int coordinate, double delta);
 double hw_log_density(const Vec &packed, int dimension, double degrees, const Vec &scale);
 
-struct OrbitChart {
-    Mat curvature;
-    Vec linear, prior_linear;
-    template<class A> void serialize(A& a) { a(curvature, linear, prior_linear); }
+struct ForcePatch {
+    int first, second;
+    Mat value;
+    template<class A> void serialize(A& a) { a(first, second, value); }
 };
-struct OrbitTerm {
-    Mat prior_precision;
-    std::vector<OrbitChart> levels;
-    template<class A> void serialize(A& a) { a(prior_precision, levels); }
+struct ResidualForce {
+    Mat axes;
+    Vec center;
+    std::vector<Vec> knots;
+    std::vector<ForcePatch> patches;
+    Vec gradient(const Vec& projections) const;
+    template<class A> void serialize(A& a) { a(axes, center, knots, patches); }
+};
+struct LocalHMCChart {
+    Mat curvature;
+    Vec linear;
+    ResidualForce force;
+    Vec duration_cdf = Vec::Ones(4);
+    template<class A> void serialize(A& a) { a(curvature, linear, force, duration_cdf); }
+};
+struct LocalHMCTerm {
+    std::vector<LocalHMCChart> levels;
+    template<class A> void serialize(A& a) { a(levels); }
 };
 
 struct KernelStats {
@@ -47,8 +61,8 @@ class LevelExecutor {
 public:
     LevelExecutor(Scorer&, int chains, int cores);
     ~LevelExecutor();
-    KernelStats orbit(State&, std::vector<RNG>&, int term, const OrbitTerm&,
-                      const std::string& stage);
+    KernelStats local_hmc(State&, std::vector<RNG>&, int term, const LocalHMCTerm&,
+                      const std::string& stage, Mat* expected_jump = nullptr);
     KernelStats update(State&, std::vector<RNG>&, int term, const Vec& scales,
                        const std::vector<int>& methods, const Guide&, const Guide& independent,
                        const std::string& stage, const LevelObserver& observer = {},

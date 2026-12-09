@@ -81,9 +81,10 @@ candidate batches, affected likelihood factors and guide fitting.
 R preparation stays on the calling thread. The default is one.}
 \item{seed}{Nonnegative integer seed.}
 \item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
-Both discarded phases can finish after two stable windows. Adaptation reviews
-the benefit of refitting at 1,000 sweeps, at successive 50 percent extensions
-and at the cap. Reviews use the stored likelihoods and population states.
+Both discarded phases can finish after two stable windows. When projected chain
+disagreement warrants a cost review, BYOM compares proposals trained on shorter
+and longer spans against later discarded states. Reviews recur at 50 percent
+extensions up to the cap.
 Actual lengths and refit decisions are returned in \code{learning}. All learning ends before retained sampling.}
 \item{store_predictors}{Retain factor predictor draws.}
 \item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session and use the original phase limits.
@@ -107,11 +108,11 @@ Formula models retain the columns used by their formulas and grouping keys for
 reporting on existing rows. Reporting formulas do not create new design rows.
 The hierarchy is on the declared Gaussian coordinates; decoding in a likelihood
 adds no Jacobian. Costs include construction, rejected proposals, warmup,
-adaptation and retained evaluations. Local maps are fitted from at most 512
-coefficient states per chain. Each map combines a learned Student-t reference with
-five degrees of freedom and two guided references with 30. The learned and one
-guided reference use Yeo--Johnson-transformed shear coordinates; the other uses
-the shear coordinates directly. Cross-validation sets the mixture weights during
+adaptation and retained evaluations. Routine map updates use at most 512 recent coefficient states per chain.
+Cost reviews can refit from the longer discarded history. Each map combines a learned Student-t reference with
+five degrees of freedom and three guided references with 30. The learned and one
+guided reference use Yeo--Johnson-transformed shear coordinates. The other guides
+use shear and affine coordinates. Cross-validation sets the mixture weights during
 fitting. Each update tries an independent mixture draw, then uses a component
 selected at the incumbent for radial Gaussian elliptical slice if the draw falls
 outside the slice. Both steps use the same height and the true likelihood and
@@ -126,7 +127,9 @@ pretransform and posttransform operations; no EMC2 dependency is required.}
 matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,
 costs and adaptation diagnostics. \code{fixed_frequency} gives the learned
 fraction of scheduled opportunities used by each fixed population-mean proposal.
-For hierarchical models, \code{population_axes} gives the frozen step sizes and
+For hierarchical models, \code{local_hmc_frequency} gives the frozen share of
+sweeps using a local Hamiltonian proposal fitted to discarded likelihood values.
+\code{population_axes} gives the frozen step sizes and
 per-sweep frequencies of single-coefficient mean and scale proposals.
 \code{stage_cost$axis_calibration} records their discarded likelihood evaluations.
 Draw arrays place chain and iteration first.

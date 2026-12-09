@@ -1,4 +1,4 @@
-#include "orbit.hpp"
+#include "local_hmc.hpp"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
 #include "population_axis.hpp"
@@ -211,13 +211,13 @@ void directional_stationarity() {
         return v.array().atan().matrix().eval();
     };
     auto rng = make_rngs(31277, 1);
-    OrbitTuning ensemble;
-    const OrbitChart chart{(Mat(2, 2) << 1.3, .4, .4, 1.).finished(), (Vec(2) << .4, -.1).finished(),
-                           (Vec(2) << -.2, .5).finished()};
-    ensemble.charts = {{(Mat(2, 2) << .8, -.2, -.2, 1.3).finished(), {chart, chart}}};
+    LocalHMCTuning hmc;
+    const LocalHMCChart chart{(Mat(2, 2) << 1.3, .4, .4, 1.).finished(), (Vec(2) << .4, -.1).finished(),
+                           {}};
+    hmc.charts = {{{chart, chart}}};
     LevelExecutor levels(sc, 1, 1);
     std::vector<KernelStats> stats(1);
-    for (const std::string method : {"directional mean", "directional covariance", "conditional ensemble"}) {
+    for (const std::string method : {"directional mean", "directional covariance", "local HMC"}) {
         r.mean_frequency = method == "directional mean";
         r.row_frequency = method == "directional covariance";
         Vec sum = Vec::Zero(9), ss = sum;
@@ -230,8 +230,8 @@ void directional_stationarity() {
                 s.loglik.col(f) = l.evaluate(f, s.predictors[f]);
             if (std::log(uniform(rng[0])) > s.loglik.sum()) continue;
             const Vec before = features(s);
-            if (method == "conditional ensemble")
-                orbit_sweep(m, s, rng, levels, ensemble, 1, "audit", stats);
+            if (method == "local HMC")
+                local_hmc_sweep(m, s, rng, levels, hmc, 1, "audit", stats);
             else
                 directional_update(m, sc, s, rng, r, 0, "production");
             const Vec delta = features(s) - before;
@@ -251,7 +251,7 @@ void directional_stationarity() {
             if (ss[j] > 0)
                 worst =
                     std::max(worst, std::abs(sum[j]) / std::sqrt((n * ss[j] - sum[j] * sum[j]) / (n - 1)));
-        require(moved > 0 && (method == "conditional ensemble" || moved < n) && worst < 5,
+        require(moved > 0 && (method == "local HMC" || moved < n) && worst < 5,
                 "mixed-design posterior stationarity");
         std::cout << method << " " << worst << " SE\n";
     }
@@ -439,13 +439,17 @@ int main() {
     coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), "audit");
     stationary_transition("coordinate Hamiltonian transport", m, start, next);
     next = start;
-    OrbitTuning ensemble;
-    ensemble.charts = {{Mat::Constant(1,1,.6), std::vector<OrbitChart>(2, {Mat::Constant(1,1,1.3), Vec::Constant(1,.4), Vec::Constant(1,-.2)})}};
+    LocalHMCTuning hmc;
+    LocalHMCChart fitted_chart{Mat::Constant(1,1,1.3), Vec::Constant(1,.4), {}};
+    fitted_chart.duration_cdf = (Vec(4) << .1, .3, .7, .9).finished();
+    fitted_chart.force.axes=Mat::Ones(1,1);fitted_chart.force.center=Vec::Zero(1);fitted_chart.force.knots={(Vec(3)<<-1.,0.,1.).finished()};
+    fitted_chart.force.patches={{0,0,(Mat(3,3)<<0.,.2,.1,.2,-.4,.1,.1,.1,.3).finished()}};
+    hmc.charts = {{std::vector<LocalHMCChart>(2,fitted_chart)}};
     std::vector<KernelStats> stats(1);
     const auto rows = scorer.cost.factor_rows;
-    orbit_sweep(m,next,rngs,levels,ensemble,1,"audit",stats);
-    stationary_transition("conditional ensemble",m,start,next);
-    require(scorer.cost.factor_rows-rows == 3*start.chains()*m.factor_count(),
-            "conditional ensemble likelihood rows differ");
+    local_hmc_sweep(m,next,rngs,levels,hmc,1,"audit",stats);
+    stationary_transition("local HMC",m,start,next);
+    require(scorer.cost.factor_rows-rows == start.chains()*m.factor_count(),
+            "local HMC likelihood rows differ");
     std::cout << "inverse-Wishart and fixed-kernel stationarity passed\n";
 }
