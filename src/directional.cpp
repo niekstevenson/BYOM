@@ -95,7 +95,7 @@ double propose(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, cons
     Mat logs = sc.changed_panel(factors, s, values, chains,
                                 row ? "directional_covariance" : "directional_mean", stage);
     for (size_t j = 0; j < factors.size(); ++j)
-        ratio += logs.col(j) - s.loglik.col(factors[j]);
+        ratio += s.beta * (logs.col(j) - s.loglik.col(factors[j]));
     double gain = 0;
     for (int c = 0; c < C; ++c) {
         if (pilot) {

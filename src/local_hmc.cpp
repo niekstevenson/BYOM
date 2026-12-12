@@ -1,9 +1,8 @@
-#include "local_hmc.hpp"
+#include "exploration.hpp"
 #include "scatter.hpp"
 #include <byom/parallel.hpp>
 
 namespace byom {
-namespace {
 Mat population_offset(const Model& m, const Mat& fixed, int term, int level) {
     Mat result = Mat::Zero(fixed.rows(), m.terms[term].dimension());
     for (const auto& a : m.associations)
@@ -14,6 +13,7 @@ Mat population_offset(const Model& m, const Mat& fixed, int term, int level) {
     return result;
 }
 
+namespace {
 LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count, int cores) {
     const auto& history = bank.states;
     LocalHMCTuning result;
@@ -148,7 +148,7 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
             const int f = factors[j];
             predictors.push_back(state.predictors[f] + deltas * design[f].transpose());
             logs.col(j) = scorer.score(f, predictors.back(), "local HMC", stage);
-            ratio += logs.col(j) - state.loglik.col(f);
+            ratio += state.beta * (logs.col(j) - state.loglik.col(f));
         }
         if (expected_jump) {
             // Integrate over the MH uniform when scoring durations on discarded states.
@@ -378,8 +378,6 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
 // stream keeps the choice independent of future production innovations.
 void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
                          const FrozenSweep& regular_sweep) {
-    if (m.terms.empty() || run.training.reviews.empty() || !(run.training.reviews.back()[1] > 1.1))
-        return;
     const auto& bank = run.training.states;
     const int C = run.state.chains();
     const int n = std::min(int(std::sqrt(double(bank.size()) * C)), run.adapt_completed);

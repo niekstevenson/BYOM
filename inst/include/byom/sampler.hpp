@@ -98,6 +98,7 @@ struct MapTraining {
     std::deque<TransportState> states;
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
+    bool disagreement() const { return reviews.back()[1] > 1.1; }
     void record(const State&, int sweep, int capacity);
     bool review(Scorer&, Guide&, int completed, double rhat, int cores, bool &refitted);
     Mat refit(const Model&, QuadraticGuide&, int cores) const;
@@ -109,6 +110,30 @@ struct LocalHMCTuning {
     double frequency = 0;
     int steps = 1;
     template<class A> void serialize(A& a) { a(charts, frequency, steps); }
+};
+struct Mode {
+    Vec center, gradient;
+    Mat information;
+    double loglik;
+    template<class A> void serialize(A& a) { a(center, gradient, information, loglik); }
+};
+struct ModeMove {
+    int term, level, block;
+    std::vector<Mode> modes;
+    uint64_t attempts = 0, accepted = 0;
+    template<class A> void serialize(A& a) { a(term, level, block, modes, attempts, accepted); }
+};
+struct Replica {
+    State state;
+    std::vector<RNG> rngs;
+    int sweeps = 0;
+    template<class A> void serialize(A& a) { a(state, state.beta, rngs, sweeps); }
+};
+struct Tempering {
+    std::vector<Replica> hot;
+    std::vector<RNG> exchange;
+    Vec attempts, accepted;
+    template<class A> void serialize(A& a) { a(hot, exchange, attempts, accepted); }
 };
 struct SamplerRun {
     uint64_t fingerprint=0;
@@ -132,6 +157,8 @@ struct SamplerRun {
     DirectionalMove directional;
     MapTraining training;
     LocalHMCTuning local_hmc;
+    std::vector<ModeMove> modes;
+    Tempering tempering;
     Mat fixed_tuning;
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;

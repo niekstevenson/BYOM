@@ -112,6 +112,42 @@ held hierarchy and other coefficients. This is evaluation of a fixed conditional
 kernel, not further fitting. See [CONTROLLER.md](CONTROLLER.md) for the discarded
 learning phases.
 
+## Separated posterior regions
+
+After adaptation, probe each local block along the regression directions of
+its conditional Gaussian prior. Rank secondary peaks by relative height and
+the depth of the intervening valley. The effective number of scores,
+$(\sum_s w_s)^2/\sum_s w_s^2$, sets the refit budget. When chains agree,
+discount that budget by $1-\exp(-N \max_s w_s)$ for $N$ discarded training
+draws. The scores rank blocks and do not estimate mode probabilities.
+
+An annealed particle search supplies starts alongside discarded draws.
+Fit likelihood quadratics at conditional maxima from several population
+states. Use the particles and quadratics only to construct proposals.
+
+For a selected block, combine those quadratics with the current conditional
+prior to form a Student mixture $q=\sum_i w_i q_i$. Draw the source label
+with probability $w_i q_i(x)/q(x)$ and a different destination with probability
+$w_j/(1-w_i)$. Carry the standardized residual from component $i$ to $j$.
+The component determinants cancel the map Jacobian. The Metropolis ratio is
+
+\[
+\frac{\pi(y)}{\pi(x)}\frac{q(x)}{q(y)}\frac{1-w_i}{1-w_j}.
+\]
+
+Here $\pi$ uses the conditional Gaussian density and every likelihood factor
+incident to the block. In a crossed model, the other terms stay fixed. They
+contribute to both likelihood evaluations through the cached predictors.
+
+When the last adaptation review has maximum Rhat above 1.1, use three
+independent particle searches per selected block and three heated replicas per
+chain. A discarded pilot spaces the powers by cumulative swap rejection.
+Each replica targets $p(\theta)L(\theta)^\beta$. A retained sweep updates the
+cold state and independently schedules each heated replica with probability
+one quarter. Alternating even and odd pairs exchange whole states within
+each ladder with log ratio $(\beta_i-\beta_j)(\log L_j-\log L_i)$. Swaps
+reuse raw likelihoods. Only the cold states enter the returned draws.
+
 ## Covariance-marginal level update
 
 With the auxiliary variables fixed, let

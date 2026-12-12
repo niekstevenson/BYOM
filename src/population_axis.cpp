@@ -59,7 +59,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
                                      rng ? "production" : "axis_calibration");
     for (int c : valid) {
         for (size_t k = 0; k < axis.factors.size(); ++k)
-            ratio[c] += logs(c, k) - state.loglik(c, axis.factors[k]);
+            ratio[c] += state.beta * (logs(c, k) - state.loglik(c, axis.factors[k]));
         if (!rng) continue;
         if (!(std::log(uniform((*rng)[c])) < ratio[c])) continue;
         if (axis.scale) {

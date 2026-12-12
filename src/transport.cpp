@@ -148,7 +148,7 @@ KernelStats finish_transport(Scorer &scorer, State &state,
         if (invalid[c]) continue;
         double ratio = target_change[c];
         for (int j = 0; j < F; ++j)
-            ratio += logs(c, j) - state.loglik(c, t.affected[j]);
+            ratio += state.beta * (logs(c, j) - state.loglik(c, t.affected[j]));
         if (!(std::log(uniform(rngs[c])) < std::min(ratio, 0.)))
             continue;
         out.accepted(c, 0) = 1;
@@ -460,7 +460,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
                 (local[c].row(g) - conditional_value.mean.row(g)).transpose()).transpose();
             current[c] -= conditional_value.precision_chol[g].diagonal().array().log().sum();
         }
-        for (int f : factors) current[c] += state.loglik(c, f);
+        for (int f : factors) current[c] += state.beta * state.loglik(c, f);
         momentum.row(c) = normal_vector(rng[c], D).transpose();
         width[c] = (.5 + uniform(rng[c]));
         order[c].resize(D); std::iota(order[c].begin(), order[c].end(), 0);
@@ -514,7 +514,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         const Mat logs = scorer.changed_panel(factors, state, proposed, valid,
                                               kernel, stage);
         for (int c = 0; c < C; ++c)
-            for (int f = 0; f < F; ++f) density[c] += logs(c, f);
+            for (int f = 0; f < F; ++f) density[c] += state.beta * logs(c, f);
         for (int c = 0; c < C; ++c) {
             const int j = order[c][slot];
             const double loss = current[c] - density[c];

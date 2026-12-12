@@ -600,6 +600,18 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
             _["reference_fits"] = double(run.population_reference_fits),
             _["bracket_steps"] = double(run.population_brackets), _["stability"] = stability),
         _["wall_seconds"] = run.wall_seconds);
+    const auto& ladder = run.tempering;
+    NumericVector powers(ladder.hot.size() + 1, 1.);
+    for (size_t j = 0; j < ladder.hot.size(); ++j) powers[j+1] = ladder.hot[j].state.beta;
+    List modes;
+    for (const auto& move : run.modes) {
+        const auto& term = model.terms[move.term];
+        modes.push_back(List::create(_["term"] = term.name, _["level"] = term.level_names[move.level],
+            _["block"] = move.block + 1, _["components"] = move.modes.size(),
+            _["attempts"] = double(move.attempts), _["accepted"] = double(move.accepted)));
+    }
+    result["exploration"] = List::create(_["modes"] = modes, _["powers"] = powers,
+        _["swap_attempts"] = wrap_vector(ladder.attempts), _["swaps"] = wrap_vector(ladder.accepted));
     if (!run.local_transport.empty()) {
         NumericMatrix fit = wrap_matrix(run.local_transport.diagnostics());
         colnames(fit) = CharacterVector::create("term", "level", "block", "nonlinear_components",
@@ -619,10 +631,13 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     byom::Scorer scorer(model, likelihood_values(model, likelihoods));
     auto o = sampler_options(options);
     bool progress = option<bool>(options, "progress", false);
+    int report = 0;
     auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string& stage, int iteration) {
         Rcpp::checkUserInterrupt();
-        if (progress && (stage == "production" || iteration % 100 == 0))
+        if (progress && (stage == "production" ? iteration >= report : iteration % 100 == 0)) {
             Rcpp::Rcout << stage << ": " << iteration << "\n";
+            if (stage == "production") report = iteration + 100;
+        }
     });
     return sampler_result(model, o, run);
 }

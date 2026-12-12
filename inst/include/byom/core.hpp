@@ -66,6 +66,8 @@ struct State {
     Mat fixed, effects, covariance;
     std::vector<Mat> predictors;
     Mat loglik;
+    // The cache is always unpowered. Only hot replicas have a nonunit power.
+    double beta = 1;
     int chains() const { return static_cast<int>(fixed.rows()); }
     template<class A> void serialize(A& a) {a(fixed,effects,covariance,predictors,loglik);}
 };

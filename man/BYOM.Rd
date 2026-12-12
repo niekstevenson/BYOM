@@ -117,8 +117,12 @@ selected at the incumbent for radial Gaussian elliptical slice if the draw falls
 outside the slice. Both steps use the same height and the true likelihood and
 prior divided by the full mixture density, including the Jacobian in each powered
 component. Reference conditioning uses the held hierarchy and other coefficients; fitted map
-parameters remain fixed during retained sampling. Native chains then run
-independently with shared read-only geometry. Checkpoints retain fitted maps,
+parameters remain fixed during retained sampling. For blocks with separated
+peaks, discarded particle searches train proposals that jump between regions.
+Each jump scores one alternative per affected factor and chain.
+If maximum Rhat exceeds 1.1 at the last adaptation review, each chain also
+exchanges states with heated replicas. Only draws at the original likelihood
+power enter the result. Checkpoints retain the fitted proposals, replica states,
 unfinished adaptation history, tuning and RNG states.
 C++ mapping extensions support ordered premap,
 pretransform and posttransform operations; no EMC2 dependency is required.}
@@ -132,7 +136,9 @@ The pilot groups these steps to match the likelihood cost of an ordinary sweep.
 \code{population_axes} gives the frozen step sizes and
 per-sweep frequencies of single-coefficient mean and scale proposals.
 \code{stage_cost$axis_calibration} records their discarded likelihood evaluations.
-Draw arrays place chain and iteration first.
+\code{exploration} reports selected blocks, jump attempts and acceptances,
+likelihood powers and adjacent swap counts. A single power of one indicates
+that tempering was inactive. Draw arrays place chain and iteration first.
 Use \code{\link{draws}} for parameter selections and ordinary covariance matrices.
 diagnostics returns rank-normalized split Rhat and bulk effective sample sizes.}
 \examples{

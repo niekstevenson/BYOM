@@ -316,7 +316,7 @@ KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::
         for (int c = 0; c < C; ++c) {
             Vec x = current.row(c).transpose();
             cached[c] = prior(x);
-            for (int f : b.affected) cached[c] += state.loglik(c, f);
+            for (int f : b.affected) cached[c] += state.beta * state.loglik(c, f);
             cached[c] += transport->fixed_transform(x, true, block);
             mapped.row(c) = x.transpose();
         }
@@ -340,7 +340,7 @@ KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::
             Mat evaluated = scorer.changed_panel(b.affected, state, predictors, chains, "fixed:" + b.name, stage);
             for (int i = 0; i < points.rows(); ++i) {
                 logs.row(chains[i]) = evaluated.row(chains[i]);
-                target[i] += evaluated.row(chains[i]).sum();
+                target[i] += state.beta * evaluated.row(chains[i]).sum();
             }
             return target;
         });
@@ -379,7 +379,7 @@ KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::
     std::iota(chains.begin(), chains.end(), 0);
     Mat logs = scorer.changed_panel(b.affected, state, predictors, chains, "fixed:" + b.name, stage);
     for (int j = 0; j < int(b.affected.size()); ++j)
-        ratio += logs.col(j) - state.loglik.col(b.affected[j]);
+        ratio += state.beta * (logs.col(j) - state.loglik.col(b.affected[j]));
     KernelStats stats;
     stats.accepted = Mat::Zero(C, 1);
     stats.squared_jump = Mat::Zero(C, 1);
@@ -507,7 +507,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             };
             weights(c, 0) = priors[c].log_density(x) - log_proposal(x);
             for (int f : factors)
-                weights(c, 0) += state.loglik(c, f);
+                weights(c, 0) += state.beta * state.loglik(c, f);
             for (int k = 0; k < K; ++k) {
                 const auto &ref = references[std::uniform_int_distribution<int>(
                     0, references.size() - 1)(rngs[c])];
@@ -537,7 +537,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                                           "term:" + t.name, stage);
             for (int c = 0; c < C; ++c)
                 for (int k = 0; k < K; ++k)
-                    weights(c, k + 1) += logs(c * K + k, j);
+                    weights(c, k + 1) += state.beta * logs(c * K + k, j);
         }
         for (int c = 0; c < C; ++c) {
             Vec probabilities = (weights.row(c).array() - weights.row(c).maxCoeff()).exp();
@@ -626,7 +626,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             const Vec x = current.row(c).transpose();
             double ll = 0;
             for (int f : factors) ll += state.loglik(c, f);
-            threshold[c] = ll + priors[c].log_density(x) -
+            threshold[c] = state.beta * ll + priors[c].log_density(x) -
                            log_reference(x, c) + std::log(uniform(rngs[c]));
         };
         auto initialize_ellipse = [&](int c) {
@@ -723,7 +723,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             for (int r = 0; r < n; ++r) {
                 int c = pending[r];
                 Vec x = endpoints.row(r).transpose();
-                double residual = logs.row(r).sum() + priors[c].log_density(x) -
+                double residual = state.beta * logs.row(r).sum() + priors[c].log_density(x) -
                                   log_reference(x, c);
                 if (residual > threshold[c]) {
                     candidate.row(c) = endpoints.row(r);
@@ -758,7 +758,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             proposed[j] = state.predictors[f] + change * design[f].transpose();
             proposed_logs.col(j) = scorer.changed(f, state.predictors[f], proposed[j],
                                                   state.loglik.col(f), "term:" + t.name, stage);
-            ratio += proposed_logs.col(j) - state.loglik.col(f);
+            ratio += state.beta * (proposed_logs.col(j) - state.loglik.col(f));
         }
     }
     for (int c = 0; c < C; ++c) {

@@ -48,6 +48,9 @@ public:
   FixedGuide(const FixedBlock&, const Guide&);
   Candidate candidate(RNG&, const Vec&, double scale, const Mat& predictors) const;
 };
+void quadratic_stencil(Mat&, int start, const Vec& anchor, const Vec& step, const std::vector<int>& columns);
+void quadratic_derivatives(const Vec& values, double baseline, const Vec& step,
+                           const std::vector<int>& columns, Vec& gradient, Mat& precision);
 Guide fit_quadratic(Scorer &, const State &, int components = 4,
                     const std::string &stage = "construction",
                     const std::vector<int> &selected = {});

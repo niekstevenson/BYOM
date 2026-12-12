@@ -345,6 +345,49 @@ Candidate FixedGuide::candidate(RNG& rng, const Vec& current, double scale, cons
   });
 }
 
+void quadratic_stencil(Mat& rows, int k, const Vec& anchor, const Vec& step,
+                       const std::vector<int>& columns) {
+  const int q = columns.size();
+  for (int j = 0; j < q; ++j)
+    for (int sign : {1, -1}) {
+      rows.row(k) = anchor.transpose();
+      rows(k++, columns[j]) += sign * step[columns[j]];
+    }
+  for (int j = 0; j < q; ++j)
+    for (int l = 0; l < j; ++l)
+      for (auto signs : std::initializer_list<std::pair<int, int>>{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}) {
+        rows.row(k) = anchor.transpose();
+        rows(k, columns[j]) += signs.first * step[columns[j]];
+        rows(k++, columns[l]) += signs.second * step[columns[l]];
+      }
+}
+
+void quadratic_derivatives(const Vec& values_c, double baseline, const Vec& step,
+                           const std::vector<int>& columns, Vec& gradient, Mat& precision) {
+  const int q = columns.size();
+  gradient = Vec::Zero(q);
+  precision = Mat::Zero(q, q);
+  if (values_c.allFinite()) {
+    for (int j = 0; j < q; ++j) {
+      gradient[j] = (values_c[2 * j] - values_c[2 * j + 1]) / (2 * step[columns[j]]);
+      precision(j, j) =
+          -(values_c[2 * j] - 2 * baseline + values_c[2 * j + 1]) / (step[columns[j]] * step[columns[j]]);
+    }
+    int k = 2 * q;
+    for (int j = 0; j < q; ++j)
+      for (int l = 0; l < j; ++l) {
+        precision(j, l) = precision(l, j) =
+            -(values_c[k] - values_c[k + 1] - values_c[k + 2] + values_c[k + 3]) /
+            (4 * step[columns[j]] * step[columns[l]]);
+        k += 4;
+      }
+    Eigen::SelfAdjointEigenSolver<Mat> es(precision);
+    Vec eig = es.eigenvalues();
+    precision = symmetric(es.eigenvectors() * eig.cwiseMax(0).asDiagonal() *
+                          es.eigenvectors().transpose());
+  }
+}
+
 Guide fit_quadratic(Scorer &scorer, const State &state, int components,
                     const std::string &stage, const std::vector<int> &selected) {
   const int factors = state.predictors.size(), p = state.predictors[0].cols();
@@ -379,45 +422,14 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
       out.components[c].anchors[f] = anchor;
       steps.push_back(step);
       baseline[c] = state.loglik(order[c], f);
-      int k = c * probes;
-      for (int j = 0; j < q; ++j)
-        for (int sign : {1, -1}) {
-          rows.row(k) = anchor.transpose();
-          rows(k++, columns[j]) += sign * step[columns[j]];
-        }
-      for (int j = 0; j < q; ++j)
-        for (int l = 0; l < j; ++l)
-          for (auto signs : std::vector<std::pair<int, int>>{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}) {
-            rows.row(k) = anchor.transpose();
-            rows(k, columns[j]) += signs.first * step[columns[j]];
-            rows(k++, columns[l]) += signs.second * step[columns[l]];
-          }
+      quadratic_stencil(rows, c * probes, anchor, step, columns);
     }
     const Vec values = scorer.score(f, rows, "quadratic:" + stage, stage);
     for (int c = 0; c < components; ++c) {
-      Vec gradient = Vec::Zero(q);
-      Mat precision = Mat::Zero(q, q);
-      Vec values_c = values.segment(c * probes, probes);
-      if (values_c.allFinite()) {
-        const Vec &step = steps[c];
-        for (int j = 0; j < q; ++j) {
-          gradient[j] = (values_c[2 * j] - values_c[2 * j + 1]) / (2 * step[columns[j]]);
-          precision(j, j) =
-              -(values_c[2 * j] - 2 * baseline[c] + values_c[2 * j + 1]) / (step[columns[j]] * step[columns[j]]);
-        }
-        int k = 2 * q;
-        for (int j = 0; j < q; ++j)
-          for (int l = 0; l < j; ++l) {
-            precision(j, l) = precision(l, j) =
-                -(values_c[k] - values_c[k + 1] - values_c[k + 2] + values_c[k + 3]) /
-                (4 * step[columns[j]] * step[columns[l]]);
-            k += 4;
-          }
-        Eigen::SelfAdjointEigenSolver<Mat> es(precision);
-        Vec eig = es.eigenvalues();
-        precision = symmetric(es.eigenvectors() * eig.cwiseMax(0).asDiagonal() *
-                              es.eigenvectors().transpose());
-      }
+      Vec gradient;
+      Mat precision;
+      quadratic_derivatives(values.segment(c * probes, probes), baseline[c], steps[c],
+                            columns, gradient, precision);
       auto& chart = out.components[c];
       chart.gradients[f] = Vec::Zero(p);
       chart.precisions[f] = Mat::Zero(p, p);

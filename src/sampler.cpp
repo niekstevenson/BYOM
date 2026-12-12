@@ -4,7 +4,7 @@
 #include "proposal_tape.hpp"
 #include "population_axis.hpp"
 #include "directional.hpp"
-#include "local_hmc.hpp"
+#include "exploration.hpp"
 #include <filesystem>
 #include <fstream>
 #include <tbb/global_control.h>
@@ -158,13 +158,6 @@ void refresh_independence(const Model &m, Scorer &scorer, SamplerRun &run,
                     run.local.terms[t].rows[l] += rows[f] / users[f];
     run.local.previous_rows += rows.sum();
 }
-struct SweepStats {
-    std::vector<KernelStats> fixed, terms, hamiltonian, coordinate, scalar;
-    std::vector<std::vector<uint64_t>> level_rows;
-    uint64_t rows = 0, background_rows = 0;
-    Vec fixed_jump, other_jump;
-    std::vector<Vec> coordinate_jump, background_jump, local_jump;
-};
 // Fitted coefficient locations, unchanged by centered hierarchy updates.
 Mat location_projection(const Model& m) {
     const int p = m.fixed_dimension;
@@ -776,7 +769,7 @@ struct ChainExecutor {
 void save_checkpoint(const std::string &path, const SamplerRun &run) {
     std::ostringstream memory(std::ios::binary);
     Writer archive(memory);
-    archive(run, run.directional, run.training, run.local_hmc);
+    archive(run, run.directional, run.training, run.local_hmc, run.modes, run.tempering);
     std::string payload = memory.str();
     std::filesystem::path destination(path);
     if (destination.has_parent_path())
@@ -786,7 +779,7 @@ void save_checkpoint(const std::string &path, const SamplerRun &run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-29"), uint32_t(0x01020304),
+        header(std::string("BYOM-native-checkpoint-30"), uint32_t(0x01020304),
                uint64_t(payload.size()), checksum(payload));
         file.write(payload.data(), payload.size());
         file.flush();
@@ -809,7 +802,7 @@ SamplerRun load_checkpoint(const std::string &path) {
     uint32_t endian;
     uint64_t size, digest;
     header(magic, endian, size, digest);
-    if ((magic != "BYOM-native-checkpoint-29" && magic != "BYOM-native-checkpoint-28" && magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
+    if ((magic != "BYOM-native-checkpoint-30" && magic != "BYOM-native-checkpoint-29" && magic != "BYOM-native-checkpoint-28" && magic != "BYOM-native-checkpoint-24" && magic != "BYOM-native-checkpoint-22" && magic != "BYOM-native-checkpoint-21" && magic != "BYOM-native-checkpoint-20") || endian != 0x01020304)
         throw std::runtime_error("unsupported native checkpoint format");
     if (size > std::filesystem::file_size(path))
         throw std::runtime_error("invalid checkpoint payload size");
@@ -832,7 +825,8 @@ SamplerRun load_checkpoint(const std::string &path) {
         archive(result.local_hmc.frequency);
     }
     if (magic == "BYOM-native-checkpoint-28") archive(result.local_hmc.charts, result.local_hmc.frequency);
-    if (magic == "BYOM-native-checkpoint-29") archive(result.local_hmc);
+    if (magic == "BYOM-native-checkpoint-29" || magic == "BYOM-native-checkpoint-30") archive(result.local_hmc);
+    if (magic == "BYOM-native-checkpoint-30") archive(result.modes, result.tempering);
     if (!archive.complete())
         throw std::runtime_error("checkpoint contains extra data");
     return result;
@@ -996,14 +990,23 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
         if (!run.production_started && !m.associations.empty()) location = location_projection(m);
         std::unique_ptr<ChainExecutor> executor;
         std::unique_ptr<LevelExecutor> levels;
-        if (native_chains) executor.reset(new ChainExecutor(m, scorer, o, associated, location));
-        else levels.reset(new LevelExecutor(scorer, o.chains, o.cores));
+        if (run.tempering.hot.empty()) {
+            if (native_chains) executor = std::make_unique<ChainExecutor>(m, scorer, o, associated, location);
+            else levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
+        }
         prepare_direction(m, run.directional);
         std::vector<PopulationAxis> axes;
         if (run.axes.cumulative.size()) axes = population_axes(m);
         Methods full;
         for (const auto& term : m.terms)
             full.emplace_back(term.levels(), term.local_dimension());
+        const FrozenSweep frozen_sweep = [&](Scorer& pilot, State& state, std::vector<RNG>& rng,
+                                              LevelExecutor& trial, int i) {
+            const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
+            return transition(m, pilot, state, rng, run, full, run.warmup_completed + run.adapt_completed + i,
+                              "production", geometry, fixed_geometry, o, associated, trial, map, location, axes);
+        };
+        std::unique_ptr<ReplicaExchange> exchange;
         auto advance = [&](int index, const std::string& stage, bool adapt, int count,
                            const auto& observe, bool batched = false) {
             auto* chains = batched ? nullptr : executor.get();
@@ -1012,8 +1015,13 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
             if (chains) chains->advance(run,methods,count,index,stage,geometry,fixed_geometry,map,axes);
             for (int i=0; i<count; ++i) {
-                auto stats = chains ? chains->merge(run,i)
-                    : transition(m,scorer,run.state,run.rngs,run,methods,index+i,stage,geometry,fixed_geometry,o,associated,*levels,map,location,axes);
+                SweepStats stats;
+                if (chains) stats = chains->merge(run, i);
+                else if (exchange)
+                    stats = exchange->step(scorer, run, run.rngs, frozen_sweep, run.draws.fixed.size());
+                else
+                    stats = transition(m, scorer, run.state, run.rngs, run, methods, index + i, stage,
+                                       geometry, fixed_geometry, o, associated, *levels, map, location, axes);
                 observe_sweep(m,run,stats,methods,index+i,stage,adapt,o);
                 observe();
                 if (stage == "adaptation" && run.directional.association >= 0)
@@ -1159,12 +1167,16 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             axes = population_axes(m);
             calibrate_population_axes(m, scorer, run, axes, location);
             set_production_scan_widths(run, scorer.stage_cost, geometry);
-            calibrate_local_hmc(m, scorer, run, o, [&](Scorer& pilot, State& state, std::vector<RNG>& rng,
-                                                    LevelExecutor& trial, int i) {
-                const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
-                transition(m, pilot, state, rng, run, full, run.warmup_completed + run.adapt_completed + i,
-                           "production", geometry, fixed_geometry, o, associated, trial, map, location, axes);
-            });
+            if (!m.terms.empty() && !run.training.reviews.empty()) {
+                discover_modes(scorer, run, o);
+                if (run.training.disagreement()) {
+                    executor.reset();
+                    levels.reset();
+                    calibrate_local_hmc(m, scorer, run, o, frozen_sweep);
+                    exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
+                    exchange->calibrate(scorer, run, o, frozen_sweep);
+                }
+            }
             run.training.states.clear();
             run.training.logs.clear();
             if (executor) executor->finish_learning();
@@ -1177,6 +1189,8 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             save();
         } else {
             set_production_scan_widths(run, scorer.stage_cost, geometry);
+            if (!run.tempering.hot.empty())
+                exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
         }
         if (executor && run.local_hmc.frequency > 0)
             levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
@@ -1189,6 +1203,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 o.checkpoint_every - completed % o.checkpoint_every,
                 run.windows.length});
             bool batched = false;
+            if (exchange || !run.modes.empty()) count = 1;
             if (executor && levels) {
                 // All chains use the same frozen schedule. Evaluate HMC endpoints
                 // together at each site and leave ordinary runs chain-parallel.
@@ -1199,6 +1214,7 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                 count = span;
             }
             advance(index,"production",false,count,[&] {
+                if (!exchange) move_modes(scorer, run.state, run.rngs, run.modes);
                 run.draws.fixed.push_back(run.state.fixed);
                 run.draws.effects.push_back(run.state.effects);
                 run.draws.covariance.push_back(run.state.covariance);
