@@ -4,7 +4,7 @@ Title: Bring Your Own Model to Factorized Hierarchical Sampling
 Version: 0.1.0
 Authors@R: person("Niek", "Stevenson", role = c("aut", "cre"), email = "niek.stevenson@gmail.com")
 Description: Native likelihood-corrected Monte Carlo sampling for additive Gaussian
-    mixed models with full Huang-Wand covariance priors and value-only likelihoods.
+    mixed models with Huang-Wand or LKJ covariance priors and value-only likelihoods.
     Provides native design construction, factorized model compilation, adaptive
     proposal guides and staged parameter mapping for custom compiled models.
     Maps joint prior and posterior draws and computes analytic population

@@ -252,8 +252,8 @@ CoefficientModels compile_coefficient_model(
         term.coefficient_names = block.second;
         term.level_names = groups.names;
         term.grouping_variables = {group};
-        term.df = prior.df;
-        term.scale.resize(columns.size());
+        term.covariance.df = prior.df;
+        term.covariance.scale.resize(columns.size());
         term.membership = IVec::LinSpaced(G, 0, G - 1);
         Mat incidence = Mat::Zero(K, columns.size());
         for (int j = 0; j < int(columns.size()); ++j) {
@@ -262,7 +262,7 @@ CoefficientModels compile_coefficient_model(
                 throw std::invalid_argument("covariance blocks must partition coefficients");
             assigned[k] = true;
             incidence(k, j) = 1;
-            term.scale[j] = scales[k];
+            term.covariance.scale[j] = scales[k];
         }
         term.design.assign(G, incidence);
         model.terms.push_back(std::move(term));

@@ -27,9 +27,9 @@ Model prior_model() {
     term.level_names = {"one", "two"};
     term.membership = IVec::LinSpaced(2, 0, 1);
     term.design.assign(2, Mat::Identity(3, 3));
-    term.df = 2.;
-    term.scale.resize(3);
-    term.scale << .4, .9, 1.3;
+    term.covariance.df = 2.;
+    term.covariance.scale.resize(3);
+    term.covariance.scale << .4, .9, 1.3;
     model.terms.push_back(term);
     model.compile();
     return model;
@@ -85,7 +85,7 @@ int main() {
     // P(tau_j <= A_j sqrt(2 p^2/(1-p^2))) = p, even in this 3D covariance prior.
     for (int j = 0; j < 3; ++j)
         for (double p : {.2, .5, .8}) {
-            double quantile = model.terms[0].scale[j] * std::sqrt(2 * p * p / (1 - p * p));
+            double quantile = model.terms[0].covariance.scale[j] * std::sqrt(2 * p * p / (1 - p * p));
             double observed =
                 (draws.covariance.col(j).array() <= std::log(quantile)).cast<double>().mean();
             maximum = std::max(maximum, std::abs(observed - p) / std::sqrt(p * (1 - p) / n));

@@ -280,16 +280,16 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
         }
         for (int c = 0; c < C; ++c)
             for (int i = 0; i < N; ++i) {
-                const Mat factor = unpack_covariance(history[i].covariance.row(c)
-                    .segment(term.covariance_offset, term.covariance_dimension()).transpose(), term.dimension());
+                const Mat factor = term.covariance.factor(history[i].covariance.row(c)
+                    .segment(term.covariance_offset, term.covariance_dimension()).transpose());
                 if (std::floor((i + 1) * collapsed[t]) > std::floor(i * collapsed[t])) {
                     // Re-augment each saved posterior state before discarding its covariance.
-                    const Vec auxiliary = hw_auxiliary(fitting_rng, factor, term.df, term.scale);
+                    const Vec auxiliary = hw_auxiliary(fitting_rng, factor, term.covariance.df, term.covariance.scale);
                     Mat values(term.levels(), term.dimension());
                     for (int g = 0; g < term.levels(); ++g)
                         values.row(g) = history[i].effects.row(c).segment(
                             term.effect_offset + g * term.dimension(), term.dimension());
-                    detail::ScatterScan scan(values, auxiliary, term.df);
+                    detail::ScatterScan scan(values, auxiliary, term.covariance.df);
                     auto& outside = complements[t][c * N + i];
                     for (int begin = 0; begin < term.levels(); begin += tile_size) {
                         const int end = std::min(begin + tile_size, term.levels());
@@ -362,7 +362,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
                             detail::add_outer_product(factor, state.effects.row(c).segment(
                                 t.effect_offset + g * t.dimension(), t.dimension()).transpose());
                     collapsed = TrainingPrior(factor, precision(factor), block,
-                                               t.df + t.levels() - (batch_end - batch_begin));
+                                               t.covariance.df + t.levels() - (batch_end - batch_begin));
                     prior = &collapsed;
                 }
                 const auto values = state.effects.row(c).segment(t.effect_offset + level * t.dimension(), t.dimension());

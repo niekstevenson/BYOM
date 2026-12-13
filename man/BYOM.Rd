@@ -8,16 +8,16 @@
 \alias{native_likelihood}
 \title{Native sampling for factorized Gaussian mixed models}
 \description{BYOM constructs additive Gaussian hierarchies and samples using
-native, batched, value-only likelihood callbacks with full Huang--Wand covariance priors.}
+native, batched, value-only likelihood callbacks with Huang--Wand or LKJ covariance priors.}
 \usage{
 byom_model(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
   fixed_prior_scale = 10, huang_wand_df = 2, huang_wand_scale = 1,
   observation_count = 1L, target_id = "", contrasts = list(),
-  links = character(), offset = 0, multiplier = 1)
+  links = character(), offset = 0, multiplier = 1, covariance = NULL)
 byom_graph(response_names, factors, fixed = list(), random = list(),
   likelihoods = list(), target_id = "", associations = list(), shifts = list(),
   data = NULL, grouping = character(), links = character(),
-  offset = 0, multiplier = 1)
+  offset = 0, multiplier = 1, covariance = NULL)
 design_matrix(formula, data, contrasts = list())
 native_likelihood(pointer, observations = NULL)
 sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
@@ -58,6 +58,8 @@ rule as links: natural parameter = offset + multiplier times link(eta).}
 \item{likelihood, likelihoods}{One native provider or a list of providers. May be omitted for prior draws and parameter mapping; posterior sampling requires a provider for every factor.}
 \item{associations, shifts}{Optional certified structural declarations for an explicit graph. Associations contain name, fixed and term indices, and a list of coefficient maps. Shifts contain name, positive and negative term indices, and their direction vectors. Indices are one-based.}
 \item{fixed_prior_mean, fixed_prior_scale}{Mean and standard deviation for independent Gaussian coefficients in the formula constructor.}
+\item{covariance}{A \code{\link{huang_wand}()} or \code{\link{lkj}()} prior,
+or a named list by grouping factor or term.}
 \item{huang_wand_df, huang_wand_scale}{Huang--Wand degrees of freedom and scale.}
 \item{observation_count}{Number of elementary observations represented by each factor.}
 \item{target_id}{Stable target identifier, required for checkpointing.}
@@ -67,7 +69,7 @@ contrast functions or their names are also accepted, as in \code{stats::model.ma
 \item{factors}{List of declarations with name, evaluator, data_index and observation_count. Optional columns selects predictor channels passed to the provider, in declaration order; omitted or empty passes all channels. R indices are one-based.}
 \item{fixed}{List of blocks with name, coefficient_names, design, prior_mean and prior_covariance. Each design is a list of predictor-by-coefficient matrices, one per factor.}
 \item{random}{List of terms with name, coefficient_names, level_names, membership,
-design, df and scale. Membership is one-based, with NA for absent incidence.
+design and optional df and scale. Membership is one-based, with NA for absent incidence.
 When reporting data have multiple grouping columns, each term declares its
 \code{grouping_variables} tuple for mapped population variance/covariance/correlation.
 A single grouping column is inferred.}

@@ -99,9 +99,8 @@ Rcpp::List cpp_hypothesis_normal(Rcpp::List graph, Rcpp::List draws,
         for (int c = 0; c < chains; ++c) {
             const R_xlen_t sample = c + R_xlen_t(chains) * n;
             const byom::Vec beta_draw = row(beta, sample, block.offset, block.dimension());
-            const byom::Mat precision = byom::precision(byom::unpack_covariance(
-                row(covariance, sample, term.covariance_offset, term.covariance_dimension()),
-                term.dimension()));
+            const byom::Mat precision = byom::precision(term.covariance.factor(
+                row(covariance, sample, term.covariance_offset, term.covariance_dimension())));
             // Holding alpha_g = u_g + H_g beta fixes every likelihood predictor.
             byom::Mat Q = prior_precision;
             byom::Vec natural = prior_natural;

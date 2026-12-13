@@ -29,8 +29,7 @@ struct Site {
     Context context(const Mat& effects, const Mat& covariance, int c) const {
         const int d = block.dimension();
         const Mat P = precision(
-            unpack_covariance(covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()),
-                              term.dimension()));
+            term.covariance.factor(covariance.row(c).segment(term.covariance_offset, term.covariance_dimension())));
         if (block.other.empty())
             return {(offset.row(c) + effects.row(c).segment(first, d)).transpose(), offset.row(c).transpose(),
                     P};
@@ -317,7 +316,7 @@ void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move
     // Search from the model's broader prior scale, then fit at actual draws.
     Target search = target;
     const auto& t = site.term;
-    Mat V = t.scale.array().square().matrix().asDiagonal();
+    Mat V = t.covariance.scale.array().square().matrix().asDiagonal();
     Vec center = Vec::Zero(t.dimension());
     for (const auto& a : m.associations)
         if (a.term == move.term) {

@@ -127,8 +127,8 @@ Model model() {
     t.level_names = {"one", "two"};
     t.membership.resize(4);
     t.membership << 0, 0, 1, 1;
-    t.df = 8.;
-    t.scale = Vec::Constant(2, .6);
+    t.covariance.df = 8.;
+    t.covariance.scale = Vec::Constant(2, .6);
     for (int f = 0; f < 4; ++f) {
         m.factors.push_back({"participant-task-" + std::to_string(f), 0, f, 1});
         Mat design = Mat::Zero(2, 2);
@@ -186,7 +186,7 @@ State hierarchical_starts(const Model &m, int chains) {
     state.covariance.resize(chains, 3);
     for (int c = 0; c < chains; ++c) {
         for (;;) {
-            const Mat lower = hw_prior_factor(rng, 2, term.df, term.scale);
+            const Mat lower = hw_prior_factor(rng, 2, term.covariance.df, term.covariance.scale);
             double loglik = 0.;
             for (int g = 0; g < 2; ++g) {
                 const Vec value = lower * normal_vector(rng, 2);

@@ -139,8 +139,10 @@ int main() {
   for (double log_scale : {-2., 0., 2.}) {
     const Vec packed = Vec::Constant(1, log_scale), scale = Vec::Ones(1);
     const Mat zero = Mat::Zero(1, 1), slope = Mat::Constant(1, 1, 3.);
-    const auto tilted = collapsed_reference(packed, slope, {zero}, scale, 2.);
-    const auto flat = collapsed_reference(packed, zero, {zero}, scale, 2.);
+    Covariance prior;
+    prior.scale = scale;
+    const auto tilted = prior.reference<false>(packed, slope, {zero}).first;
+    const auto flat = prior.reference<false>(packed, zero, {zero}).first;
     const double increase = 9. * std::exp(2 * log_scale);
     require(std::abs(tilted - flat - .5 * increase) < 1e-10);
   }

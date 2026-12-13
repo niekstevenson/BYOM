@@ -22,12 +22,12 @@ CollapsedPrior::CollapsedPrior(const Model& model)
     for (int k = 0; k < int(model.terms.size()); ++k) {
         const auto& term = model.terms[k];
         const int d = term.dimension(), n = term.levels();
-        const double v = term.df + d - 1;
+        const double v = term.covariance.df + d - 1;
         offsets_.push_back(dimension_); dimension_ += d;
-        inverse_scale_squares_.push_back(term.scale.array().square().inverse().matrix());
-        constants_[k] = -.5 * n * d * std::log(2 * pi * term.df) +
+        inverse_scale_squares_.push_back(term.covariance.scale.array().square().inverse().matrix());
+        constants_[k] = -.5 * n * d * std::log(2 * pi * term.covariance.df) +
             multigamma(.5 * (v + n), d) - multigamma(.5 * v, d) -
-            term.scale.array().log().sum() - d * std::lgamma(.5);
+            term.covariance.scale.array().log().sum() - d * std::lgamma(.5);
     }
 }
 Mat CollapsedPrior::augment(const Mat& packed, uint64_t seed) const {
@@ -39,10 +39,10 @@ Mat CollapsedPrior::augment(const Mat& packed, uint64_t seed) const {
     for (int i = 0; i < packed.rows(); ++i)
         for (int k = 0; k < int(model_.terms.size()); ++k) {
             const auto& term = model_.terms[k];
-            Mat factor = unpack_covariance(packed.row(i).segment(q + term.covariance_offset,
-                term.covariance_dimension()).transpose(), term.dimension());
+            Mat factor = term.covariance.factor(packed.row(i).segment(q + term.covariance_offset,
+                term.covariance_dimension()).transpose());
             result.row(i).segment(offsets_[k], term.dimension()) =
-                hw_auxiliary(rng, factor, term.df, term.scale).array().log().matrix().transpose();
+                hw_auxiliary(rng, factor, term.covariance.df, term.covariance.scale).array().log().matrix().transpose();
         }
     return result;
 }
@@ -76,7 +76,7 @@ Vec CollapsedPrior::evaluate(const Mat& samples, int cores) const {
                 const auto& term = model_.terms[k]; auto& s = terms[k];
                 const int d = term.dimension(), n = term.levels();
                 s.logs = samples.row(row).segment(offsets_[k], d).transpose();
-                s.scale = ((.5 * s.logs.array()).exp() / std::sqrt(2 * term.df)).matrix();
+                s.scale = ((.5 * s.logs.array()).exp() / std::sqrt(2 * term.covariance.df)).matrix();
                 for (int g = 0; g < n; ++g)
                     s.weighted.row(g) = samples.row(row).segment(model_.fixed_dimension + term.effect_offset + g * d, d);
                 s.weighted.array().rowwise() *= s.scale.transpose().array();
@@ -84,7 +84,7 @@ Vec CollapsedPrior::evaluate(const Mat& samples, int cores) const {
                 s.gram.diagonal().array() += 1.; s.factor.compute(s.gram);
                 if (s.factor.info() != Eigen::Success) { value = neg_inf; break; }
                 value += constants_[k] + .5 * (n - 1) * s.logs.sum() -
-                    (term.df + d - 1 + n) * s.factor.matrixLLT().diagonal().array().log().sum() -
+                    (term.covariance.df + d - 1 + n) * s.factor.matrixLLT().diagonal().array().log().sum() -
                     ((-s.logs.array()).exp() * inverse_scale_squares_[k].array()).sum();
             }
             result[row] = std::isfinite(value) ? value : neg_inf;
@@ -93,7 +93,7 @@ Vec CollapsedPrior::evaluate(const Mat& samples, int cores) const {
     return result;
 }
 PreparedPrior::PreparedPrior(const Model &model)
-    : model_(model), covariance_constants_(model.terms.size()), log_degrees_(model.terms.size()),
+    : model_(model), log_inverse_scales_(model.terms.size()), covariance_constants_(model.terms.size()), log_degrees_(model.terms.size()),
       gaussian_constant_(-.5 * (model.fixed_dimension + model.effect_dimension) *
                          std::log(2 * pi)) {
     for (const auto &block : model.fixed) {
@@ -104,15 +104,16 @@ PreparedPrior::PreparedPrior(const Model &model)
     for (int k = 0; k < int(model.terms.size()); ++k) {
         const auto &term = model.terms[k];
         const int d = term.dimension();
-        const double df = term.df + d - 1, shape = .5 * (term.df + d);
-        log_degrees_[k] = std::log(term.df);
+        if (!term.covariance.conjugate()) continue;
+        const double df = term.covariance.df + d - 1, shape = .5 * (term.covariance.df + d);
+        log_degrees_[k] = std::log(term.covariance.df);
         double multi_gamma = .25 * d * (d - 1) * std::log(pi);
         for (int j = 0; j < d; ++j)
             multi_gamma += std::lgamma(.5 * (df - j));
         covariance_constants_[k] = .5 * d * df * log_degrees_[k] - multi_gamma +
             d * (std::log(2.) + std::lgamma(shape) - std::lgamma(.5)) -
-            term.scale.array().log().sum();
-        log_inverse_scales_.push_back(-2 * term.scale.array().log().matrix());
+            term.covariance.scale.array().log().sum();
+        log_inverse_scales_[k] = -2 * term.covariance.scale.array().log().matrix();
     }
 }
 
@@ -151,6 +152,17 @@ Vec PreparedPrior::evaluate(const Mat &packed, int cores) const {
                 const auto &term = model_.terms[k];
                 auto &scratch = terms[k];
                 const int d = term.dimension(), start = covariance_offset + term.covariance_offset;
+                if (!term.covariance.conjugate()) {
+                    const Vec x = packed.row(row).segment(start, term.covariance_dimension()).transpose();
+                    const Mat lower = term.covariance.factor(x);
+                    for (int g = 0; g < term.levels(); ++g)
+                        scratch.white.col(g) = packed.row(row).segment(
+                            effect_offset + term.effect_offset + g * d, d).transpose();
+                    lower.triangularView<Eigen::Lower>().solveInPlace(scratch.white);
+                    value += term.covariance.log_density(x) - term.levels() * lower.diagonal().array().log().sum()
+                             - .5 * scratch.white.squaredNorm();
+                    continue;
+                }
                 double log_scales = 0, log_correlation_det = 0, jacobian = 0;
                 int coordinate = start + d;
                 scratch.correlation.setZero();
@@ -178,14 +190,14 @@ Vec PreparedPrior::evaluate(const Mat &packed, int cores) const {
                 scratch.white.noalias() = scratch.inverse.triangularView<Eigen::Lower>() * scratch.effects;
                 const double log_cholesky_det = log_scales + log_correlation_det;
                 value += covariance_constants_[k] -
-                         (term.df + 2 * d + term.levels()) * log_cholesky_det +
+                         (term.covariance.df + 2 * d + term.levels()) * log_cholesky_det +
                          (d + 1) * log_scales + jacobian - .5 * scratch.white.squaredNorm();
                 for (int j = 0; j < d; ++j) {
                     const double a = log_degrees_[k] +
                         2 * std::log(scratch.inverse.col(j).stableNorm()) - 2 * packed(row, start + j),
                         b = log_inverse_scales_[k][j],
                         log_rate = std::max(a, b) + std::log1p(std::exp(-std::abs(a - b)));
-                    value -= .5 * (term.df + d) * log_rate;
+                    value -= .5 * (term.covariance.df + d) * log_rate;
                 }
                 if (!std::isfinite(value))
                     break;

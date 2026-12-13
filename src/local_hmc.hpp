@@ -11,6 +11,4 @@ void local_hmc_sweep(const Model&, State&, std::vector<RNG>&, LevelExecutor&, co
 void local_hmc_level(const Model&, Scorer&, State&, std::vector<RNG>&, int term, int level,
                      const LocalHMCTerm&, const std::vector<Mat>& precision, KernelStats&, const std::string&,
                      Mat* expected_jump);
-Mat overrelax_covariance(RNG&, const Mat& current, const Mat& effects, const Vec& auxiliary, double degrees,
-                         double correlation);
 } // namespace byom

@@ -2,7 +2,7 @@
 
 A standalone C++ sampler for additive Gaussian mixed models with expensive,
 value-only likelihoods. Unary, crossed and nested models use one factorized
-implementation with full Huang–Wand covariance priors. The R package is a thin
+implementation with Huang–Wand or LKJ covariance priors. The R package is a thin
 interface to native model construction, sampling and diagnostics.
 
 All BYOM source stays in this repository's `LMM/` directory. It has no runtime
@@ -45,10 +45,12 @@ Retained chains share only frozen guides and maps. Construction
 and guide fitting use the same total worker limit. Serial/R callbacks remain on the
 calling thread. No separate parallelism options are needed.
 
-Each random term learns an allocation between collapsed sweeps, which integrate
+Each Huang--Wand term learns an allocation between collapsed sweeps, which integrate
 covariance out and update levels sequentially, and conditional sweeps, which hold
 covariance fixed and can update levels in parallel. Both redraw covariance afterward.
-The allocation freezes before sampling. Crossed terms update in sequence.
+The allocation freezes before sampling. LKJ terms always use conditional sweeps
+and update covariance with a Metropolis-corrected Cholesky proposal.
+Crossed terms update in sequence.
 Additional hierarchy updates preserve predictors without evaluating the likelihood.
 
 The main tuning arguments are:
@@ -126,7 +128,10 @@ The same sampler learns a nonlinear transport during warmup/adaptation and uses
 frozen generalized elliptical slice updates during retained sampling.
 
 Named `mean_designs` add population regressions; omitted coefficients keep an
-intercept. `prior` specifies the Gaussian mean/covariance and Huang--Wand df/scale.
+intercept. `prior` specifies the Gaussian mean and covariance for fixed effects.
+Random effects default to Huang--Wand. Use `covariance = lkj(2, half_t(4, 0.5))`
+for independent half-t scales and an LKJ correlation matrix, or supply a named
+list of priors by grouping factor or covariance block.
 `covariance_blocks` partitions coefficient names into independent covariance blocks. Named
 `constants` contribute fixed linear offsets and are excluded from sampling;
 constant-only log-zero parameters are represented exactly. `parameter_designs()`
@@ -403,7 +408,7 @@ all queries use zero likelihood evaluations.
 specified crossed-model draw and prints full-condition and marginal variances,
 covariances and correlations on both linear and natural scales.
 
-`sample_prior()` directly samples the Gaussian/Huang–Wand prior without likelihood
+`sample_prior()` directly samples the declared prior without likelihood
 support filtering. `effects = FALSE` saves level-effect storage when only
 population moments are needed and preserves the same population draws for a
 seed. Heavy-tailed HW scales can make exponential moments overflow and their

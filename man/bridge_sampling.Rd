@@ -25,7 +25,7 @@ bridge_sampling(x, ...)
 }
 \description{
 Estimates the marginal likelihood using complete joint posterior draws,
-the declared Gaussian/Huang--Wand priors, and the original likelihood.
+the declared priors, and the original likelihood.
 Target evaluation, warping and bridge solving run in C++.
 }
 \details{
@@ -39,7 +39,9 @@ Model evidence evaluates the full prior specification. It can favor different
 models from LOO even when both calculations are correct; see the
 \href{https://mc-stan.org/loo/articles/online-only/faq.html}{loo cross-validation FAQ}.
 
-The first quarter of each chain fits two representations, and the second
+Models with any \code{\link{lkj}()} term use the conditional representation.
+When all terms use Huang--Wand priors, the first quarter of each chain fits
+two representations and the second
 quarter selects the one with lower mean log-target minus normalized Gaussian
 log-proposal density. Both targets have the same evidence, so this compares
 posterior-to-proposal Kullback--Leibler divergence. The selected representation

@@ -7,7 +7,9 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                        fixed_prior_scale = 10, huang_wand_df = 2,
                        huang_wand_scale = 1, observation_count = 1L,
                        target_id = "", contrasts = list(), links = character(),
-                       offset = 0, multiplier = 1) {
+                       offset = 0, multiplier = 1, covariance = NULL) {
+  if (!is.null(covariance) && (!missing(huang_wand_df) || !missing(huang_wand_scale)))
+    stop("specify the random-effect prior only in covariance")
   if (inherits(formulas, "formula")) formulas <- paste(deparse(formulas), collapse = " ")
   if (is.list(formulas)) formulas <- vapply(formulas, function(x) {
     if (inherits(x, "formula")) paste(deparse(x), collapse = " ") else as.character(x)
@@ -28,7 +30,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                                        huang_wand_df = huang_wand_df,
                                        huang_wand_scale = huang_wand_scale,
                                        links = links, offset = offset, multiplier = multiplier), target_id)
-  structure(c(compiled, list(likelihoods = providers)), class = "byom_model")
+  .set_covariance(structure(c(compiled, list(likelihoods = providers)), class = "byom_model"), covariance)
 }
 
 #' Construct a model from explicit numerical factor designs
@@ -36,7 +38,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
 byom_graph <- function(response_names, factors, fixed = list(), random = list(),
                        likelihoods = list(), target_id = "", associations = list(), shifts = list(),
                        data = NULL, grouping = character(), links = character(),
-                       offset = 0, multiplier = 1) {
+                       offset = 0, multiplier = 1, covariance = NULL) {
   if (inherits(likelihoods, "byom_likelihood")) likelihoods <- list(likelihoods)
   invisible(lapply(likelihoods, .check_provider))
   graph <- cpp_compile_graph(list(response_names = response_names, factors = factors,
@@ -45,7 +47,7 @@ byom_graph <- function(response_names, factors, fixed = list(), random = list(),
                                  design_data = if (is.null(data)) NULL else as.data.frame(data),
                                  grouping_variables = grouping),
                               list(links = links, offset = offset, multiplier = multiplier))
-  structure(list(graph = graph, likelihoods = likelihoods), class = "byom_model")
+  .set_covariance(structure(list(graph = graph, likelihoods = likelihoods), class = "byom_model"), covariance)
 }
 
 #' Construct an observation design using standard R formula semantics

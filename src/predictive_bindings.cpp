@@ -44,7 +44,7 @@ Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covari
                 const R_xlen_t draw = c + R_xlen_t(chains) * n;
                 for (int j = 0; j < packed.size(); ++j)
                     packed[j] = covariance[draw + stride * (term.covariance_offset + j)];
-                byom::Mat factor = byom::unpack_covariance(packed, term.dimension());
+                byom::Mat factor = term.covariance.factor(packed);
                 for (int g = 0; g < term.levels(); ++g) {
                     byom::Vec value = factor * byom::normal_vector(rng, term.dimension());
                     for (int j = 0; j < value.size(); ++j)

@@ -72,7 +72,7 @@ inline Fixture read_fixture(const std::string& path) {
     fixed.design.assign(sites, Mat::Identity(d, d));
     RandomTerm random;
     random.name = "participant"; random.coefficient_names = model.response_names;
-    random.df = read_number(input); random.scale = read_vector(input, d);
+    random.covariance.df = read_number(input); random.covariance.scale = read_vector(input, d);
     random.membership.resize(sites); random.design = fixed.design;
     for (int s = 0; s < sites; ++s) {
         std::string label; input >> label;
@@ -125,7 +125,7 @@ inline Fixture read_fixture(const std::string& path) {
                 design(column, j) = 1;
             }
             term.design.assign(sites, design);
-            term.df = read_number(input); term.scale = read_vector(input, dimension);
+            term.covariance.df = read_number(input); term.covariance.scale = read_vector(input, dimension);
             term.membership = read_vector(input, sites).cast<int>();
             model.terms.push_back(std::move(term));
         }

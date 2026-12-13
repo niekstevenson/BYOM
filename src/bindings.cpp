@@ -205,11 +205,13 @@ List model_list(const Model &m) {
         IntegerVector levels(t.membership.size());
         for (int j = 0; j < levels.size(); ++j)
             levels[j] = t.membership[j] < 0 ? NA_INTEGER : t.membership[j] + 1;
-        random[i] = List::create(_["name"] = t.name, _["coefficient_names"] = t.coefficient_names,
+        List entry = List::create(_["name"] = t.name, _["coefficient_names"] = t.coefficient_names,
                                  _["grouping_variables"] = t.grouping_variables,
                                  _["level_names"] = t.level_names, _["membership"] = levels,
-                                 _["design"] = matrices(t.design), _["df"] = t.df,
-                                 _["scale"] = wrap_vector(t.scale));
+                                 _["design"] = matrices(t.design), _["df"] = t.covariance.df,
+                                 _["scale"] = wrap_vector(t.covariance.scale));
+        if (!t.covariance.conjugate()) entry["eta"] = t.covariance.eta;
+        random[i] = entry;
     }
     List associations(m.associations.size()), shifts(m.shifts.size());
     for (size_t i = 0; i < m.associations.size(); ++i) {
@@ -267,10 +269,14 @@ Model model_value(const List &x) {
         t.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
         t.level_names = as<std::vector<std::string>>(x["level_names"]);
         t.design = read_matrices(x["design"]);
-        t.df = option<double>(x, "df", 2);
-        t.scale = vector(x["scale"]);
-        if (t.scale.size() == 1)
-            t.scale = Vec::Constant(t.dimension(), t.scale[0]);
+        if (x.containsElementNamed("eta")) {
+            t.covariance.family = Covariance::LKJ;
+            t.covariance.eta = as<double>(x["eta"]);
+        }
+        t.covariance.df = option<double>(x, "df", 2);
+        t.covariance.scale = x.containsElementNamed("scale") ? vector(x["scale"]) : Vec::Ones(t.dimension());
+        if (t.covariance.scale.size() == 1)
+            t.covariance.scale = Vec::Constant(t.dimension(), t.covariance.scale[0]);
         IntegerVector levels(x["membership"]);
         t.membership.resize(levels.size());
         for (int i = 0; i < levels.size(); ++i)

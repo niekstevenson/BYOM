@@ -20,8 +20,10 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
         a(f.name, f.evaluator, f.data_index, f.observations);
     for (const auto &b : m.fixed)
         a(b.name, b.coefficient_names, b.design, b.prior_mean, b.prior_covariance);
-    for (const auto &t : m.terms)
-        a(t.name, t.level_names, t.coefficient_names, t.membership, t.design, t.df, t.scale);
+    for (const auto &t : m.terms) {
+        a(t.name, t.level_names, t.coefficient_names, t.membership, t.design, t.covariance.df, t.covariance.scale);
+        if (!t.covariance.conjugate()) a(t.covariance.eta);
+    }
     for (const auto &x : m.associations)
         a(x.name, x.fixed, x.term, x.maps);
     for (const auto &x : m.shifts)
@@ -114,7 +116,7 @@ void fit_transport_metrics(const Model& m, SamplerRun& run,
             t.steps = Vec::Ones(D);
             t.accepted = Vec::Zero(D);
             for (Vec* x : {&t.coordinate_jump, &t.other_jump, &t.coordinate_rate, &t.other_rate})
-                *x = Vec::Zero(D + term.dimension());
+                *x = Vec::Zero(p + term.covariance_entries() + term.dimension());
         }
     }
 }
@@ -203,7 +205,7 @@ Mat transport_features(const Model& m, const State& state, int term,
                        const TransportGeometry& geometry, const Mat& location) {
     const auto& t = m.terms[term];
     const int p = geometry.columns.size(), d = t.dimension(), G = t.levels();
-    Mat value(state.chains(), p + d + t.covariance_dimension()), fixed;
+    Mat value(state.chains(), p + d + t.covariance_entries()), fixed;
     if (location.size())
         fixed = state.fixed * location.leftCols(m.fixed_dimension).transpose() +
                 state.effects * location.rightCols(m.effect_dimension).transpose();
@@ -302,8 +304,9 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
         };
     for (size_t i = 0; i < m.terms.size(); ++i) {
         scorer.proposal_order = {phase++, 0, 0};
+        const bool compare = stage != "production" && m.terms[i].covariance.conjugate();
         Mat previous, individuals;
-        if (stage != "production") {
+        if (compare) {
             previous = transport_features(m, state, i, geometry[i], location);
             individuals = state.effects.middleCols(m.terms[i].effect_offset, m.terms[i].levels() * m.terms[i].dimension());
         }
@@ -315,7 +318,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
             out.terms[i] = levels.update(state, rngs, i, tuning.term_scales[i],
                 methods[i], tuning.guidance.guide, tuning.independent_guide, stage, observe, local_transport,
                 collapse ? o.collapsed_batch : 0);
-        if (stage != "production") {
+        if (compare) {
             const auto& term = m.terms[i];
             const Mat change = transport_features(m, state, i, geometry[i], location) - previous;
             Vec jump = Vec::Zero(change.cols() + term.dimension());
@@ -325,7 +328,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
                     individuals.middleCols(g * term.dimension(), term.dimension()))
                     .array().square().colwise().sum().transpose().matrix() / term.levels();
             out.local_jump.push_back(std::move(jump));
-        }
+        } else if (stage != "production") out.local_jump.emplace_back();
     }
     // Recenter population/effects and refresh covariance without changing predictors.
     if (sums && !m.terms.empty()) {
@@ -409,7 +412,7 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
         const Mat& acceptance = stats.terms[i].accepted;
         auto& allocation = run.sweep_allocation[i];
         const int method = allocation.collapse(sweep);
-        if (!production) {
+        if (!production && m.terms[i].covariance.conjugate()) {
             if (!allocation.jump.size()) {
                 allocation.jump = Mat::Zero(stats.local_jump[i].size(), 2);
                 allocation.rate = allocation.jump;
@@ -417,7 +420,7 @@ void observe_sweep(const Model& m, SamplerRun& run, const SweepStats& stats,
             allocation.jump.col(method) += stats.local_jump[i];
             allocation.rows[method] += stats.terms[i].rows;
             ++allocation.sweeps[method];
-        } else {
+        } else if (production) {
             if (!using_hmc) ++allocation.production[method];
             allocation.batch_attempted += stats.terms[i].batch_attempted;
             allocation.batch_accepted += stats.terms[i].batch_accepted;
@@ -813,8 +816,8 @@ void PosteriorMeans::add(const Model& m, const State& state, double weight) {
     for (size_t j = 0; j < m.terms.size(); ++j) {
         const auto& t = m.terms[j];
         for (int c = 0; c < state.chains(); ++c) {
-            const Mat L = unpack_covariance(state.covariance.row(c)
-                .segment(t.covariance_offset, t.covariance_dimension()).transpose(), t.dimension());
+            const Mat L = t.covariance.factor(state.covariance.row(c)
+                .segment(t.covariance_offset, t.covariance_dimension()).transpose());
             covariance[j].noalias() += weight * L * L.transpose();
         }
     }
@@ -918,8 +921,9 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
                        &run.fixed_allocation.fixed_rate, &run.fixed_allocation.other_rate})
             *x = Vec::Zero(m.fixed_dimension);
         run.transport.resize(m.terms.size());
-        run.sweep_allocation.resize(m.terms.size());
         for (const auto &t : m.terms) {
+            auto &allocation = run.sweep_allocation.emplace_back();
+            if (!t.covariance.conjugate()) allocation.collapsed = 0;
             run.term_scales.push_back(Vec::Constant(t.levels(), 0.5));
             run.scale_probabilities.push_back(Vec::Constant(t.dimension(), 1.0 / t.dimension()));
         }

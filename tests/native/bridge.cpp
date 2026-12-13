@@ -214,7 +214,7 @@ void transports() {
         participant.membership.resize(4);
         participant.membership << 0, 0, 1, 1;
         participant.design.assign(4, Mat::Identity(2, 2));
-        participant.scale = Vec::Ones(2);
+        participant.covariance.scale = Vec::Ones(2);
         model.terms = {participant};
         if (crossed) {
             RandomTerm item;
@@ -224,7 +224,7 @@ void transports() {
             item.membership.resize(4);
             item.membership << 0, 1, 0, 1;
             item.design.assign(4, Mat::Ones(2, 1));
-            item.scale = Vec::Ones(1);
+            item.covariance.scale = Vec::Ones(1);
             model.terms.push_back(item);
         }
         model.compile();

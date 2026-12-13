@@ -10,13 +10,10 @@ struct Guide;
 class LocalTransport;
 class FixedGuide;
 
-Mat unpack_covariance(const Vec &packed, int dimension);
-Vec pack_covariance(const Mat &cholesky);
 Mat inverse_wishart_factor(RNG &rng, double degrees, const Mat &gram_rows);
 Vec hw_auxiliary(RNG &rng, const Mat &cholesky, double degrees, const Vec &scale);
 Mat hw_conditional_factor(RNG &rng, const Mat &effects, const Vec &auxiliary, double degrees);
 Mat hw_prior_factor(RNG &rng, int dimension, double degrees, const Vec &scale);
-double hw_scale_change(const RandomTerm&, const Vec& packed, int coordinate, double delta);
 double hw_log_density(const Vec &packed, int dimension, double degrees, const Vec &scale);
 
 struct ForcePatch {
@@ -100,5 +97,4 @@ inline constexpr int coordinate_passes = 2;
 KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
                                   const std::string &stage, int cores = 1);
-double collapsed_reference(const Vec &, const Mat &, const std::vector<Mat> &, const Vec &, double);
 } // namespace byom

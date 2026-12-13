@@ -1,5 +1,6 @@
 #pragma once
 #include "data.hpp"
+#include "covariance.hpp"
 #include "mapping.hpp"
 #include <string>
 #include <vector>
@@ -39,8 +40,7 @@ struct RandomTerm {
     std::vector<std::string> grouping_variables; // Reporting key, e.g. {site, participant}.
     IVec membership; // -1 means that this factor is absent from the family.
     std::vector<Mat> design;
-    double df = 2.0;
-    Vec scale;
+    Covariance covariance;
     int effect_offset = 0, covariance_offset = 0;
     std::vector<std::vector<int>> level_factors;
     std::vector<int> affected;
@@ -49,7 +49,8 @@ struct RandomTerm {
     int dimension() const { return static_cast<int>(coefficient_names.size()); }
     int local_dimension() const { return local_size; }
     int levels() const { return static_cast<int>(level_names.size()); }
-    int covariance_dimension() const { return dimension() * (dimension() + 1) / 2; }
+    int covariance_dimension() const { return covariance.size(); }
+    int covariance_entries() const { return dimension() * (dimension() + 1) / 2; }
 };
 
 struct Association {

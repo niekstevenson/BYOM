@@ -101,8 +101,8 @@ Model model(int levels = 2) {
     for (int g = 0; g < levels; ++g) t.level_names.push_back(std::to_string(g));
     t.membership = IVec::LinSpaced(levels, 0, levels - 1);
     t.design.assign(levels, Mat::Ones(1, 1));
-    t.df = 2.3;
-    t.scale = Vec::Constant(1, .7);
+    t.covariance.df = 2.3;
+    t.covariance.scale = Vec::Constant(1, .7);
     m.terms.push_back(t);
     m.compile();
     return m;
@@ -181,8 +181,8 @@ void directional_stationarity() {
     t.level_names = {"A", "B"};
     t.membership = (IVec(3) << 0, 1, 1).finished();
     t.design.assign(3, Mat::Identity(2, 2));
-    t.df = 3;
-    t.scale = (Vec(2) << .3, .9).finished();
+    t.covariance.df = 3;
+    t.covariance.scale = (Vec(2) << .3, .9).finished();
     m.terms = {t};
     FixedBlock b;
     b.name = "mean";
@@ -315,17 +315,17 @@ void population_axes_audit() {
     }
     RandomTerm t;
     t.coefficient_names = {"a", "b", "c"};
-    t.df = 3.5;
-    t.scale = Vec(3);
-    t.scale << .3, 1., 2.;
+    t.covariance.df = 3.5;
+    t.covariance.scale = Vec(3);
+    t.covariance.scale << .3, 1., 2.;
     Vec packed(6);
     packed << -1., .7, -.25, 1.3, -.8, .9;
     for (int j = 0; j < 3; ++j) {
         Vec next = packed;
         next[j] += .73;
         const double change =
-            hw_log_density(next, 3, t.df, t.scale) - hw_log_density(packed, 3, t.df, t.scale);
-        require(std::abs(change - hw_scale_change(t, packed, j, .73)) < 1e-10,
+            hw_log_density(next, 3, t.covariance.df, t.covariance.scale) - hw_log_density(packed, 3, t.covariance.df, t.covariance.scale);
+        require(std::abs(change - t.covariance.scale_change(packed, j, .73)) < 1e-10,
                 "conditional HW scale ratio");
     }
 }

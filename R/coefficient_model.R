@@ -9,7 +9,10 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                               likelihood_blocks = NULL,
                               constants = numeric(),
                               links = character(), offset = 0, multiplier = 1,
-                              target_id = "", observation_count = NULL, mapping = NULL) {
+                              target_id = "", observation_count = NULL, mapping = NULL,
+                              covariance = NULL) {
+  if (!is.null(covariance) && any(c("df", "scale") %in% names(prior)))
+    stop("specify the random-effect prior only in covariance")
   if (!is.null(group) && (length(group) != 1L || !is.character(group) || is.na(group) || !nzchar(group)))
     stop("group must name one grouping column, or be NULL for one individual")
   if (is.null(group) && (length(mean_designs) || length(covariance_blocks) ||
@@ -50,7 +53,8 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                                     lapply(likelihood_blocks, `[[`, "coefficients"),
                                     as.integer(observation_count),
                                     list(links = links, offset = offset, multiplier = multiplier), target_id)
-  structure(c(compiled, list(likelihoods = providers, mapping = mapping)), class = "byom_model")
+  model <- structure(c(compiled, list(likelihoods = providers, mapping = mapping)), class = "byom_model")
+  .set_covariance(model, covariance)
 }
 
 #' Complete group coefficients before observation mapping

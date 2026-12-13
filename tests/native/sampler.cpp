@@ -48,8 +48,8 @@ Model gaussian_model(bool crossed) {
             t.design.assign(factors, Mat::Identity(2, 2));
             t.membership.resize(4);
             t.membership << (k ? 0 : 0), (k ? 1 : 0), (k ? 0 : 1), (k ? 1 : 1);
-            t.df = 4;
-            t.scale = Vec::Constant(2, .6);
+            t.covariance.df = 4;
+            t.covariance.scale = Vec::Constant(2, .6);
             m.terms.push_back(t);
         }
         Association a;
@@ -94,7 +94,9 @@ void mathematical_boundaries() {
     }
     Vec scale(3);
     scale << .7, 1.2, .9;
-    double value = collapsed_reference(packed, natural, curvature, scale, 2.);
+    Covariance prior;
+    prior.scale = scale;
+    double value = prior.reference<false>(packed, natural, curvature).first;
     // Independent fixtures from the existing Python implementation, before its port.
     require(std::abs(value - (-11.184858707712984)) < 1e-12,
             "surrogate density differs from Python");

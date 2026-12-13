@@ -175,7 +175,7 @@ struct ConditionalTransport::Impl {
         natural = (permutation * natural).eval();
         for (int k = 0; k < int(model.terms.size()); ++k) {
             const auto& term = model.terms[k];
-            slots[k].reserve(term.levels() * term.covariance_dimension());
+            slots[k].reserve(term.levels() * term.covariance_entries());
             for (int level = 0; level < term.levels(); ++level) {
                 const int offset = model.fixed_dimension + term.effect_offset + level * term.dimension();
                 for (int j = 0; j < term.dimension(); ++j)
@@ -203,7 +203,7 @@ struct ConditionalTransport::Impl {
             auto& scratch = worker.covariance[k];
             scratch.coordinates = rows.row(row).segment(dimension + term.covariance_offset,
                                                         term.covariance_dimension()).transpose();
-            Mat factor = unpack_covariance(scratch.coordinates, term.dimension());
+            Mat factor = term.covariance.factor(scratch.coordinates);
             scratch.inverse_factor.setIdentity();
             factor.triangularView<Eigen::Lower>().solveInPlace(scratch.inverse_factor);
             scratch.precision.noalias() = scratch.inverse_factor.transpose() * scratch.inverse_factor;
@@ -475,7 +475,7 @@ struct PredictorTransport::Impl {
             auto& scratch = worker.terms[k];
             const int d = term.dimension(), levels = term.levels();
             scratch.scale = (.5 * reference.row(row).segment(auxiliary_offsets[k], d)
-                                      .transpose().array()).exp() / std::sqrt(2 * term.df);
+                                      .transpose().array()).exp() / std::sqrt(2 * term.covariance.df);
             for (int g = 0; g < levels; ++g) {
                 const int start = model.fixed_dimension + term.effect_offset + g * d;
                 scratch.effects.row(g) = reference.row(row).segment(start, d) +
@@ -490,7 +490,7 @@ struct PredictorTransport::Impl {
             scratch.inverse = scratch.scale.asDiagonal();
             scratch.factor.matrixL().solveInPlace(scratch.inverse);
             scratch.precision.noalias() = scratch.inverse.transpose() * scratch.inverse;
-            scratch.precision *= term.df + d - 1 + levels;
+            scratch.precision *= term.covariance.df + d - 1 + levels;
             for (int g = 0; g < levels; ++g) {
                 const int start = model.fixed_dimension + term.effect_offset + g * d;
                 auto local_null = null.middleRows(start, d);

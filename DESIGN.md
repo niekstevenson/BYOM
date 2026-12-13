@@ -6,8 +6,8 @@ single implementation.
 
 For each factor f, the predictor is the sum of fixed-design and random-effect
 contributions. The target is the product of the supplied factor likelihoods,
-proper Gaussian fixed-block priors, and independent Huang–Wand hierarchies for
-random-effect terms. For a term with G levels of dimension d,
+proper Gaussian fixed-block priors, and independent Gaussian random-effect
+hierarchies. The default for a term with G levels of dimension d is Huang–Wand,
 
 \[
 b_g\mid\Sigma\sim N_d(0,\Sigma),\qquad
@@ -19,6 +19,31 @@ Inverse-gamma parameters are shape and rate. The implementation stores log
 marginal scales and unconstrained partial correlations. All covariance
 transformations use the density and Jacobian for those coordinates.
 
+For LKJ terms, the marginal SDs have independent half-normal or half-t
+priors. The correlation matrix has density proportional to
+\(|R|^{\eta-1}\). In column j (zero-based), each Fisher-transformed partial
+correlation z contributes \(-(2\eta+d-j-2)\log\cosh z\) plus its normalizer.
+
+The conditional covariance move uses the Cholesky factor \(L\) in a random
+coefficient order. For effects B, log SDs \(s_i=\log\|L_{i,:}\|\) and
+their log-scale prior densities \(p_i\), its log target is
+
+\[
+-\tfrac12\|L^{-1}B^T\|_F^2+
+\sum_{i=0}^{d-1}\left[
+  \log p_i(s_i)-(d+2\eta-1)s_i+
+  (2(d-i)+2\eta-2-G)\log L_{ii}
+\right].
+\]
+
+The reference measure is \(dL/\prod_i L_{ii}^{d-i}\). Right multiplication
+by a lower triangular matrix with positive diagonal preserves this measure.
+The drift sandwiches a unit lower triangular Cayley transform between two
+diagonal half steps. Reversing momentum inverts the drift. Momentum kicks
+are translations at fixed L. A Metropolis correction using the target above
+and Gaussian momentum therefore preserves the conditional posterior.
+The trajectory reuses a square root of \(B^TB\) when G exceeds d.
+
 ## Construction, warmup and adaptation
 
 1. Initialize complete states from the declared priors until their likelihoods
@@ -26,8 +51,8 @@ transformations use the density and Jacobian for those coordinates.
 2. Use an even population of `2 * max(32, largest block dimension + 2,
    ceil(chains / 2))`. Update one half using robust Student references fitted to
    the held half, then exchange roles. Generalized elliptical slice sampling
-   evaluates unresolved brackets in batches. The random-term updates integrate
-   covariance out; free Gaussian association and covariance updates recouple
+   evaluates unresolved brackets in batches. Only Huang–Wand terms integrate
+   covariance out. Gaussian association and covariance updates recouple
    the population after each half-sweep.
 3. For automatic duration, compare fitted geometry every 50 sweeps with its
    state 25 sweeps earlier. Compare the largest reference-density regret with
@@ -73,12 +98,13 @@ The learned allocation gives the other sweeps the schedule below.
 2. Update each unmatched fixed block. Visit associated fixed blocks in a cyclic
    rotation at their learned frequencies. These Student proposals hold random
    effects fixed and score only factors incident to the updated block.
-3. For each random term, draw its auxiliary variables conditional on the old
+3. For each Huang–Wand term, draw its auxiliary variables conditional on the old
    covariance. At the term's learned frequency, integrate covariance out and update
    levels sequentially or in corrected batches of `collapsed_batch`. Otherwise
-   hold covariance and update levels independently. Both paths redraw covariance afterward. Each local likelihood
+   hold covariance and update levels independently. Both paths redraw covariance afterward.
+   LKJ terms always update levels conditionally. Each local likelihood
    block tries an independent mixture proposal with full-block mapped slice as fallback.
-   Perform four predictor-preserving Gibbs sweeps.
+   Perform four predictor-preserving hierarchy sweeps.
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
    surrogate Hamiltonian covariance/effect transport every two sweeps. Both carry individual effects through the frozen guide's
@@ -101,7 +127,7 @@ The learned allocation gives the other sweeps the schedule below.
    coefficient. A scale proposal multiplies one population SD and its deviations
    by the same factor, preserving their standardized values and the correlation
    matrix. The Gaussian determinant and effect Jacobian cancel. The Metropolis
-   correction uses the Huang–Wand prior ratio and the affected likelihoods.
+   correction uses the declared covariance prior ratio and the affected likelihoods.
    Widths and frequencies use measured movement and likelihood-row cost. The
    pilot reuses the same discarded states and directions across widths. It tests
    the widest step first and skips smaller steps once even accepting every
@@ -149,7 +175,7 @@ one quarter. Alternating even and odd pairs exchange whole states within
 each ladder with log ratio $(\beta_i-\beta_j)(\log L_j-\log L_i)$. Swaps
 reuse raw likelihoods. Only the cold states enter the returned draws.
 
-## Covariance-marginal level update
+## Covariance-marginal level update for Huang–Wand
 
 With the auxiliary variables fixed, let
 
@@ -274,7 +300,7 @@ form an ordinary Gibbs composition. When a collapsed sweep is due it replaces
 that sweep, integrates covariance out, updates effects sequentially, and restores
 covariance before any subsequent move. Both paths use the same mapped slice
 transition with their respective conditional priors. Four centered
-hierarchy Gibbs sweeps preserve predictors and need no likelihood calls.
+hierarchy sweeps preserve predictors and need no likelihood calls.
 Certified crossed shifts add eight such structural/covariance scans before
 global transport. Local movement and paid rows are recorded under each term.
 
@@ -395,7 +421,7 @@ covariances, using signed log arithmetic before weighting. Correlations with
 zero variance are undefined. Full covariance output necessarily grows with the
 number of requested row/parameter pairs.
 
-Prior generation directly samples the Gaussian/Huang–Wand hierarchy without
+Prior generation directly samples the declared hierarchy without
 likelihood filtering. Omitting level effects preserves fixed/covariance draws
 under the same seed. Queries retain one result per prior/posterior draw;
 heavy-tailed covariance priors do not guarantee finite averages of exponential
@@ -404,7 +430,8 @@ population moments across those draws.
 ## Warp-III marginal likelihood
 
 `bridge_sampling()` takes complete joint coefficient/effect/covariance draws.
-It fits two representations on each chain's first quarter and selects using its
+With any LKJ term it uses the conditional representation. Otherwise it fits
+two representations on each chain's first quarter and selects using its
 second quarter. For a normalized proposal g and unnormalized target q, the
 validation score is
 
@@ -423,7 +450,7 @@ values, combines their precision with the Gaussian coefficient priors, and
 uses a sparse Cholesky map conditional on covariance coordinates. This retains
 joint likelihood/hierarchy conditioning when it predicts validation draws well.
 Its fitted guide is only a change of coordinates; the true likelihood and
-normalized Gaussian/Huang--Wand prior determine the target.
+normalized joint prior determine the target.
 
 The collapsed representation uses the following construction.
 For each Huang--Wand term, it draws the auxiliary scales conditional on the

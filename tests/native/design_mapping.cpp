@@ -180,7 +180,7 @@ int main() {
     random.coefficient_names = {"intercept"};
     random.level_names = {"level"};
     random.membership = IVec::Zero(1);
-    random.scale = Vec::Ones(1);
+    random.covariance.scale = Vec::Ones(1);
     Mat random_design(2, 1);
     random_design << 1, 0;
     random.design = {random_design};

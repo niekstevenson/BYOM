@@ -53,10 +53,9 @@ std::vector<FittingBlock> fitting_blocks(const Model &model, const State &state)
     const auto offsets = centered_offsets(model, state, ti);
     Mat covariance = Mat::Zero(term.dimension(), term.dimension());
     for (int c = 0; c < state.chains(); ++c) {
-      Mat l = unpack_covariance(state.covariance.row(c)
+      Mat l = term.covariance.factor(state.covariance.row(c)
                                     .segment(term.covariance_offset, term.covariance_dimension())
-                                    .transpose(),
-                                term.dimension());
+                                    .transpose());
       covariance.noalias() += l * l.transpose();
     }
     covariance /= state.chains();
@@ -133,6 +132,7 @@ struct ConditionalStudent {
       residual[j] = value[block.other[j]] + offset[block.other[j]] - other_mean[j];
     Vec center = mean + regression * residual;
     for (int j = 0; j < center.size(); ++j) center[j] -= offset[block.columns[j]];
+    if (!degrees) return {center, factor, 0};
     const double radius = other_factor.triangularView<Eigen::Lower>().solve(residual).squaredNorm();
     return {center, factor * std::sqrt((degrees + radius) / (degrees + residual.size())),
             degrees + residual.size()};
@@ -142,7 +142,7 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
                          const Mat &current, const std::vector<Mat> &precision,
                          const Vec &prior_mean, const std::vector<Mat> &design,
                          const std::vector<int> &factors, const std::vector<StudentReference> &refs,
-                         const std::string &label, const std::vector<Mat> &collapsed = {},
+                         const std::string &label, const std::vector<Mat> &roots = {},
                          double degrees = 0, const LocalBlock *block = nullptr,
                          const Mat *retained = nullptr) {
   const int chains = current.rows(), d = current.cols();
@@ -155,16 +155,20 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
     out.loglik.col(j) = state.loglik.col(factors[j]);
   }
   if (factors.empty()) {
+    auto radius = [](RNG &rng, double df, bool standardized = false) {
+      if (!df) return 1.;
+      return std::sqrt(gamma(rng, df / 2, standardized ? 2. / df : 2.));
+    };
     for (int c = 0; c < chains; ++c) {
       if (block) {
         const Vec zero = Vec::Zero(retained->cols());
-        const ConditionalStudent prior({zero, collapsed[c] / std::sqrt(degrees), degrees}, *block);
+        const ConditionalStudent prior({zero, roots[c] / (degrees ? std::sqrt(degrees) : 1.), degrees}, *block);
         const auto ref = prior.conditional(retained->row(c).transpose(), zero);
         out.value.row(c) = (ref.mean + ref.scale_chol * normal_vector(rngs[c], d) /
-                          std::sqrt(gamma(rngs[c], ref.degrees / 2., 2. / ref.degrees))).transpose();
-      } else if (!collapsed.empty())
+                          radius(rngs[c], ref.degrees, true)).transpose();
+      } else if (!roots.empty())
         out.value.row(c) =
-            (collapsed[c] * normal_vector(rngs[c], d) / std::sqrt(gamma(rngs[c], degrees / 2, 2)))
+            (roots[c] * normal_vector(rngs[c], d) / radius(rngs[c], degrees))
                 .transpose();
       else
         out.value.row(c) =
@@ -181,17 +185,17 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
     for (int c = 0; c < chains; ++c) {
       Vec other = retained->row(c).transpose();
       for (int j : block->columns) other[j] = 0.;
-      projection.push_back(collapsed[c].triangularView<Eigen::Lower>().solve(selected));
-      origin.push_back(collapsed[c].triangularView<Eigen::Lower>().solve(other));
+      projection.push_back(roots[c].triangularView<Eigen::Lower>().solve(selected));
+      origin.push_back(roots[c].triangularView<Eigen::Lower>().solve(other));
     }
     prior = [&](const Vec &row, int chain) {
-      return -.5 * (degrees + retained->cols()) *
-             std::log1p((origin[chain] + projection[chain] * row).squaredNorm());
+      const double r = (origin[chain] + projection[chain] * row).squaredNorm();
+      return -.5 * (degrees ? (degrees + retained->cols()) * std::log1p(r) : r);
     };
-  } else if (!collapsed.empty()) {
+  } else if (!roots.empty()) {
     prior = [&](const Vec &row, int chain) {
-      Vec white = collapsed[chain].triangularView<Eigen::Lower>().solve(row);
-      return -.5 * (degrees + d) * std::log1p(white.squaredNorm());
+      Vec white = roots[chain].triangularView<Eigen::Lower>().solve(row);
+      return -.5 * (degrees ? (degrees + d) * std::log1p(white.squaredNorm()) : white.squaredNorm());
     };
   } else {
     prior = [&](const Vec &row, int chain) {
@@ -259,23 +263,27 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
   }
   for (size_t ti = 0; ti < model.terms.size(); ++ti) {
     const auto &term = model.terms[ti];
+    const double degrees = term.covariance.conjugate() ? term.covariance.df + term.levels() - 1. : 0.;
+    std::vector<Mat> scatter(state.chains());
     std::vector<Vec> auxiliary;
     std::vector<detail::ScatterScan> scatter_scans;
     scatter_scans.reserve(state.chains());
     for (int c = 0; c < state.chains(); ++c) {
-      Mat l = unpack_covariance(state.covariance.row(c)
+      Mat l = term.covariance.factor(state.covariance.row(c)
                                     .segment(term.covariance_offset, term.covariance_dimension())
-                                    .transpose(),
-                                term.dimension());
-      auxiliary.push_back(hw_auxiliary(rngs[c], l, term.df, term.scale));
-      scatter_scans.emplace_back(effect_rows(state, term, c), auxiliary.back(), term.df);
+                                    .transpose());
+      if (!degrees) {
+        scatter[c] = std::move(l);
+        continue;
+      }
+      auxiliary.push_back(hw_auxiliary(rngs[c], l, term.covariance.df, term.covariance.scale));
+      scatter_scans.emplace_back(effect_rows(state, term, c), auxiliary.back(), term.covariance.df);
     }
     const auto offsets = centered_offsets(model, state, ti);
     for (int level = 0; level < term.levels(); ++level) {
       auto reference = references.find(term_key(ti, level));
-      std::vector<Mat> scatter;
-      for (int c = 0; c < state.chains(); ++c)
-        scatter.push_back(scatter_scans[c].factor(level));
+      for (size_t c = 0; c < scatter_scans.size(); ++c)
+        scatter[c] = scatter_scans[c].factor(level);
       const int offset = term.effect_offset + level * term.dimension();
       for (int b = 0; b < int(term.local_blocks.size()); ++b) {
         const auto &block = term.local_blocks[b];
@@ -305,20 +313,20 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
         const auto &design = block.design.empty() ? term.design : block.design;
         auto updated = block_update(scorer, state, rngs, current, {},
                                     Vec::Zero(block.dimension()), select_designs(design, factors),
-                                    factors, refs, label, scatter, term.df + term.levels() - 1.,
+                                    factors, refs, label, scatter, degrees,
                                     split ? &block : nullptr, split ? &retained : nullptr);
         for (int j = 0; j < block.dimension(); ++j)
           state.effects.col(offset + block.columns[j]) = updated.value.col(j);
         install_block(state, factors, updated);
         result.brackets.emplace(label, updated.steps);
       }
-      for (int c = 0; c < state.chains(); ++c)
+      for (size_t c = 0; c < scatter_scans.size(); ++c)
         scatter_scans[c].advance(state.effects.row(c).segment(offset, term.dimension()).transpose());
     }
-    for (int c = 0; c < state.chains(); ++c)
+    for (size_t c = 0; c < scatter_scans.size(); ++c)
       state.covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()) =
           pack_covariance(
-              hw_conditional_factor(rngs[c], effect_rows(state, term, c), auxiliary[c], term.df))
+              hw_conditional_factor(rngs[c], effect_rows(state, term, c), auxiliary[c], term.covariance.df))
               .transpose();
   }
   invariant_updates(model, state, rngs, cores);
@@ -511,10 +519,9 @@ PopulationReduction reduce_population(const Model &model, const State &state,
     std::vector<Mat> precision;
     for (int c = 0; c < population; ++c)
       precision.push_back(precision_from_cholesky(
-          unpack_covariance(state.covariance.row(c)
+          term.covariance.factor(state.covariance.row(c)
                                 .segment(term.covariance_offset, term.covariance_dimension())
-                                .transpose(),
-                            term.dimension())));
+                                .transpose())));
     for (int l = 0; l < term.levels(); ++l)
       measure(state.effects.middleCols(term.effect_offset + l * term.dimension(), term.dimension()),
               precision, Vec::Zero(term.dimension()), term.design, term.level_factors[l]);

@@ -86,119 +86,6 @@ Vec k_normal(RNG &rng, int n) {
     return x;
 }
 
-} // namespace
-
-Mat unpack_covariance(const Vec &packed, int d) {
-    Mat L = Mat::Zero(d, d);
-    int k = d;
-    for (int i = 0; i < d; ++i) {
-        double log_rem = 0;
-        const double scale = std::exp(packed[i]);
-        for (int j = 0; j < i; ++j) {
-            const double eta = packed[k++];
-            L(i, j) = scale * std::exp(log_rem) * std::tanh(eta);
-            log_rem += std::log(2.) - logadd(eta, -eta);
-        }
-        L(i, i) = scale * std::exp(log_rem);
-    }
-    return L;
-}
-Vec pack_covariance(const Mat &L) {
-    const int d = L.rows();
-    Vec packed(d * (d + 1) / 2);
-    int k = d;
-    for (int i = 0; i < d; ++i) {
-        double scale = 0;
-        for (int j = 0; j <= i; ++j)
-            scale = std::hypot(scale, L(i, j));
-        packed[i] = std::log(scale);
-        for (int j = 0; j < i; ++j) {
-            double tail = 0;
-            for (int l = j + 1; l <= i; ++l)
-                tail = std::hypot(tail, L(i, l));
-            packed[k++] = std::asinh(L(i, j) / tail);
-        }
-    }
-    return packed;
-}
-// QR and a reverse Bartlett factor avoid forming two ill-conditioned Gram matrices.
-Mat inverse_wishart_factor(RNG &rng, double degrees, const Mat &rows) {
-    const int d = rows.cols();
-    Mat L = gram_factor(rows), B = Mat::Zero(d, d);
-    std::normal_distribution<double> normal_dist;
-    for (int i = 0; i < d; ++i) {
-        for (int j = 0; j < i; ++j)
-            B(i, j) = normal_dist(rng);
-        B(i, i) = std::sqrt(std::gamma_distribution<double>((degrees - d + 1 + i) / 2., 2.)(rng));
-    }
-    Mat out = B.transpose().triangularView<Eigen::Upper>().solve(L.transpose()).transpose();
-    return out;
-}
-Vec hw_auxiliary(RNG &rng, const Mat &L, double degrees, const Vec &scale) {
-    const int d = L.rows();
-    Mat inv = L.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
-    Vec aux(d);
-    for (int j = 0; j < d; ++j) {
-        double rate = degrees * inv.col(j).squaredNorm() + 1 / (scale[j] * scale[j]);
-        aux[j] = 1 / std::gamma_distribution<double>((degrees + d) / 2., 1 / rate)(rng);
-    }
-    return aux;
-}
-Mat hw_conditional_factor(RNG &rng, const Mat &effects, const Vec &auxiliary, double degrees) {
-    const int d = effects.cols();
-    Mat rows = Mat::Zero(d + effects.rows(), d);
-    rows.topRows(d).diagonal() = (2 * degrees / auxiliary.array()).sqrt().matrix();
-    rows.bottomRows(effects.rows()) = effects;
-    return inverse_wishart_factor(rng, degrees + d - 1 + effects.rows(), rows);
-}
-Mat hw_prior_factor(RNG &rng, int d, double degrees, const Vec &scale) {
-    Mat rows = Mat::Zero(d, d);
-    for (int j = 0; j < d; ++j) {
-        double inverse_aux = std::gamma_distribution<double>(.5, scale[j] * scale[j])(rng);
-        rows(j, j) = std::sqrt(2 * degrees * inverse_aux);
-    }
-    return inverse_wishart_factor(rng, degrees + d - 1, rows);
-}
-double hw_scale_change(const RandomTerm& term, const Vec& packed, int j, double delta) {
-    // At fixed correlation and standardized effects the Gaussian determinants cancel
-    // the effect Jacobian. Only the j-dependent part of the packed HW prior remains.
-    const int d = term.dimension();
-    const Mat L = unpack_covariance(packed, d);
-    const Vec inverse_column = L.triangularView<Eigen::Lower>().solve(Vec::Unit(d, j));
-    const double a = std::log(term.df) + 2 * std::log(inverse_column.stableNorm());
-    const double b = -2 * std::log(term.scale[j]);
-    return -(term.df+d-1)*delta - .5*(term.df+d)*(logadd(a-2*delta,b)-logadd(a,b));
-}
-
-double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale) {
-    Mat L = unpack_covariance(packed, d), corr = L;
-    for (int i = 0; i < d; ++i)
-        corr.row(i) /= std::exp(packed[i]);
-    Mat inv = corr.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
-    double ld = 2 * packed.head(d).sum(), jac = 0, lr = 0;
-    int k = d;
-    for (int i = 1; i < d; ++i)
-        for (int j = 0; j < i; ++j) {
-            double l = 2 * (std::log(2.) - logadd(packed[k], -packed[k]));
-            ++k;
-            ld += l;
-            jac += .5 * (d - j) * l;
-        }
-    double ishape = .5 * (degrees + d), covdf = degrees + d - 1,
-           multi = .25 * d * (d - 1) * std::log(pi);
-    for (int j = 0; j < d; ++j)
-        multi += std::lgamma(.5 * covdf - .5 * j);
-    double constant = .5 * d * covdf * std::log(degrees) - multi + d * std::log(2.);
-    for (int j = 0; j < d; ++j) {
-        lr += logadd(std::log(degrees) + std::log(inv.col(j).squaredNorm()) - 2 * packed[j],
-                     -2 * std::log(scale[j]));
-        constant += -std::log(scale[j]) - std::lgamma(.5) + std::lgamma(ishape);
-    }
-    return constant - .5 * (degrees + 2 * d) * ld - ishape * lr + (d + 1) * packed.head(d).sum() +
-           jac;
-}
-
-namespace {
 Mat term_values(const State &state, const RandomTerm &term, int chain) {
     Mat out(term.levels(), term.dimension());
     for (int g = 0; g < term.levels(); ++g)
@@ -249,9 +136,9 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
                 trial.fixed.row(r).segment(b.offset, b.dimension()) =
                     (b.prior_mean + b.prior_cholesky * k_normal(rng, b.dimension())).transpose();
             for (const auto &t : model.terms) {
-                Mat L = hw_prior_factor(rng, t.dimension(), t.df, t.scale);
+                Mat L;
                 trial.covariance.row(r).segment(t.covariance_offset, t.covariance_dimension()) =
-                    pack_covariance(L).transpose();
+                    t.covariance.draw(rng, &L).transpose();
                 for (int g = 0; g < t.levels(); ++g)
                     trial.effects.row(r).segment(t.effect_offset + g * t.dimension(),
                                                  t.dimension()) =
@@ -284,18 +171,9 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
 void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs, int scans, int cores, double correlation) {
     for (const auto &t : model.terms)
         parallel_for(cores, state.chains(), [&](int c) {
-            Mat L = unpack_covariance(state.covariance.row(c)
-                                          .segment(t.covariance_offset, t.covariance_dimension())
-                                          .transpose(),
-                                      t.dimension());
-            Mat u = term_values(state, t, c);
-            for (int s = 0; s < scans; ++s) {
-                Vec aux = hw_auxiliary(rngs[c], L, t.df, t.scale);
-                L = correlation ? overrelax_covariance(rngs[c], L, u, aux, t.df, correlation)
-                                : hw_conditional_factor(rngs[c], u, aux, t.df);
-            }
-            state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
-                pack_covariance(L).transpose();
+            auto coordinates = state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension());
+            coordinates = t.covariance.update(rngs[c], coordinates.transpose(), term_values(state, t, c),
+                                              scans, correlation).transpose();
         });
 }
 
@@ -827,7 +705,7 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
                              const LevelObserver &observer, const LocalTransport* transport) {
     const auto &t = model.terms[term];
     const int C = state.chains(), d = t.dimension(), G = t.levels();
-    const double df = t.df + G - 1;
+    const double df = t.covariance.df + G - 1;
     const auto before = scorer.cost.factor_rows;
     std::vector<Mat> values, old_factors;
     std::vector<Vec> aux;
@@ -835,12 +713,11 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
     for (int c = 0; c < C; ++c) {
         values.push_back(term_values(state, t, c));
         old_factors.push_back(
-            unpack_covariance(state.covariance.row(c)
+            t.covariance.factor(state.covariance.row(c)
                                   .segment(t.covariance_offset, t.covariance_dimension())
-                                  .transpose(),
-                              d));
-        aux.push_back(hw_auxiliary(rngs[c], old_factors.back(), t.df, t.scale));
-        scatter_scans.emplace_back(values.back(), aux.back(), t.df);
+                                  .transpose()));
+        aux.push_back(hw_auxiliary(rngs[c], old_factors.back(), t.covariance.df, t.covariance.scale));
+        scatter_scans.emplace_back(values.back(), aux.back(), t.covariance.df);
     }
     KernelStats stats;
     stats.accepted = Mat::Zero(C, G);
@@ -858,7 +735,7 @@ KernelStats collapsed_update(const Model &model, Scorer &scorer, State &state,
     }
     for (int c = 0; c < C; ++c) {
         set_term_values(state, t, c, values[c]);
-        Mat factor = hw_conditional_factor(rngs[c], values[c], aux[c], t.df);
+        Mat factor = hw_conditional_factor(rngs[c], values[c], aux[c], t.covariance.df);
         state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
             pack_covariance(factor).transpose();
     }
@@ -917,8 +794,8 @@ KernelStats LevelExecutor::local_hmc(State& state, std::vector<RNG>& rngs, int t
     const auto before = work.shared.cost.factor_rows;
     std::vector<Mat> precision_by_chain;
     for (int c = 0; c < C; ++c) {
-        precision_by_chain.push_back(precision(unpack_covariance(state.covariance.row(c)
-            .segment(t.covariance_offset, t.covariance_dimension()).transpose(), t.dimension())));
+        precision_by_chain.push_back(precision(t.covariance.factor(state.covariance.row(c)
+            .segment(t.covariance_offset, t.covariance_dimension()).transpose())));
         for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
     }
     KernelStats stats;
@@ -957,10 +834,11 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
     std::vector<ScatterScan> scans;
     for (int c = 0; c < C; ++c) {
         values.push_back(term_values(state, t, c));
-        factors.push_back(unpack_covariance(state.covariance.row(c)
-            .segment(t.covariance_offset, t.covariance_dimension()).transpose(), d));
-        aux.push_back(hw_auxiliary(rngs[c], factors.back(), t.df, t.scale));
-        if (collapsed_batch) scans.emplace_back(values.back(), aux.back(), t.df);
+        factors.push_back(t.covariance.factor(state.covariance.row(c)
+            .segment(t.covariance_offset, t.covariance_dimension()).transpose()));
+        if (t.covariance.conjugate())
+            aux.push_back(hw_auxiliary(rngs[c], factors.back(), t.covariance.df, t.covariance.scale));
+        if (collapsed_batch) scans.emplace_back(values.back(), aux.back(), t.covariance.df);
         else priors.push_back({factors.back(), precision(factors.back()), 0, Vec::Zero(d)});
         // Seeds are consumed in model order, independent of execution order.
         for (int g = 0; g < G; ++g) work.seeds[g][c] = rngs[c]();
@@ -977,7 +855,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
             Vec residual(C);
             if (collapsed_batch) {
                 priors.clear();
-                const double df = t.df + G - count;
+                const double df = t.covariance.df + G - count;
                 for (int c = 0; c < C; ++c) {
                     Mat root = scans[c].factor(first, count);
                     priors.push_back({root, df * precision(root), df, Vec::Zero(d)});
@@ -1053,7 +931,8 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
     }
     for (int c = 0; c < C; ++c) {
         set_term_values(state, t, c, values[c]);
-        Mat factor = hw_conditional_factor(rngs[c], values[c], aux[c], t.df);
+        if (!t.covariance.conjugate()) continue; // Conditional sweeps refresh in update_covariances.
+        Mat factor = hw_conditional_factor(rngs[c], values[c], aux[c], t.covariance.df);
         state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
             pack_covariance(factor).transpose();
     }
@@ -1067,8 +946,8 @@ void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, 
         const auto &t = model.terms[a.term];
         const int p = b.dimension(), d = t.dimension(), G = t.levels();
         parallel_for(cores, state.chains(), [&](int c) {
-            Mat noise = unpack_covariance(state.covariance.row(c)
-                .segment(t.covariance_offset, t.covariance_dimension()).transpose(), d);
+            Mat noise = t.covariance.factor(state.covariance.row(c)
+                .segment(t.covariance_offset, t.covariance_dimension()).transpose());
             Mat effects = term_values(state, t, c), alpha(G, d), factor = b.prior_cholesky;
             const Vec beta = state.fixed.row(c).segment(b.offset, p).transpose();
             for (int g = 0; g < G; ++g)
@@ -1108,14 +987,12 @@ void invariant_updates(const Model &model, State &state, std::vector<RNG> &rngs,
         const auto &b = model.terms[shift.negative];
         parallel_for(cores, state.chains(), [&](int c) {
             Mat x = term_values(state, a, c), y = term_values(state, b, c);
-            Mat La = unpack_covariance(state.covariance.row(c)
+            Mat La = a.covariance.factor(state.covariance.row(c)
                                            .segment(a.covariance_offset, a.covariance_dimension())
-                                           .transpose(),
-                                       a.dimension()),
-                Lb = unpack_covariance(state.covariance.row(c)
+                                           .transpose()),
+                Lb = b.covariance.factor(state.covariance.row(c)
                                            .segment(b.covariance_offset, b.covariance_dimension())
-                                           .transpose(),
-                                       b.dimension());
+                                           .transpose());
             Vec wa = precision(La) * shift.positive_direction,
                 wb = precision(Lb) * shift.negative_direction;
             double p = a.levels() * shift.positive_direction.dot(wa) +
@@ -1173,11 +1050,11 @@ Mat density_components(const Model &model, const State &state) {
             Vec packed = state.covariance.row(c)
                              .segment(t.covariance_offset, t.covariance_dimension())
                              .transpose();
-            Mat L = unpack_covariance(packed, t.dimension()),
+            Mat L = t.covariance.factor(packed),
                 w = L.triangularView<Eigen::Lower>().solve(term_values(state, t, c).transpose());
             out(c, 1) += -.5 * t.levels() * t.dimension() * std::log(2 * pi) -
                          t.levels() * L.diagonal().array().log().sum() - .5 * w.squaredNorm();
-            out(c, 2) += hw_log_density(packed, t.dimension(), t.df, t.scale);
+            out(c, 2) += t.covariance.log_density(packed);
         }
     }
     return out;

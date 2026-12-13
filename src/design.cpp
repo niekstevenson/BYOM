@@ -538,8 +538,8 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                         parsed[p].response + ":(" + join(term.coefficient_names, " + ") +
                             (spec.correlated ? " | " : " || ") + join(group, ":") + ")",
                         used);
-                    term.df = options.huang_wand_df;
-                    term.scale = Vec::Constant(term.dimension(), options.huang_wand_scale);
+                    term.covariance.df = options.huang_wand_df;
+                    term.covariance.scale = Vec::Constant(term.dimension(), options.huang_wand_scale);
                     model.terms.push_back(std::move(term));
                     term_responses.push_back(p);
                 }

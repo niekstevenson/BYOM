@@ -257,9 +257,9 @@ void Model::compile() {
                 throw std::invalid_argument("random grouping variable is absent from model grouping: " + name);
         const int d = term.dimension(), G = term.levels();
         design_shape(term.design, F, P, d, term.name);
-        if (G < 1 || term.membership.size() != F || !(term.df > 0.0) || !std::isfinite(term.df) ||
-            term.scale.size() != d || !term.scale.allFinite() || (term.scale.array() <= 0).any())
+        if (G < 1 || term.membership.size() != F)
             throw std::invalid_argument("invalid random-effect term " + term.name);
+        term.covariance.compile(d);
         term.effect_offset = effect_dimension;
         term.covariance_offset = covariance_dimension;
         effect_dimension += G * d;

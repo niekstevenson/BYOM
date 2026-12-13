@@ -37,14 +37,14 @@ Vec redraw(const RandomTerm &t, const DirectionalMove &r, RNG &rng, const Mat &L
     Mat A = detail::gram_factor((r.to * L).transpose());
     const Mat C = A.topLeftCorner(n, n);
     const Vec beta = C.transpose().triangularView<Eigen::Upper>().solve(A.row(n).head(n).transpose());
-    const Vec aux = hw_auxiliary(rng, L, t.df, t.scale);
-    const Vec scale = (2 * t.df / aux.array()).sqrt();
+    const Vec aux = hw_auxiliary(rng, L, t.covariance.df, t.covariance.scale);
+    const Vec scale = (2 * t.covariance.df / aux.array()).sqrt();
     const Mat P = detail::gram_factor((r.to * scale.asDiagonal()).transpose());
     const Mat B = P.topLeftCorner(n, n);
     const Vec center = P.row(n).head(n).transpose();
     const double sd = A(n, n), retain = .2;
     const double next_sd =
-        uniform(rng) < 1 - retain * retain ? P(n, n) / std::sqrt(gamma(rng, .5 * (t.df + n), 2)) : sd;
+        uniform(rng) < 1 - retain * retain ? P(n, n) / std::sqrt(gamma(rng, .5 * (t.covariance.df + n), 2)) : sd;
     Vec z = retain / sd * (B.transpose() * beta - center) +
             std::sqrt(1 - retain * retain) * normal_vector(rng, n);
     Vec regression = B.transpose().triangularView<Eigen::Upper>().solve(center + next_sd * z);
@@ -69,8 +69,8 @@ double propose(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, cons
     Vec ratio = Vec::Zero(C), jump(C);
     for (int c = 0; c < C; ++c) {
         if (row) {
-            const Mat L = unpack_covariance(
-                s.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose(), d);
+            const Mat L = t.covariance.factor(
+                s.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
             Mat next;
             const Vec change = redraw(t, r, rng[c], L, next);
             packed.row(c) = pack_covariance(next).transpose();
@@ -167,9 +167,8 @@ std::vector<Pair> candidates(const Model &m, const SamplerRun &run) {
                 x.row(j) = h[j].fixed.row(c).segment(b.offset, d) * a.map(0).transpose();
                 for (int g = 0; g < t.levels(); ++g)
                     x.row(j) += h[j].effects.row(c).segment(t.effect_offset + g * d, d) / t.levels();
-                const Mat L = unpack_covariance(
-                    h[j].covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose(),
-                    d);
+                const Mat L = t.covariance.factor(
+                    h[j].covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
                 sd.row(j) = L.rowwise().norm().array().log().transpose();
             }
             Mat blocks(2 * batches, 2 * d);
@@ -271,14 +270,15 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
                 }
             }
             auto rng = make_rngs(seed + 1, samples);
-            const double row_gain = propose(m, sc, pilot, rng, p, true, 0, "direction_calibration", true);
+            const double row_gain = t.covariance.conjugate()
+                ? propose(m, sc, pilot, rng, p, true, 0, "direction_calibration", true) : 0.;
             // Added jump relative to ordinary movement, net of the added likelihood rows.
             auto evidence = [&](double jump, double base, int factors) {
                 return std::max(0., std::log1p(jump / base) - std::log1p(factors / sweep_cost));
             };
             const double mean = evidence(gain, pair.drift, b.affected.size());
             const double row = evidence(row_gain, pair.spread, t.affected.size());
-            if (row == 0) continue;
+            if (row == 0 && t.covariance.conjugate()) continue;
             const double trust = p.coherence * p.coherence * pair.persistent;
             if (trust * (mean + row) > best) {
                 best = trust * (mean + row);
@@ -302,7 +302,7 @@ void score_direction(const Model &m, SamplerRun &run, double rows, int cores) {
     r.window_rows += rows;
     if (elapsed % direction_window) return;
     const auto &t = m.terms[m.associations[r.association].term];
-    const int d = t.dimension(), q = t.covariance_dimension(), C = run.state.chains();
+    const int d = t.dimension(), q = t.covariance_entries(), C = run.state.chains();
     std::vector<Mat> trace;
     for (auto it = run.transport_history.end() - direction_window; it != run.transport_history.end(); ++it) {
         Mat x(C, m.fixed_dimension + t.levels() * d + q);
@@ -311,7 +311,7 @@ void score_direction(const Model &m, SamplerRun &run, double rows, int cores) {
             it->effects.middleCols(t.effect_offset, t.levels() * d);
         for (int c = 0; c < C; ++c) {
             const Mat L =
-                unpack_covariance(it->covariance.row(c).segment(t.covariance_offset, q).transpose(), d);
+                t.covariance.factor(it->covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
             const Mat V = L * L.transpose();
             int col = x.cols() - q;
             for (int j = 0; j < d; ++j)

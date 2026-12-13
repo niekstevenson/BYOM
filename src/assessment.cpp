@@ -212,7 +212,7 @@ struct Integral {
         for(auto [t,g]:unit.levels) {
             const auto& term=model.terms[t];
             const int d=term.dimension(), start=model.fixed_dimension+model.effect_dimension+term.covariance_offset;
-            Mat lower=unpack_covariance(packed.row(row).segment(start,term.covariance_dimension()).transpose(),d);
+            Mat lower=term.covariance.factor(packed.row(row).segment(start,term.covariance_dimension()).transpose());
             Mat projected=basis.middleRows(begin,d).transpose()*lower;
             out.noalias()+=projected*projected.transpose();
             begin+=d;

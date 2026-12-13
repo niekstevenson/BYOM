@@ -68,13 +68,13 @@ struct Representation {
     Vec inverse_jacobian;
     Warp warp;
 
-    Representation(const Model& model, const bridge_detail::PredictorBasis& basis, const Mat& source, const Mat& cached,
-                   int chains, int iterations, const BridgeOptions& options, bool collapse) {
+    Representation(const Model& model, const bridge_detail::PredictorBasis* basis, const Mat& source, const Mat& cached,
+                   int chains, int iterations, const BridgeOptions& options) {
         const int cores = options.cores;
-        if (collapse) {
+        if (basis) {
             collapsed_prior = std::make_unique<bridge_detail::CollapsedPrior>(model);
             original = collapsed_prior->augment(source, options.seed);
-            predictor = std::make_unique<bridge_detail::PredictorTransport>(model, basis, original, chains, iterations, cores);
+            predictor = std::make_unique<bridge_detail::PredictorTransport>(model, *basis, original, chains, iterations, cores);
             samples = original;
             predictor->transform(samples, true, cores, &inverse_jacobian);
             shear = std::make_unique<bridge_detail::TriangularShear>(samples, predictor->metadata(), chains, iterations, cores);
@@ -140,7 +140,7 @@ Vec select_representation(const Model& model, const bridge_detail::PredictorBasi
     }
     Vec scores(2);
     for (int candidate = 0; candidate < 2; ++candidate) {
-        Representation fit(model, basis, training, logs, chains, half, options, candidate == 1);
+        Representation fit(model, candidate ? &basis : nullptr, training, logs, chains, half, options);
         // The first quarter fits, the second validates. Both targets integrate to
         // Z, so E[log target - log proposal] = log Z + KL is comparable across them.
         scores[candidate] = fit.validation_score(logs, chains, half, options.cores);
@@ -233,11 +233,17 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
     tbb::global_control limit(tbb::global_control::max_allowed_parallelism, options.cores);
     auto start = Clock::now();
     BridgeResult result;
-    const bridge_detail::PredictorBasis basis(model);
-    result.selection_scores = select_representation(model, basis, source_samples, cached, chains, iterations, options);
-    const bool collapse = result.selection_scores[1] < result.selection_scores[0];
-    result.representation = collapse ? "collapsed" : "conditional";
-    Representation representation(model, basis, source_samples, cached, chains, iterations, options, collapse);
+    std::unique_ptr<bridge_detail::PredictorBasis> basis;
+    if (std::all_of(model.terms.begin(), model.terms.end(),
+                    [](const RandomTerm& t) { return t.covariance.conjugate(); })) {
+        basis = std::make_unique<bridge_detail::PredictorBasis>(model);
+        result.selection_scores = select_representation(model, *basis, source_samples, cached, chains, iterations, options);
+        if (!(result.selection_scores[1] < result.selection_scores[0])) basis.reset();
+    } else {
+        result.selection_scores = Vec::Constant(2, std::numeric_limits<double>::quiet_NaN());
+    }
+    result.representation = basis ? "collapsed" : "conditional";
+    Representation representation(model, basis.get(), source_samples, cached, chains, iterations, options);
     const Mat& samples = representation.samples;
     const Warp& warp = representation.warp;
     const int dimension = samples.cols();

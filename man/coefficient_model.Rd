@@ -6,7 +6,7 @@ coefficient_model(designs, data, group = NULL, likelihood = NULL,
   mean_designs = NULL, prior = list(), covariance_blocks = NULL,
   likelihood_blocks = NULL,
   constants = numeric(), links = character(), offset = 0, multiplier = 1,
-  target_id = "", observation_count = NULL, mapping = NULL)
+  target_id = "", observation_count = NULL, mapping = NULL, covariance = NULL)
 }
 \arguments{
 \item{designs}{Named list of numerical observation matrices. List names identify
@@ -24,8 +24,11 @@ identify distinct population coefficients. Omitted coefficients use an intercept
 population coefficients (individual coefficients when \code{group = NULL}), Huang--Wand \code{df}, and \code{scale} for sampled
 coefficients. Names align coordinates. Defaults are zero mean, covariance
 \eqn{100I}, two degrees of freedom, and unit scale.}
+\item{covariance}{A \code{\link{huang_wand}()} or \code{\link{lkj}()} prior,
+or a named list by covariance block. Omit \code{df} and \code{scale} from
+\code{prior} when using this argument. The fixed-effect prior is unchanged.}
 \item{covariance_blocks}{Optional named partition of sampled coefficient names into
-independent Huang--Wand covariance blocks. The default is one full block.}
+independent covariance blocks. The default is one full block.}
 \item{likelihood_blocks}{Optional named list of disjoint likelihood blocks, each
 with \code{coefficients} (sampled coefficient names) and \code{likelihood}
 (a native BYOM provider). The blocks must partition the sampled coefficients.

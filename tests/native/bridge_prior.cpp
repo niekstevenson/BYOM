@@ -36,12 +36,12 @@ Model make_model(bool crossed) {
     RandomTerm term; term.name = "group"; term.coefficient_names = model.response_names;
     term.membership.resize(4); term.membership << 0, 1, 2, 3;
     for (int g = 0; g < 4; ++g) term.level_names.push_back("g" + std::to_string(g));
-    term.design.assign(4, Mat::Identity(2, 2)); term.df = 4.; term.scale.resize(2); term.scale << .5, .8;
+    term.design.assign(4, Mat::Identity(2, 2)); term.covariance.df = 4.; term.covariance.scale.resize(2); term.covariance.scale << .5, .8;
     model.terms = {term};
     if (crossed) {
         term.name = "item"; term.coefficient_names = {"a"}; term.level_names = {"x", "y"};
         term.membership << 0, 1, 0, 1; term.design.assign(4, Mat::Ones(2, 1));
-        term.df = 3.5; term.scale = Vec::Constant(1, 1.2); model.terms.push_back(term);
+        term.covariance.df = 3.5; term.covariance.scale = Vec::Constant(1, 1.2); model.terms.push_back(term);
     }
     model.compile(); return model;
 }
@@ -54,7 +54,7 @@ void normalization() {
     Mat original = pack(model, sample_prior(model, 17, 2571));
     const int q = model.fixed_dimension + model.effect_dimension;
     for (double df : {.7, 2., 4.5}) {
-        model.terms[0].df = df;
+        model.terms[0].covariance.df = df;
         bridge_detail::CollapsedPrior prior(model);
         Mat rows = prior.augment(original, 7781);
         Vec actual = prior.evaluate(rows), parallel = prior.evaluate(rows, 8);
@@ -73,12 +73,12 @@ void normalization() {
                                      block.prior_mean, block.prior_cholesky);
             original_expected = expected;
             for (const auto& term : model.terms) {
-                const int d = term.dimension(), n = term.levels(); const double v = term.df + d - 1;
+                const int d = term.dimension(), n = term.levels(); const double v = term.covariance.df + d - 1;
                 Mat lower = unpack_covariance(original.row(i).segment(q + term.covariance_offset,
                     term.covariance_dimension()).transpose(), d);
                 Mat sigma = lower * lower.transpose(), scatter = Mat::Zero(d, d);
                 Vec loga = rows.row(i).segment(aux, d).transpose(); aux += d;
-                Mat scale = (2 * term.df * (-loga.array()).exp()).matrix().asDiagonal();
+                Mat scale = (2 * term.covariance.df * (-loga.array()).exp()).matrix().asDiagonal();
                 for (int g = 0; g < n; ++g) {
                     Vec b = rows.row(i).segment(model.fixed_dimension + term.effect_offset + g * d, d).transpose();
                     scatter.noalias() += b * b.transpose();
@@ -87,11 +87,11 @@ void normalization() {
                 }
                 // p(B,a) = p(B|Sigma) p(Sigma|a) p(a) / p(Sigma|B,a).
                 expected += inverse_wishart(sigma, v, scale) - inverse_wishart(sigma, v + n, scale + scatter);
-                const double log_aux = (-term.scale.array().log() - std::lgamma(.5) - .5 * loga.array() -
-                                        (-loga.array()).exp() / term.scale.array().square()).sum();
+                const double log_aux = (-term.covariance.scale.array().log() - std::lgamma(.5) - .5 * loga.array() -
+                                        (-loga.array()).exp() / term.covariance.scale.array().square()).sum();
                 expected += log_aux;
-                Vec rate = term.df * sigma.inverse().diagonal() + term.scale.array().square().inverse().matrix();
-                const double shape = .5 * (term.df + d);
+                Vec rate = term.covariance.df * sigma.inverse().diagonal() + term.covariance.scale.array().square().inverse().matrix();
+                const double shape = .5 * (term.covariance.df + d);
                 const double log_conditional_aux = (shape * rate.array().log() - std::lgamma(shape) -
                     shape * loga.array() - rate.array() * (-loga.array()).exp()).sum();
                 Vec packed = original.row(i).segment(q + term.covariance_offset, term.covariance_dimension()).transpose();

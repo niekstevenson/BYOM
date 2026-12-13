@@ -27,7 +27,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
             multiplier[c] = std::exp(delta[c]);
             const double sd = std::exp(packed[j] + delta[c]);
             ratio[c] = sd > 0 && std::isfinite(sd) && multiplier[c] > 0 && std::isfinite(multiplier[c])
-                           ? hw_scale_change(t, packed, j, delta[c])
+                           ? t.covariance.scale_change(packed, j, delta[c])
                            : neg_inf;
         } else {
             const auto &b = m.fixed[axis.block];

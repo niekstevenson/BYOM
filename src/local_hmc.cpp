@@ -1,5 +1,4 @@
 #include "exploration.hpp"
-#include "scatter.hpp"
 #include <byom/parallel.hpp>
 
 namespace byom {
@@ -28,11 +27,10 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
         std::vector<Mat> prior(N);
         Mat regularizer = Mat::Zero(d, d);
         for (int i = 0; i < N; ++i) {
-            const Mat L = unpack_covariance(history[i / C]
+            const Mat L = t.covariance.factor(history[i / C]
                                                 .covariance.row(i % C)
                                                 .segment(t.covariance_offset, t.covariance_dimension())
-                                                .transpose(),
-                                            d);
+                                                .transpose());
             prior[i] = precision(L);
             regularizer.noalias() += L * L.transpose();
         }
@@ -178,32 +176,6 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
     }
 }
 
-Mat overrelax_covariance(RNG& rng, const Mat& current, const Mat& effects, const Vec& aux, double df,
-                         double rho) {
-    const int d = current.rows();
-    Mat rows = Mat::Zero(d + effects.rows(), d);
-    rows.topRows(d).diagonal() = (2 * df / aux.array()).sqrt().matrix();
-    rows.bottomRows(effects.rows()) = effects;
-    const Mat L = detail::gram_factor(rows);
-    Mat B = current.triangularView<Eigen::Lower>().solve(L);
-    const double fresh = std::sqrt(1 - rho * rho);
-    for (int i = 0; i < d; ++i) {
-        for (int j = 0; j < i; ++j)
-            B(i, j) = rho * B(i, j) + fresh * normal(rng);
-        // Reverse the incumbent's rank among exchangeable Bartlett diagonals.
-        std::array<double, 8> values;
-        values[0] = B(i, i);
-        int rank = 0;
-        for (size_t j = 1; j < values.size(); ++j) {
-            values[j] = std::sqrt(gamma(rng, .5 * (df + effects.rows() + i), 2));
-            rank += values[j] < values[0];
-        }
-        auto selected = values.end() - 1 - rank;
-        std::nth_element(values.begin(), selected, values.end());
-        B(i, i) = *selected;
-    }
-    return B.transpose().triangularView<Eigen::Upper>().solve(L.transpose()).transpose();
-}
 void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
                      const LocalHMCTuning& guide, int cores, const std::string& stage,
                      std::vector<KernelStats>& stats, int steps, PosteriorMeans* sums) {
@@ -239,21 +211,24 @@ Mat individuals(const Model& m, const TransportState& state) {
 }
 Mat local_hmc_features(const Model& m, const TransportState& state) {
     const int C = state.fixed.rows();
-    Mat x(C, m.fixed_dimension + m.covariance_dimension + m.effect_dimension);
+    int width = 0;
+    for (const auto &term : m.terms) width += term.covariance_entries();
+    Mat x(C, m.fixed_dimension + width + m.effect_dimension);
+    int offset = m.fixed_dimension;
     x.leftCols(m.fixed_dimension) = state.fixed;
     for (int t = 0; t < int(m.terms.size()); ++t) {
         const auto& term = m.terms[t];
         for (int c = 0; c < C; ++c) {
-            const Mat L = unpack_covariance(state.covariance.row(c)
+            const Mat L = term.covariance.factor(state.covariance.row(c)
                                                 .segment(term.covariance_offset, term.covariance_dimension())
-                                                .transpose(),
-                                            term.dimension());
+                                                .transpose());
             const Mat V = L * L.transpose();
-            int col = m.fixed_dimension + term.covariance_offset;
+            int col = offset;
             for (int a = 0; a < V.rows(); ++a)
                 for (int b = 0; b <= a; ++b)
                     x(c, col++) = V(a, b);
         }
+        offset += term.covariance_entries();
     }
     x.rightCols(m.effect_dimension) = individuals(m, state);
     return x;
@@ -418,6 +393,7 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
     pilot.stage_cost.erase("production");
     sc.collect(pilot);
     const int width = stock.front().cols();
+    const int covariance_width = width - m.fixed_dimension - m.effect_dimension;
     Vec mean = Vec::Zero(width), scale = mean;
     int count = 0;
     for (const auto& h : bank) {
@@ -452,11 +428,11 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
                         ((1 - f) * jump[0].row(c) + f * jump[1].row(c)).transpose().array().max(1e-300))
                            .matrix();
             for (auto span : {std::pair<int, int>{0, m.fixed_dimension},
-                              {m.fixed_dimension, m.covariance_dimension},
-                              {m.fixed_dimension + m.covariance_dimension, m.effect_dimension}})
+                              {m.fixed_dimension, covariance_width},
+                              {m.fixed_dimension + covariance_width, m.effect_dimension}})
                 if (span.second)
                     loss(c, k) += std::log(std::max(1e-300, rate.segment(span.first, span.second).mean()));
-            loss(c, k) = loss(c, k) / ((m.fixed_dimension > 0) + (m.covariance_dimension > 0) +
+            loss(c, k) = loss(c, k) / ((m.fixed_dimension > 0) + (covariance_width > 0) +
                                        (m.effect_dimension > 0)) +
                          std::log((1 - f) * regular + f * alternative);
         }

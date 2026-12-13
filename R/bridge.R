@@ -2,7 +2,7 @@
 #'
 #' Uses complete joint posterior draws and the original likelihood. Each chain's
 #' first half selects and fits the representation; its remaining draws estimate
-#' the bridge. Selection compares conditional Gaussian coordinates with analytic
+#' the bridge. For Huang--Wand models, selection compares conditional coordinates with analytic
 #' covariance integration and invertible predictor curvature corrections.
 #' Native providers run in a shared pool capped by cores. Repetitions reuse the
 #' fitted warp and posterior evaluations and generate independent proposal draws.

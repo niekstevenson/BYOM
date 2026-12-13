@@ -18,19 +18,17 @@ State sample_prior(const Model &model, int draws, std::uint64_t seed, bool effec
                 (block.prior_mean + block.prior_cholesky * normal_vector(rng, block.dimension()))
                     .transpose();
         for (const auto &term : model.terms) {
-            Mat factor = hw_prior_factor(rng, term.dimension(), term.df, term.scale);
             result.covariance.row(i).segment(term.covariance_offset, term.covariance_dimension()) =
-                pack_covariance(factor).transpose();
+                term.covariance.draw(rng).transpose();
         }
     }
     if (effects)
         for (int i = 0; i < draws; ++i)
             for (const auto &term : model.terms) {
-                Mat factor = unpack_covariance(result.covariance.row(i)
+                Mat factor = term.covariance.factor(result.covariance.row(i)
                                                    .segment(term.covariance_offset,
                                                             term.covariance_dimension())
-                                                   .transpose(),
-                                               term.dimension());
+                                                   .transpose());
                 for (int level = 0; level < term.levels(); ++level)
                     result.effects.row(i).segment(term.effect_offset + level * term.dimension(),
                                                   term.dimension()) =

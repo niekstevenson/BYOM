@@ -56,7 +56,7 @@ std::vector<Mat> coefficient_values(const Model& model, DrawSelection selection,
                 values.row(level) = other.segment(term.effect_offset + level * d, d).transpose();
             out.push_back(std::move(values));
         } else {
-            Mat L = unpack_covariance(other.segment(term.covariance_offset, term.covariance_dimension()), d);
+            Mat L = term.covariance.factor(other.segment(term.covariance_offset, term.covariance_dimension()));
             if (selection == DrawSelection::Correlation)
                 for (int j = 0; j < d; ++j) L.row(j) /= L.row(j).stableNorm();
             if (selection == DrawSelection::Variance) out.push_back(L.rowwise().squaredNorm().transpose());
@@ -110,7 +110,7 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
     std::vector<Mat> factors;
     if (need_covariance)
         for (const auto& term : model.terms)
-            factors.push_back(unpack_covariance(other.segment(term.covariance_offset, term.covariance_dimension()), term.dimension()));
+            factors.push_back(term.covariance.factor(other.segment(term.covariance_offset, term.covariance_dimension())));
     std::vector<Row> rows(rows_.size());
     for (size_t slot = 0; slot < rows.size(); ++slot) {
         int index = rows_[slot];

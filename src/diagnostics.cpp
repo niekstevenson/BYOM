@@ -151,12 +151,12 @@ SamplingCheck check_sampling(const Model& model, const Draws& draws, const Sampl
   review(draws.effects);
   // Monitor the covariance entries returned by draws(), one term at a time.
   for (const auto& term : model.terms) {
-    const int d = term.dimension(), width = term.covariance_dimension();
+    const int d = term.dimension(), width = term.covariance_entries();
     std::vector<Mat> covariance(n, Mat(options.chains, width));
     parallel_for(options.cores, n, [&](int t) {
       for (int c = 0; c < options.chains; ++c) {
-        const Mat L = unpack_covariance(draws.covariance[t].row(c)
-            .segment(term.covariance_offset, width).transpose(), d);
+        const Mat L = term.covariance.factor(draws.covariance[t].row(c)
+            .segment(term.covariance_offset, term.covariance_dimension()).transpose());
         const Mat sigma = L * L.transpose();
         int k = 0;
         for (int i = 0; i < d; ++i)
