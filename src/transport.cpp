@@ -416,7 +416,9 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     const auto& design = geometry.design;
     const auto& cross = geometry.cross;
     const auto& curvature = geometry.curvature;
-    const int p = columns.size(), scans = 2;
+    // A single pass supplies a tuning observation for every coordinate.
+    const int p = columns.size();
+    const int scans = (stage == "warmup" || stage == "adaptation") ? 1 : coordinate_passes;
     const auto& t = model.terms[term];
     const auto& chart = guide.first_chart();
     const int C = state.chains(), d = t.dimension(), G = t.levels(),

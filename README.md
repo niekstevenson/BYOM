@@ -220,10 +220,10 @@ four-chart Student proposals, subspace slice and a window-based mechanism
 controller. It fits one triangular local map per random level and likelihood
 block from up to 512 recent coefficient states per chain.
 
-During discarded adaptation, BYOM refits the participant maps every 125 sweeps.
-Warmup ends after two stable windows or at its cap. During adaptation, BYOM
-tests whether proposals fitted on more discarded draws score better on later
-draws. It freezes after two successive reviews without a measurable gain, or
+Warmup ends after two stable windows or at its cap. BYOM refits the maps
+halfway to the first adaptation review and at each review. Each review tests
+whether proposals fitted on more discarded draws score better on later draws.
+BYOM freezes after two successive reviews without a measurable gain, or
 at the `adapt` limit. The initial number of retained draws does not affect training.
 `fit$learning$adapt$reviews` records the scores and refit decisions.
 Retained sampling keeps these maps, guides and tuning fixed. Each map combines a
@@ -248,6 +248,14 @@ the move with an ordinary sweep on population means, covariances and individual
 coefficients. The pilot measures how many local Hamiltonian steps cost about one ordinary sweep.
 `fit$local_hmc_steps` reports that count and `fit$local_hmc_frequency` reports the fraction of retained sweeps that use it.
 
+`fit$posterior_mean` reports coefficient means (`fixed` and random deviations
+`effects`) and mean covariance matrices by random term. Each sweep has equal
+weight. Hierarchical sweeps average four intermediate Gibbs states and the
+final draw. Grouped Hamiltonian sweeps average the corrected states, using
+the final draw after any replica exchanges. Only the target temperature counts.
+`intermediate_per_chain` counts these extra states. Draw arrays, Rhat and ESS
+use one final draw per sweep.
+
 Covariance-scale slices use the full frozen quadratic likelihood guide and move
 the random coefficients through its Gaussian conditionals. The final acceptance
 step corrects the true likelihood change by subtracting the guide change.
@@ -261,9 +269,19 @@ compare bulk ESS per likelihood row for means, covariance and individual effects
 The direction and both frequencies are frozen before retention and reported in
 `fit$directional`.
 
-`iterations` counts retained draws per chain. Construction is additional work
-and stops using the empirical geometry-stability rule. The rule is a geometry
-heuristic, not a convergence certificate.
+`iterations` is the minimum number of retained draws per chain. By default,
+sampling continues until every fixed coefficient, random deviation and
+coefficient covariance entry has rank-normalized split Rhat below 1.1.
+`ess` adds a minimum bulk ESS per parameter across all chains combined.
+
+```r
+fit <- sample_mcmc(model, iterations = 1000, rhat = 1.1, ess = 400, max_iterations = 5000)
+fit$stopping
+```
+
+BYOM checks all retained draws at the minimum, then after each 25% increase
+in length and at the optional cap. It returns all draws even if the cap is
+reached first. Set `rhat = NULL` and leave `ess = NULL` for a fixed draw count.
 
 Draw arrays use chain and iteration as their first two dimensions. `draws()`
 returns named parameters and ordinary covariance matrices; the sampler keeps
@@ -275,14 +293,12 @@ row. Results report same-factor batching, callbacks and cost breakdowns by
 factor, stage and kernel, plus guide/controller and transport diagnostics.
 
 Set `checkpoint = "run.byom"` and a stable model `target_id` to persist the
-complete run, including fitted maps and unfinished adaptation. Only fixed,
-random and covariance coefficients are stored in the bounded map-training
-history; that history is released before retention. Resume with the same
-model/settings and `resume = TRUE`;
-`iterations` is then the total retained horizon. Resume verifies predictors and
-pays for rechecking current likelihoods. Recreate native providers after restarting
-R: an external pointer is not a serializable model implementation. The
-reader accepts native checkpoint formats 20 and 21 on the current platform.
+complete run, including fitted maps and unfinished adaptation. BYOM releases
+the training history before retention. Subsequent saves append new draws and
+the state needed to continue. Resume with the same model and settings and
+`resume = TRUE`. The minimum and maximum include all previously saved draws.
+Resume checks predictors and counts the likelihood evaluations used to verify
+the current state. Recreate native providers after restarting R.
 
 ## Marginal likelihood
 

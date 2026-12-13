@@ -96,6 +96,7 @@ KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> 
 KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, double step_size,
                                   const std::string &stage, int cores = 1);
+inline constexpr int coordinate_passes = 2;
 KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
                                   const std::string &stage, int cores = 1);

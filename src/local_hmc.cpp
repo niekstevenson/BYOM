@@ -206,7 +206,7 @@ Mat overrelax_covariance(RNG& rng, const Mat& current, const Mat& effects, const
 }
 void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
                      const LocalHMCTuning& guide, int cores, const std::string& stage,
-                     std::vector<KernelStats>& stats, int steps) {
+                     std::vector<KernelStats>& stats, int steps, PosteriorMeans* sums) {
     for (int j = 0; j < steps; ++j) {
         for (size_t t = 0; t < m.terms.size(); ++t) {
             auto step = levels.local_hmc(state, rngs, t, guide.charts[t], stage);
@@ -219,6 +219,8 @@ void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, Level
         }
         centered_updates(m, state, rngs, cores, -.75);
         update_covariances(m, state, rngs, 1, cores, -.75);
+        // The last state contributes after any mode move and replica exchange.
+        if (sums && j + 1 < steps) sums->add(m, state, 1. / steps);
     }
 }
 

@@ -13,7 +13,8 @@ static void cost_json(std::ostream& out, const Cost& cost) {
         << ",\"same_factor_grouped_fraction\":" << cost.grouped_fraction() << "}";
 }
 static void family_json(std::ostream& out, const std::vector<Mat>& draws, uint64_t rows) {
-    Vec ess = bulk_ess(draws), rhat = rank_rhat(draws);
+    Vec ess;
+    const Vec rhat = rank_rhat(draws, 1, &ess);
     out << "{\"minimum_bulk_ess\":" << ess.minCoeff() << ",\"maximum_rank_rhat\":" << rhat.maxCoeff()
         << ",\"minimum_ess_per_million_rows\":" << 1e6 * ess.minCoeff() / rows << "}";
 }
@@ -103,6 +104,7 @@ int main(int argc, char** argv) {
         if (argc == 2) return 0;
         if (argc != 5 && !summarize) throw std::invalid_argument("expected output-prefix iterations warmup [--summarize]");
         SamplerOptions options;
+        options.rhat.reset(); // Benchmark budgets specify an exact draw count.
         options.iterations = std::stoi(argv[3]); options.warmup = std::stoi(argv[4]); options.seed = 20260924;
         options.chains = 4; options.checkpoint = std::string(argv[2]) + ".checkpoint";
         if (!summarize) {

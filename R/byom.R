@@ -85,7 +85,7 @@ native_likelihood <- function(pointer, observations = NULL) {
 
 #' Sample a BYOM mixed model
 #'
-#' iterations is the retained horizon per chain. Construction stops when its
+#' iterations is the minimum retained count per chain. Construction stops when its
 #' geometry stabilizes. warmup and adapt are upper bounds. Both phases are
 #' discarded; guides and tuning remain fixed throughout retained sampling.
 #' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
@@ -95,24 +95,21 @@ sample_mcmc <- function(model, iterations, chains = 4L, warmup = 500L,
                         checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
                         progress = interactive(), cores = 1L,
                         transport_acceptance = 0.65,
-                        coordinate_acceptance = 0.75, collapsed_batch = 1L) {
+                        coordinate_acceptance = 0.75, collapsed_batch = 1L,
+                        rhat = 1.1, ess = NULL, max_iterations = NULL) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
-  result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"),
-                       list(iterations = iterations, chains = chains, warmup = warmup, cores = cores,
-                            seed = seed, adapt = adapt, store_predictors = store_predictors,
-                            transport_acceptance = transport_acceptance,
-                            coordinate_acceptance = coordinate_acceptance,
-                            collapsed_batch = collapsed_batch,
-                            checkpoint = if (is.null(checkpoint)) "" else checkpoint,
-                            checkpoint_every = checkpoint_every, resume = resume,
-                            progress = progress))
+  settings <- list(iterations = iterations, chains = chains, warmup = warmup, adapt = adapt,
+    transport_acceptance = transport_acceptance, coordinate_acceptance = coordinate_acceptance,
+    collapsed_batch = collapsed_batch, rhat = rhat, ess = ess, max_iterations = max_iterations)
+  options <- c(settings, list(cores = cores, seed = seed, store_predictors = store_predictors,
+    checkpoint = if (is.null(checkpoint)) "" else checkpoint, checkpoint_every = checkpoint_every,
+    resume = resume, progress = progress))
+  result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"), options)
   result$model <- model$graph
   result$likelihoods <- model$likelihoods
   result$reporting_graph <- model$reporting_graph
   result$mapping <- model$mapping
-  result$sampling <- list(iterations = iterations, chains = chains, warmup = warmup,
-    adapt = adapt, transport_acceptance = transport_acceptance,
-    coordinate_acceptance = coordinate_acceptance, collapsed_batch = collapsed_batch)
+  result$sampling <- settings
   class(result) <- "byom_fit"
   result
 }
@@ -138,6 +135,8 @@ print.byom_model <- function(x, ...) {
 print.byom_fit <- function(x, ...) {
   dimensions <- dim(x$draws$fixed)
   cat("BYOM:", dimensions[1L], "chains ×", dimensions[2L], "retained draws\n")
+  if (identical(x$stopping$reason, "max_iterations"))
+    cat("Reached max_iterations before meeting the sampling targets.\n")
   cat(format(x$cost$factor_rows, big.mark = ","), "likelihood rows; mean same-factor batch",
       format(x$cost$mean_rows_per_same_factor_call, digits = 4), "\n")
   invisible(x)

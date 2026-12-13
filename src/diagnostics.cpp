@@ -1,6 +1,7 @@
 #include <boost/math/distributions/normal.hpp>
 #include <byom/diagnostics.hpp>
 #include <byom/parallel.hpp>
+#include <byom/sampler.hpp>
 #include <unsupported/Eigen/FFT>
 
 namespace byom {
@@ -14,11 +15,12 @@ Mat split_feature(const std::vector<Mat> &trace, int feature) {
   }
   return out;
 }
-Mat ranks(const Mat &values) {
+Mat ranks(const Mat& values, double* median = nullptr) {
   std::vector<std::pair<double, int>> order(values.size());
   for (int i = 0; i < values.size(); ++i)
     order[i] = {values.data()[i], i};
   std::sort(order.begin(), order.end());
+  if (median) *median = .5 * (order[(order.size() - 1) / 2].first + order[order.size() / 2].first);
   Mat out(values.rows(), values.cols());
   boost::math::normal_distribution<double> nd;
   for (size_t first = 0; first < order.size();) {
@@ -33,12 +35,6 @@ Mat ranks(const Mat &values) {
     first = last;
   }
   return out;
-}
-Mat folded(const Mat& x) {
-  std::vector<double> sorted(x.data(), x.data() + x.size());
-  std::sort(sorted.begin(), sorted.end());
-  const double median = .5 * (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]);
-  return (x.array() - median).abs().matrix();
 }
 void moments(const Mat &x, double &within, double &variance) {
   Vec mean = x.rowwise().mean();
@@ -67,9 +63,9 @@ double ess(const Mat &x) {
     size *= 2;
   Vec covariance = Vec::Zero(n);
   Eigen::FFT<double> fft;
+  std::vector<double> input(size, 0), back;
+  std::vector<std::complex<double>> transformed;
   for (int c = 0; c < x.rows(); ++c) {
-    std::vector<double> input(size, 0), back;
-    std::vector<std::complex<double>> transformed;
     double mean = x.row(c).mean();
     for (int t = 0; t < n; ++t)
       input[t] = x(c, t) - mean;
@@ -93,6 +89,14 @@ double ess(const Mat &x) {
   }
   return std::min(double(x.size()), x.size() / std::max(1.0, -1 + 2 * total));
 }
+double split_rhat(const Mat& x, double* bulk, double* folded) {
+  double median;
+  const Mat z = ranks(x, &median);
+  const Mat deviations = ranks((x.array() - median).abs().matrix());
+  if (bulk) *bulk = ess(z);
+  if (folded) *folded = ess(deviations);
+  return std::max(rhat(z), rhat(deviations));
+}
 } // namespace
 double mean_ess(const Mat& chains) {
   if (chains.rows() > 1) return ess(chains);
@@ -102,11 +106,13 @@ double mean_ess(const Mat& chains) {
   split.row(1) = chains.rightCols(half);
   return ess(split);
 }
-Vec rank_rhat(const std::vector<Mat> &trace, int cores) {
+Vec rank_rhat(const std::vector<Mat>& trace, int cores, Vec* bulk, Vec* folded) {
   Vec out(trace.front().cols());
+  if (bulk) bulk->resize(out.size());
+  if (folded) folded->resize(out.size());
   parallel_for(cores, out.size(), [&](int f) {
-    Mat x = split_feature(trace, f);
-    out[f] = std::max(rhat(ranks(x)), rhat(ranks(folded(x))));
+    out[f] = split_rhat(split_feature(trace, f), bulk ? &(*bulk)[f] : nullptr,
+                       folded ? &(*folded)[f] : nullptr);
   });
   return out;
 }
@@ -117,11 +123,50 @@ Vec bulk_ess(const std::vector<Mat> &trace, int cores) {
   });
   return out;
 }
-Vec folded_ess(const std::vector<Mat>& trace, int cores) {
-  Vec out(trace.front().cols());
-  parallel_for(cores, out.size(), [&](int f) {
-    out[f] = ess(ranks(folded(split_feature(trace, f))));
-  });
-  return out;
+
+SamplingCheck check_sampling(const Model& model, const Draws& draws, const SamplerOptions& options) {
+  SamplingCheck check;
+  const int n = draws.fixed.size();
+  if (n < 6) return check;
+
+  auto review = [&](const std::vector<Mat>& trace) {
+    const int width = trace.front().cols();
+    if (!width) return;
+    Vec rhats(width), sizes(width);
+    parallel_for(options.cores, width, [&](int j) {
+      const Mat x = split_feature(trace, j);
+      // A chain stuck at its initial value cannot establish agreement.
+      if (!x.allFinite() || (x.rowwise().maxCoeff().array() == x.rowwise().minCoeff().array()).any()) {
+        rhats[j] = std::numeric_limits<double>::infinity();
+        sizes[j] = 0;
+        return;
+      }
+      if (options.rhat) rhats[j] = split_rhat(x, options.ess ? &sizes[j] : nullptr, nullptr);
+      else sizes[j] = ess(ranks(x));
+    });
+    if (options.rhat) check.max_rhat = std::fmax(check.max_rhat, rhats.maxCoeff());
+    if (options.ess) check.min_bulk_ess = std::fmin(check.min_bulk_ess, sizes.minCoeff());
+  };
+  review(draws.fixed);
+  review(draws.effects);
+  // Monitor the covariance entries returned by draws(), one term at a time.
+  for (const auto& term : model.terms) {
+    const int d = term.dimension(), width = term.covariance_dimension();
+    std::vector<Mat> covariance(n, Mat(options.chains, width));
+    parallel_for(options.cores, n, [&](int t) {
+      for (int c = 0; c < options.chains; ++c) {
+        const Mat L = unpack_covariance(draws.covariance[t].row(c)
+            .segment(term.covariance_offset, width).transpose(), d);
+        const Mat sigma = L * L.transpose();
+        int k = 0;
+        for (int i = 0; i < d; ++i)
+          for (int j = 0; j <= i; ++j) covariance[t](c, k++) = sigma(i, j);
+      }
+    });
+    review(covariance);
+  }
+  check.met = (!options.rhat || check.max_rhat < *options.rhat) &&
+              (!options.ess || check.min_bulk_ess >= *options.ess);
+  return check;
 }
 } // namespace byom

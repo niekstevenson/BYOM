@@ -37,11 +37,11 @@ index <- c(1L, 2L, 1L, 3L, 2L, 3L, 3L)
 expanded <- suppressWarnings(BYOM:::.assessment_loo(ll, 4L, 2L, index))
 direct <- suppressWarnings(BYOM:::.assessment_loo(ll[, index], 4L, 2L))
 stopifnot(identical(expanded, direct),
-  all(loo::loo_compare(expanded, direct)[, 1L] == 0))
+  all(loo::loo_compare(expanded, direct)[, "elpd_diff"] == 0))
 
 # Complete-factor scores reuse retained likelihoods without new evaluations.
 model <- byom_model(location ~ 1, data.frame(row = 1:6), normal_likelihood(seq(-1, 1, length.out = 6)))
-fit <- sample_mcmc(model, 20, warmup = 8, adapt = 8, chains = 4, cores = 2, progress = FALSE)
+fit <- sample_mcmc(model, 20, warmup = 8, adapt = 8, chains = 4, cores = 2, progress = FALSE, rhat = NULL)
 assessment <- suppressWarnings(assess(fit, method = "loo", cores = 2))
 cached <- matrix(fit$draws$log_likelihood, 80L)
 expected <- suppressWarnings(BYOM:::.assessment_loo(cached, 4L, 2L))

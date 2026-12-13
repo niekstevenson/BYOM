@@ -26,7 +26,7 @@ sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
   transport_acceptance = 0.65, coordinate_acceptance = 0.75,
-  collapsed_batch = 1L)
+  collapsed_batch = 1L, rhat = 1.1, ess = NULL, max_iterations = NULL)
 diagnostics(x)
 }
 \arguments{
@@ -73,7 +73,16 @@ When reporting data have multiple grouping columns, each term declares its
 A single grouping column is inferred.}
 \item{pointer}{Owning external pointer to a compiled byom::Likelihood callback.}
 \item{model}{A compiled byom_model object.}
-\item{iterations}{Total retained horizon per chain, including existing draws on resume.}
+\item{iterations}{Minimum retained draws per chain, including existing draws on resume.
+With both diagnostic targets set to \code{NULL}, this is the exact count.}
+\item{rhat}{Require the maximum rank-normalized split Rhat to be strictly below
+this value. Requires at least two chains. Set to \code{NULL} to disable.}
+\item{ess}{Optional minimum rank-normalized bulk ESS for every monitored
+parameter, pooled across chains. For example, \code{ess = 400} requests
+400 effective draws per parameter across all chains combined.}
+\item{max_iterations}{Optional upper bound on retained draws per chain, at least
+\code{iterations}. The default sets no user limit. All draws are returned if the
+limit is reached before the targets are met.}
 \item{chains, warmup}{Chain count and upper bound on discarded warmup sweeps.
 Models with random effects require at least eight warmup sweeps.}
 \item{cores}{Maximum threads in the shared native pool, used across chains,
@@ -91,7 +100,13 @@ For a checkpoint made with the previous default, supply \code{adapt = 1000L}.}
 \item{progress}{Print periodic progress, at window boundaries during sampling.}
 \item{x}{A fit or numerical array with chain, iteration and feature dimensions.}
 }
-\details{\code{design_matrix} uses \code{stats::model.frame} and
+\details{Sampling checks cover fixed coefficients, random deviations at every
+level and the distinct entries of each coefficient covariance matrix. BYOM
+checks all retained draws at the requested minimum (at least six draws per
+chain), then after each 25\% increase in length, and at the cap. Every enabled
+target must pass at the same check. Proposals stay frozen throughout.
+
+\code{design_matrix} uses \code{stats::model.frame} and
 \code{stats::model.matrix} once during setup, including transformed covariates
 and ordinary R contrast and interaction semantics. The response is a parameter
 label and need not occur in data. Missing or nonfinite design values are rejected.
@@ -107,8 +122,9 @@ Formula models retain the columns used by their formulas and grouping keys for
 reporting on existing rows. Reporting formulas do not create new design rows.
 The hierarchy is on the declared Gaussian coordinates; decoding in a likelihood
 adds no Jacobian. Costs include construction, rejected proposals, warmup,
-adaptation and retained evaluations. Routine map updates use at most 512 recent coefficient states per chain.
-Proposal reviews can refit from the longer discarded history. Each map combines a learned Student-t reference with
+adaptation and retained evaluations. Map fits at the end of warmup and halfway
+to the first review use up to 512 recent coefficient states per chain.
+Subsequent fits use the discarded adaptation history at each review. Each map combines a learned Student-t reference with
 five degrees of freedom and three guided references with 30. The learned and one
 guided reference use Yeo--Johnson-transformed shear coordinates. The other guides
 use shear and affine coordinates. Cross-validation sets the mixture weights during
@@ -128,11 +144,19 @@ C++ mapping extensions support ordered premap,
 pretransform and posttransform operations; no EMC2 dependency is required.}
 \value{Model constructors return a byom_model. design_matrix returns a list with
 matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,
-costs and adaptation diagnostics. \code{fixed_frequency} gives the learned
+costs and adaptation diagnostics. \code{stopping} gives the retained count per
+chain, the last enabled diagnostics and the reason sampling ended
+(\code{targets}, \code{max_iterations} or \code{iterations}).
+\code{fixed_frequency} gives the learned
 fraction of scheduled opportunities used by each fixed population-mean proposal.
 For hierarchical models, \code{local_hmc_frequency} gives the frozen share of
 sweeps using a local Hamiltonian proposal fitted to discarded likelihood values.
 The pilot groups these steps to match the likelihood cost of an ordinary sweep.
+\code{posterior_mean} contains mean fixed coefficients, random deviations
+(\code{effects}) and covariance matrices by random term. Each retained sweep
+has equal weight. The means include intermediate Gibbs or corrected
+Hamiltonian states at the target temperature (\code{intermediate_per_chain}
+counts them). Draw arrays and stopping diagnostics use only sweep endpoints.
 \code{population_axes} gives the frozen step sizes and
 per-sweep frequencies of single-coefficient mean and scale proposals.
 \code{stage_cost$axis_calibration} records their discarded likelihood evaluations.

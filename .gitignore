@@ -1,3 +1,5 @@
+.DS_Store
+
 # Native build products
 build/
 native-build/

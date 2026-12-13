@@ -46,12 +46,11 @@ y <- c(-0.3, 0.2, 0.5, 0.8)
 m <- byom_model(location ~ 1 + x + (1 | group) + (1 | item), cross_data,
                 normal_likelihood(y, .5), target_id = "R-api-test")
 checkpoint <- tempfile(fileext = ".byom")
-a <- sample_mcmc(m, 20, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, checkpoint = checkpoint, progress = FALSE,
-                 transport_acceptance = .8, collapsed_batch = 2L)
-b <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, checkpoint = checkpoint, resume = TRUE, progress = FALSE,
-                 transport_acceptance = .8, collapsed_batch = 2L)
-full <- sample_mcmc(m, 30, chains = 4, warmup = 8, adapt = 24, seed = 201, store_predictors = TRUE, progress = FALSE,
-                    transport_acceptance = .8, collapsed_batch = 2L)
+run <- function(n, ...) sample_mcmc(m, n, chains = 4, warmup = 8, adapt = 24, seed = 201,
+  store_predictors = TRUE, progress = FALSE, transport_acceptance = .8, collapsed_batch = 2L, ...)
+a <- run(20, checkpoint = checkpoint, rhat = NULL)
+b <- run(20, checkpoint = checkpoint, resume = TRUE, ess = 200, max_iterations = 30)
+full <- run(30, rhat = NULL)
 stopifnot(full$sampling$collapsed_batch == 2L,
           all(vapply(full$transport_diagnostics, function(x)
             x$batch_attempted == 4 * x$collapsed_sweeps, logical(1))))
@@ -118,7 +117,7 @@ stopifnot(length(tasks$graph$random) == 1L,
           identical(vapply(tasks$graph$factors, `[[`, integer(1), "observation_count"), c(3L, 2L, 4L, 2L, 5L, 2L)))
 task_options <- list(model = tasks, iterations = 40, chains = 2, warmup = 24,
                      adapt = 24, seed = 203, cores = 2,
-                     store_predictors = TRUE, progress = FALSE)
+                     store_predictors = TRUE, progress = FALSE, rhat = NULL)
 task_fit <- do.call(sample_mcmc, task_options)
 task_checkpoint <- tempfile(fileext = ".byom")
 invisible(do.call(sample_mcmc, modifyList(task_options,

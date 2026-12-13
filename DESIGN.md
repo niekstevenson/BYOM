@@ -47,9 +47,9 @@ transformations use the density and Jacobian for those coordinates.
    with a 20% uniform component.
 6. Fit a local triangular map for every random level and likelihood block from
    up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
-   (default cap 4,096) with the mapped local transition. Refit maps every 125
-   sweeps. Compare short and long training histories on later discarded states,
-   at intervals growing by 50%. End adaptation after two successive reviews
+   (default cap 4,096) with the mapped local transition. Refit halfway to the
+   first review and at each review. Compare short and long training histories
+   on later discarded states at intervals growing by 50%. End adaptation after two successive reviews
    without a measurable gain or at the cap. Freeze the proposals and release the training
    history before retention.
 
@@ -87,7 +87,8 @@ The learned allocation gives the other sweeps the schedule below.
    leapfrog steps and include the kinetic-energy change in their correction.
 5. Supplement these with joint population/effect coordinate transport at its
    learned frequency. This includes overlapping fixed coefficients and holds
-   the other random terms conditional. Two passes over the same shuffled coordinates
+   the other random terms conditional. Training uses one pass. During sampling,
+   two passes over the same shuffled coordinates
    use Laplace momentum, actual likelihood differences, the declared priors and
    the affine carry's Jacobian. Each step either conserves their sum with kinetic
    energy or reflects its momentum. The population metric, step sizes and
@@ -301,13 +302,12 @@ method selection.
 
 Native checkpoints store the complete state, RNG streams, paid construction,
 guides, fitted local maps, stopping context, tuning, draws and cost. Unfinished
-adaptation includes its sweep count, partial window and up to 512 fixed/random/
-covariance coefficient states. Predictor and likelihood caches are not duplicated
-in that training history. The actual map parameters and cached geometry are
-serialized, so resume does not refit a frozen map. Completed adaptation windows,
-refits and the transition to retention are checkpoint boundaries. An archive
-digest protects that record;
-resume checks model/settings, rebuilds predictors, and re-evaluates the current
+adaptation includes the partial window, recent coefficient states and the
+bounded training history. Training checkpoints replace the previous snapshot
+atomically. Once frozen, the maps and geometry are saved once. Further saves
+append new draws, running sums and the continuation state. Each record has
+a checksum. Resume ignores an unfinished final append, verifies the model
+and settings, rebuilds predictors and re-evaluates the current
 likelihood cache. The verification rows are charged.
 
 The focused tests cover proposal reversibility, Huang–Wand and transport

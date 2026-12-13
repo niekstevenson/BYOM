@@ -4,21 +4,33 @@
 #include <istream>
 #include <ostream>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
 
 namespace byom {
 // Checkpoints contain values only. Native function pointers and model contexts
 // are supplied again by the caller when resuming.
+inline uint64_t checksum(std::string_view s, uint64_t h = 14695981039346656037ULL) {
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 class Writer {
-    std::ostream &stream;
+    std::ostream* stream = nullptr;
+    bool hash = true;
+    uint64_t value = checksum("");
     void bytes(const void *p, size_t n) {
-        stream.write(static_cast<const char *>(p), n);
-        if (!stream)
+        if (stream && !stream->write(static_cast<const char *>(p), n))
             throw std::runtime_error("cannot write checkpoint");
+        if (hash && n) value = checksum({static_cast<const char*>(p), n}, value);
     }
 
   public:
-    explicit Writer(std::ostream &s) : stream(s) {}
+    Writer() = default; // Digest only, for the model fingerprint.
+    explicit Writer(std::ostream &s, bool hash = false) : stream(&s), hash(hash) {}
+    uint64_t digest() const { return value; }
     template <class... T> void operator()(const T &...x) { (one(x), ...); }
     template <class T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_enum_v<T>, int> = 0>
     void one(const T &x) {
@@ -140,12 +152,4 @@ class Reader {
     }
     bool complete() const { return remaining == 0; }
 };
-inline uint64_t checksum(const std::string &s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 } // namespace byom

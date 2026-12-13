@@ -3,6 +3,7 @@
 #include "kernels.hpp"
 #include "archive.hpp"
 #include "local_transport.hpp"
+#include <optional>
 
 namespace byom {
 struct SamplerOptions {
@@ -12,6 +13,8 @@ struct SamplerOptions {
     uint64_t seed=20260812;
     bool store_predictors=false,resume=false;
     std::string checkpoint;
+    std::optional<double> rhat=1.1, ess;
+    int max_iterations=std::numeric_limits<int>::max();
 };
 struct Movement {
     Vec accepted,attempted,squared_jump;
@@ -85,6 +88,20 @@ struct Draws {
     std::vector<std::vector<Mat>> predictors;
     template<class A> void serialize(A& a){a(fixed,effects,covariance,loglik,predictors);}
 };
+struct PosteriorMeans {
+    Vec fixed, effects;
+    std::vector<Mat> covariance;
+    uint64_t intermediate = 0;
+    void reset(const Model&);
+    void add(const Model&, const State&, double weight);
+    template<class A> void serialize(A& a) { a(fixed, effects, covariance, intermediate); }
+};
+struct SamplingCheck {
+    bool met=false;
+    double max_rhat=std::numeric_limits<double>::quiet_NaN();
+    double min_bulk_ess=std::numeric_limits<double>::quiet_NaN();
+};
+SamplingCheck check_sampling(const Model&, const Draws&, const SamplerOptions&);
 struct PhaseLearning {
     bool stopped=false;
     int stable_windows=0;
@@ -163,6 +180,9 @@ struct SamplerRun {
     std::deque<TransportState> transport_history;
     LocalTransport local_transport;
     Draws draws;
+    PosteriorMeans sums;
+    std::vector<int> scan_widths;
+    SamplingCheck stopping; // Recomputed from retained draws on resume.
     std::map<std::string,Movement> fixed_movement,term_movement;
     Cost cost;
     CostMap factor_cost,kernel_cost,stage_cost,evaluator_cost;

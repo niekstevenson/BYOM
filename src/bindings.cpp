@@ -465,8 +465,9 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
         for (int t = 0; t < n; ++t)
             std::copy_n(values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j), c,
                         trace[t].col(j).data());
-    return List::create(_["rhat"] = wrap_vector(byom::rank_rhat(trace)),
-                        _["bulk_ess"] = wrap_vector(byom::bulk_ess(trace)));
+    byom::Vec ess;
+    const auto rhat = byom::rank_rhat(trace, 1, &ess);
+    return List::create(_["rhat"] = wrap_vector(rhat), _["bulk_ess"] = wrap_vector(ess));
 }
 namespace {
 uint64_t sampler_seed(double seed) {
@@ -484,6 +485,14 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
         return int(x);
     };
     o.iterations = integer_option("iterations", 1000);
+    auto target = [&](const char* name) -> std::optional<double> {
+        if (!options.containsElementNamed(name) || Rf_isNull(options[name])) return std::nullopt;
+        return as<double>(options[name]);
+    };
+    o.rhat = target("rhat");
+    o.ess = target("ess");
+    if (options.containsElementNamed("max_iterations") && !Rf_isNull(options["max_iterations"]))
+        o.max_iterations = integer_option("max_iterations", o.max_iterations);
     o.chains = integer_option("chains", 4);
     o.cores = integer_option("cores", 1);
     o.warmup = integer_option("warmup", o.warmup);
@@ -510,7 +519,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                      _["log_likelihood"] = draw_array(run.draws.loglik, factor_names),
                      _["predictors"] = R_NilValue);
     if (o.store_predictors) {
-        int c = o.chains, n = o.iterations, F = model.factor_count(), p = model.response_count();
+        int c = o.chains, n = run.draws.fixed.size(), F = model.factor_count(), p = model.response_count();
         NumericVector values(R_xlen_t(c) * n * F * p);
         for (int t = 0; t < n; ++t)
             for (int f = 0; f < F; ++f)
@@ -600,6 +609,27 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
             _["reference_fits"] = double(run.population_reference_fits),
             _["bracket_steps"] = double(run.population_brackets), _["stability"] = stability),
         _["wall_seconds"] = run.wall_seconds);
+    const double n = run.draws.fixed.size();
+    auto fixed_mean = wrap_vector(run.sums.fixed / n);
+    auto effect_mean = wrap_vector(run.sums.effects / n);
+    fixed_mean.names() = fixed_names(model);
+    effect_mean.names() = effect_names(model);
+    List covariance;
+    for (size_t i = 0; i < model.terms.size(); ++i) {
+        const auto& term = model.terms[i];
+        NumericMatrix sigma = wrap_matrix(run.sums.covariance[i] / n);
+        sigma.attr("dimnames") = List::create(term.coefficient_names, term.coefficient_names);
+        covariance[term.name] = sigma;
+    }
+    result["posterior_mean"] = List::create(_["fixed"] = fixed_mean, _["effects"] = effect_mean,
+        _["covariance"] = covariance, _["intermediate_per_chain"] = double(run.sums.intermediate));
+    const bool monitored = (o.rhat || o.ess) && (model.fixed_dimension || model.effect_dimension);
+    const auto& check = run.stopping;
+    result["stopping"] = List::create(
+        _["reason"] = !monitored ? "iterations" : check.met ? "targets" : "max_iterations",
+        _["iterations"] = int(run.draws.fixed.size()),
+        _["max_rhat"] = std::isnan(check.max_rhat) ? NA_REAL : check.max_rhat,
+        _["min_bulk_ess"] = std::isnan(check.min_bulk_ess) ? NA_REAL : check.min_bulk_ess);
     const auto& ladder = run.tempering;
     NumericVector powers(ladder.hot.size() + 1, 1.);
     for (size_t j = 0; j < ladder.hot.size(); ++j) powers[j+1] = ladder.hot[j].state.beta;

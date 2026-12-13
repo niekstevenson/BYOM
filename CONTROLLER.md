@@ -12,7 +12,7 @@ across participants.
 Models without random effects use the same construction and learning phases.
 Warmup uses guided fixed-block Metropolis updates. The saved coefficient draws
 then fit the existing triangular shear, power warp and robust Student reference.
-Adaptation refits this map every 125 sweeps; sampling freezes it. Each fixed block
+The map follows the same refit schedule as random blocks. Each fixed block
 uses generalized elliptical slice sampling in mapped coordinates, with the true
 likelihood, Gaussian coefficient prior and inverse-map Jacobian in its residual.
 No population covariance or hierarchy updates are needed. Native chains use the
@@ -133,7 +133,7 @@ retained effect and covariance diagnostics remain essential.
 ## Local maps
 
 `src/local_transport.cpp` fits one map per random level and likelihood block
-from up to 512 recent coefficient states per chain. Each state stores fixed coefficients,
+from discarded coefficient states. Each state stores fixed coefficients,
 random coefficients and covariance coordinates; required predictor rows are
 reconstructed during fitting. Triangular polynomial shifts remove fitted linear
 or quadratic relationships after affine scaling. Their inverse reverses the
@@ -150,7 +150,9 @@ folds select regression regularization and estimate the four mixture weights
 without likelihood calls. Context columns constant to floating-point precision
 are omitted during regression fitting.
 
-Maps are fitted at the end of warmup and every 125 adaptation sweeps.
+At the end of warmup and halfway to the first review, BYOM fits the maps
+from up to 512 recent states per chain. Each review then fits them once
+from the adaptation history after updating the likelihood guide.
 For adaptation limits of 500 or more, reviews start at 252 sweeps and recur at
 50% extensions (378, 567, 850, …). The first two span the initial paired
 directional windows. BYOM also reviews at the cap if it has enough training
@@ -251,6 +253,8 @@ the fitted coefficient means and empirical covariance across levels, alongside
 the fitted locations above. Thus Gibbs recentering or covariance draws that
 leave fitted coefficients unchanged receive no movement credit.
 
+During training, one pass visits every coordinate in the scan. The allocation
+prices a retained scan at twice that cost because it uses two passes.
 For each random term, accepted joint displacement and the net displacement of
 an ordinary sweep have separate squared-movement rates per likelihood row.
 The ordinary sweep excludes all supplementary coordinate moves, including their
@@ -320,6 +324,15 @@ join the original training data for one final force fit. This needs no further
 likelihood calls. Sampling freezes the forces, durations and allocation.
 
 ## Reporting and continuation
+
+Each ordinary hierarchical sweep contributes its four Gibbs states after
+the local updates and its final state, with weight 1/5 each. At each of these
+points all collapsed covariances have been redrawn. In a sweep with `k` local
+Hamiltonian updates, the first `k - 1` corrected states and the final state
+after any exchanges each receive weight `1/k`. Rejections keep the current
+state. Only the target replica contributes. The sampler accumulates coefficient
+and covariance means online and stores one endpoint per sweep for diagnostics
+and draws.
 
 `result.mechanism_diagnostics` reports guide promotions, window boundaries,
 method probabilities, historical/current scores, fitted drift,

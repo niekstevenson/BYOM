@@ -284,6 +284,7 @@ void analytic_posterior() {
 void checkpoint_continuation(bool crossed) {
     Model m = gaussian_model(crossed);
     SamplerOptions o;
+    o.rhat.reset();
     o.transport_acceptance = .8;
     o.warmup = 400;
     o.adapt = 600;
@@ -371,6 +372,7 @@ void checkpoint_continuation(bool crossed) {
 void failed_transition_checkpoint() {
     Model m = gaussian_model(true);
     SamplerOptions o;
+    o.rhat.reset();
     o.transport_acceptance = .8;
     o.warmup = 8;
     o.adapt = 8;
