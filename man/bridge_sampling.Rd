@@ -2,7 +2,7 @@
 \alias{bridge_sampling}
 \alias{bridge_sampling.byom_fit}
 \alias{print.byom_bridge}
-\title{Estimate model evidence with Warp-III bridge sampling}
+\title{Estimate model evidence with bridge sampling}
 \usage{
 bridge_sampling(x, ...)
 \method{bridge_sampling}{byom_fit}(x, cores = 1L, repetitions = 1L, seed = 20261006,
@@ -14,7 +14,7 @@ bridge_sampling(x, ...)
 result for printing.}
 \item{cores}{Maximum number of threads. Parallel likelihood evaluation
 requires a provider that supports it.}
-\item{repetitions}{Number of independent sets of Gaussian proposals.
+\item{repetitions}{Number of independent sets of proposals.
 All repetitions share the posterior draws and fitted transformation.}
 \item{seed}{Nonnegative integer seed for the auxiliary draws and proposals.}
 \item{model}{When reopening a saved fit in a new session, recreate its
@@ -51,7 +51,7 @@ effective sample sizes indicate that a few draws may dominate the result.
 The Monte Carlo standard error (MCSE) measures uncertainty in log evidence
 conditional on the fitted transformation. It accounts for autocorrelation
 in the posterior contributions and assumes adequate overlap. Repeating
-the calculation varies the Gaussian proposals. The spread across
+the calculation varies the proposals. The spread across
 repetitions captures only that part of the uncertainty.
 }
 \section{How the estimate is calculated}{
@@ -67,9 +67,20 @@ The collapsed representation introduces auxiliary scales and integrates
 out the covariance matrices analytically. BYOM selects the representation
 with greater estimated overlap on the second quarter and refits it on
 the full first half. Models with LKJ or custom covariance priors use
-the conditional representation.
+the conditional representation for Warp-III.
 
-BYOM uses stored likelihoods to fit the transformation. It evaluates
+If the held-out log density ratios predict fewer than one overlapping
+draw for every available representation, BYOM can use an annealed bridge.
+This requires a single random term with a centered representation of
+all fixed effects, no measured coordinates and a level for every factor.
+BYOM matches Gaussian approximations to each level's moments, integrates
+out the coefficients and anneals the remaining covariance parameters.
+It corrects each level with the original likelihood, averaging over
+several conditional draws. The reverse calculation includes the saved
+draw at each level. BYOM spaces the reverse paths evenly through the
+second half of each chain to keep the likelihood cost close to Warp-III.
+
+BYOM uses stored likelihoods to fit the transformation. Warp-III evaluates
 the likelihood for reflected posterior draws and for both signs of each
 Gaussian proposal. The final covariance fit needs memory proportional
 to the square of the number of joint parameters.
@@ -87,10 +98,12 @@ and the proposal. A value of one means the distributions match.}
 for the posterior and proposal contributions to the bridge.}
 \item{\code{dimension}, \code{shrinkage}, \code{fitting_draws},
 \code{evaluation_draws}}{Dimension, covariance shrinkage and draw counts
-for fitting and estimation.}
+for fitting and estimation. For the annealed bridge, the evaluation
+count is the number of paths in each direction and shrinkage applies
+to the covariance coordinates.}
 \item{\code{representation}, \code{selection_scores}}{The selected
 representation and its comparison scores. Lower scores indicate greater
-overlap. Both scores are \code{NaN} when only one representation applies.}
+overlap. Missing scores indicate representations that were not evaluated.}
 \item{\code{cost}, \code{seconds}, \code{wall_seconds}}{Additional
 likelihood evaluations, time by component and total elapsed time.}
 \item{\code{model}, \code{observations}}{Model and observation information
@@ -98,6 +111,9 @@ used to match the result to a fit.}
 }
 }
 \references{
+Neal, R. M. (2001). Annealed importance sampling.
+\emph{Statistics and Computing}, 11, 125--139. \doi{10.1023/A:1008923215028}.
+
 Meng, X.-L. and Schilling, S. (2002). Warp bridge sampling.
 \emph{Journal of Computational and Graphical Statistics}, 11, 552--586.
 \doi{10.1198/106186002457}.

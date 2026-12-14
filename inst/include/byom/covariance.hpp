@@ -75,7 +75,11 @@ struct Covariance {
     std::pair<double, Vec> reference(const Vec &x, const Mat &natural,
                                      const std::vector<Mat> &curvature, int observed = 0) const;
 
+    // Accumulate the derivative of a scalar function of the covariance factor.
+    void add_gradient(const Vec& x, const Mat& lower, const Mat& derivative, Vec& gradient) const;
+
 private:
+    void reverse_factor(const std::vector<Mat>& values, const Mat& factor, const Mat& derivative, Vec& gradient) const;
     void lkj_update(RNG &rng, Vec &x, const Mat &effects) const;
     double lkj_density(const Vec &x, Vec *gradient = nullptr) const;
     void pullback(const Vec &x, const Mat &lower, const Mat &derivative, Vec &gradient) const;

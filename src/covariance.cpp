@@ -263,6 +263,25 @@ void Covariance::pullback(const Vec &x, const Mat &L, const Mat &derivative, Vec
     }
 }
 
+void Covariance::reverse_factor(const std::vector<Mat>& values, const Mat& factor,
+                                const Mat& derivative, Vec& gradient) const {
+    // Reverse Cholesky on symmetric perturbations (Murray, 2016).
+    Mat P = factor.transpose() * derivative;
+    P.triangularView<Eigen::StrictlyUpper>().setZero();
+    P.diagonal() *= .5;
+    const auto upper = factor.transpose().triangularView<Eigen::Upper>();
+    upper.solveInPlace(P);
+    factor.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(P);
+    model.reverse(values, symmetric(P), gradient);
+}
+
+void Covariance::add_gradient(const Vec& x, const Mat& lower, const Mat& derivative, Vec& gradient) const {
+    if (!custom()) return pullback(x, lower, derivative, gradient);
+    std::vector<Mat> values;
+    model.factor(x, values);
+    reverse_factor(values, lower, derivative, gradient);
+}
+
 // Right translations L -> L R preserve dL / prod_i L_ii^(d-i), i zero-based.
 // Express the conditional density and its directional derivative in that
 // measure, so a drift and a momentum kick each preserve the same volume.
@@ -451,14 +470,7 @@ std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natur
     if (!conjugate()) {
         if constexpr (Gradient) {
             if (custom()) {
-                // Reverse Cholesky on symmetric perturbations (Murray, 2016).
-                Mat P = factor.transpose() * derivative;
-                P.triangularView<Eigen::StrictlyUpper>().setZero();
-                P.diagonal() *= .5;
-                const auto upper = factor.transpose().triangularView<Eigen::Upper>();
-                upper.solveInPlace(P);
-                factor.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(P);
-                model.reverse(values, symmetric(P), gradient);
+                reverse_factor(values, factor, derivative, gradient);
             } else pullback(packed, factor, derivative, gradient);
         }
         return {value, std::move(gradient)};

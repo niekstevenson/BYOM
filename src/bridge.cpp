@@ -20,12 +20,11 @@ double logadd(double a, double b) {
 }
 double log_sigmoid(double x) { return -std::max(-x, 0.) - std::log1p(std::exp(-std::abs(x))); }
 
-struct Warp {
-    Vec mean;
-    Mat factor;
-    double log_jacobian, shrinkage;
-};
-Warp fit_warp(const Mat& samples, int chains, int iterations, int cores) {
+} // namespace
+
+using bridge_detail::Warp;
+using bridge_detail::fit_warp;
+Warp bridge_detail::fit_warp(const Mat& samples, int chains, int iterations, int cores) {
     const int half = iterations / 2, n = chains * half, d = samples.cols();
     Mat x(n, d);
     for (int c = 0; c < chains; ++c) x.middleRows(c * half, half) = samples.middleRows(c * iterations, half);
@@ -57,6 +56,7 @@ Warp fit_warp(const Mat& samples, int chains, int iterations, int cores) {
     return warp;
 }
 
+namespace {
 struct Representation {
     const Model& model;
     std::vector<int> free_columns;
@@ -144,7 +144,7 @@ struct Representation {
         });
         return white;
     }
-    double validation_score(const Mat& cached, int chains, int iterations, int cores) const {
+    std::pair<double, double> validation_score(const Mat& cached, int chains, int iterations, int cores) const {
         const int half = iterations / 2, count = iterations - half;
         const double constant = warp.log_jacobian + .5 * samples.cols() * std::log(2 * pi);
         Vec log_weights(chains * count);
@@ -158,11 +158,16 @@ struct Representation {
                 .5 * white.colwise().squaredNorm().transpose().array());
         }
         // E_posterior[sqrt(proposal / target)] = Hellinger affinity / sqrt(evidence).
-        return -2 * (logsumexp(log_weights) - std::log(double(log_weights.size())));
+        const double score = -2 * (logsumexp(log_weights) - std::log(double(log_weights.size())));
+        const int q = log_weights.size() / 4;
+        double *begin = log_weights.data(), *end = begin + log_weights.size();
+        std::nth_element(begin, begin + q, end);
+        std::nth_element(begin + q, end - q - 1, end);
+        return {score, 2 * (*(end - q - 1) - begin[q]) / 1.349};
     }
 };
 
-Vec select_representation(const Model& model, const bridge_detail::PredictorBasis& basis, const Mat& source, const Mat& cached,
+bool select_representation(Vec& scores, const Model& model, const bridge_detail::PredictorBasis* basis, const Mat& source, const Mat& cached,
                           int chains, int iterations, const BridgeOptions& options) {
     const int half = iterations / 2;
     Mat training(chains * half, source.cols()), logs(chains * half, cached.cols());
@@ -170,12 +175,17 @@ Vec select_representation(const Model& model, const bridge_detail::PredictorBasi
         training.middleRows(c * half, half) = source.middleRows(c * iterations, half);
         logs.middleRows(c * half, half) = cached.middleRows(c * iterations, half);
     }
-    Vec scores(2);
-    for (int candidate = 0; candidate < 2; ++candidate) {
-        Representation fit(model, candidate ? &basis : nullptr, training, logs, chains, half, options);
-        scores[candidate] = fit.validation_score(logs, chains, half, options.cores);
+    // Under a Gaussian log ratio with SD s the affinity is exp(-s^2/8).
+    // Switch only when every candidate predicts less than one overlapping draw.
+    const double limit = std::sqrt(8 * std::log(double(chains * (iterations - half))));
+    bool separated = true;
+    for (int candidate = 0; candidate < (basis ? 2 : 1); ++candidate) {
+        Representation fit(model, candidate ? basis : nullptr, training, logs, chains, half, options);
+        const auto [score, spread] = fit.validation_score(logs, chains, half, options.cores);
+        scores[candidate] = score;
+        separated &= spread > limit;
     }
-    return scores;
+    return separated;
 }
 
 Vec joint_density(Mat x, const Representation& representation, BatchLikelihood& likelihood, int cores) {
@@ -250,6 +260,15 @@ BridgeEstimate solve(const Vec& a, const Vec& b, double effective, int chains, i
 }
 } // namespace
 
+BridgeEstimate bridge_detail::estimate_bridge(const Vec& a, const Vec& b, int chains) {
+    const int n = a.size(), per_chain = n / chains;
+    auto estimate = solve(a, b, n, chains, per_chain);
+    if (!estimate.converged || !(estimate.posterior_ess > 0)) return estimate;
+    auto adjusted = solve(a, b, estimate.posterior_ess, chains, per_chain);
+    adjusted.iterations += estimate.iterations;
+    return adjusted;
+}
+
 BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, const Mat& source_samples,
                          const Mat& cached, int chains, int iterations, const BridgeOptions& options,
                          const std::function<void()>& interrupt) {
@@ -267,10 +286,24 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
     if (std::all_of(model.terms.begin(), model.terms.end(),
                     [](const RandomTerm& t) { return t.covariance.conjugate(); })) {
         basis = std::make_unique<bridge_detail::PredictorBasis>(model);
-        result.selection_scores = select_representation(model, *basis, source_samples, cached, chains, iterations, options);
+    }
+    BatchLikelihood likelihood(model, std::move(providers), options.cores);
+    result.selection_scores = Vec::Constant(2, std::numeric_limits<double>::quiet_NaN());
+    const bool nested = model.terms.size() == 1 && model.covariance_dimension &&
+        !model.terms[0].observed.size() && model.fixed_dimension &&
+        model.associations.size() == model.fixed.size() &&
+        int(model.terms[0].affected.size()) == model.factor_count() &&
+        chains * (iterations / 2) > model.terms[0].dimension();
+    if (basis || nested) {
+        const bool separated = select_representation(result.selection_scores, model, basis.get(),
+                                                       source_samples, cached, chains, iterations, options);
+        if (nested && separated) {
+            result.fit_seconds = seconds(start);
+            bridge_detail::path_bridge(result, model, likelihood, source_samples, cached, chains,
+                                       iterations, options, interrupt);
+            return result;
+        }
         if (!(result.selection_scores[1] < result.selection_scores[0])) basis.reset();
-    } else {
-        result.selection_scores = Vec::Constant(2, std::numeric_limits<double>::quiet_NaN());
     }
     Representation representation(model, basis.get(), source_samples, cached, chains, iterations, options);
     result.representation = basis ? "collapsed" : "conditional";
@@ -283,7 +316,6 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
     const int half = iterations / 2, per_chain = iterations - half, n = chains * per_chain;
     result.fitting_draws = chains * half;
     result.evaluation_draws = n;
-    BatchLikelihood likelihood(model, std::move(providers), options.cores);
     Vec total_loglik = Vec::Zero(cached.rows());
     for (int f = 0; f < cached.cols(); ++f) total_loglik += cached.col(f);
     const double constant = warp.log_jacobian - std::log(2.) + .5 * dimension * std::log(2 * pi);
@@ -329,13 +361,7 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
             if (std::isnan(value) || value == std::numeric_limits<double>::infinity())
                 throw std::runtime_error("likelihood returned an invalid warped proposal density");
         start = Clock::now();
-        BridgeEstimate estimate = solve(a, b, n, chains, per_chain);
-        if (estimate.converged && estimate.posterior_ess > 0) {
-            auto adjusted = solve(a, b, estimate.posterior_ess, chains, per_chain);
-            adjusted.iterations += estimate.iterations;
-            estimate = adjusted;
-        }
-        result.estimates.push_back(estimate);
+        result.estimates.push_back(bridge_detail::estimate_bridge(a, b, chains));
         result.solve_seconds += seconds(start);
     }
     result.cost = likelihood.cost;

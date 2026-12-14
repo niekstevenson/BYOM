@@ -9,6 +9,7 @@ class BatchLikelihood {
 public:
     BatchLikelihood(const Model& model, std::vector<Likelihood> providers, int cores);
     Vec evaluate(const Mat& packed);
+    const Mat& factors(const Mat& packed);
     Cost cost;
 
 private:

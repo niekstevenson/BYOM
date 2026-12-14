@@ -312,13 +312,16 @@ evidence <- bridge_sampling(fit, cores = 8, repetitions = 2)
 print(evidence)
 ```
 
-Warp-III uses the first half of each chain to choose between conditional Gaussian
-coordinates and analytic covariance integration with invertible curvature
-corrections. Selection uses held-out density fit and no new likelihood calls.
-It reports log evidence, conditional MCSE, overlap, the selected representation and
-added likelihood cost. Repetitions reuse posterior evaluations and vary Gaussian
-proposals; their spread is not the full uncertainty. For older or serialized
-fits, pass `model = model` with the original model and recreated native providers.
+BYOM fits the bridge on the first half of each chain and estimates log
+evidence with the second half. It checks Warp-III overlap using cached
+likelihoods. For nested models with poor overlap, an annealed bridge can
+integrate out the coefficients under a Gaussian approximation and correct
+each level with the original likelihood.
+
+The result includes the selected representation, overlap, conditional MCSE
+and added likelihood cost. Repetitions share the posterior evaluations and
+vary the proposals. For saved fits, pass `model = model` with the original
+model and recreated native providers.
 
 ## Prior and posterior draws
 

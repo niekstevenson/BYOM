@@ -1,11 +1,13 @@
-#' Warp-III bridge estimate of the marginal likelihood
+#' Bridge estimate of the marginal likelihood
 #'
 #' Uses complete joint posterior draws and the original likelihood. Each chain's
 #' first half selects and fits the representation; its remaining draws estimate
 #' the bridge. For Huang--Wand models, selection compares conditional coordinates with analytic
 #' covariance integration and invertible predictor curvature corrections.
+#' Nested models with poor overlap can use an annealed covariance bridge
+#' with a separate likelihood correction per random-effect level.
 #' Native providers run in a shared pool capped by cores. Repetitions reuse the
-#' fitted warp and posterior evaluations and generate independent proposal draws.
+#' fitted bridge and posterior evaluations and generate independent proposal draws.
 #'
 #' @param x A byom_fit from sample_mcmc().
 #' @param cores Maximum native worker threads.
