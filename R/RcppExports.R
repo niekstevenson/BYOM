@@ -37,8 +37,8 @@ cpp_sample_refits <- function(graphs, likelihoods, options, seeds) {
     .Call(`_BYOM_cpp_sample_refits`, graphs, likelihoods, options, seeds)
 }
 
-cpp_bridge <- function(graph, providers, draws, cores, repetitions, seed) {
-    .Call(`_BYOM_cpp_bridge`, graph, providers, draws, cores, repetitions, seed)
+cpp_bridge <- function(graph, providers, draws, cores, repetitions, seed, method) {
+    .Call(`_BYOM_cpp_bridge`, graph, providers, draws, cores, repetitions, seed, method)
 }
 
 cpp_parameter_designs <- function(designs, outputs) {

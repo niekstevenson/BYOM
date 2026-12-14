@@ -101,7 +101,7 @@ struct Representation {
             shear = std::make_unique<bridge_detail::TriangularShear>(samples, predictor->metadata(), chains, iterations, cores);
             shear->transform(samples, true, cores);
         } else {
-            auto guide = bridge_detail::fit_training_guide(model, samples, cached, chains, iterations, cores);
+            auto guide = bridge_detail::fit_training_guide(model, source, cached, chains, iterations, cores);
             conditional = std::make_unique<bridge_detail::ConditionalTransport>(model, guide, cores);
             conditional->transform(samples, true, cores, &inverse_jacobian);
         }
@@ -282,28 +282,30 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
     tbb::global_control limit(tbb::global_control::max_allowed_parallelism, options.cores);
     auto start = Clock::now();
     BridgeResult result;
-    std::unique_ptr<bridge_detail::PredictorBasis> basis;
-    if (std::all_of(model.terms.begin(), model.terms.end(),
-                    [](const RandomTerm& t) { return t.covariance.conjugate(); })) {
-        basis = std::make_unique<bridge_detail::PredictorBasis>(model);
-    }
+    const bool can_anneal = model.covariance_dimension > 0;
+    bool anneal = options.method == BridgeMethod::Annealed;
+    if (anneal && !can_anneal)
+        throw std::invalid_argument("method = 'annealed' requires a random term with free covariance parameters");
     BatchLikelihood likelihood(model, std::move(providers), options.cores);
     result.selection_scores = Vec::Constant(2, std::numeric_limits<double>::quiet_NaN());
-    const bool nested = model.terms.size() == 1 && model.covariance_dimension &&
-        !model.terms[0].observed.size() && model.fixed_dimension &&
-        model.associations.size() == model.fixed.size() &&
-        int(model.terms[0].affected.size()) == model.factor_count() &&
-        chains * (iterations / 2) > model.terms[0].dimension();
-    if (basis || nested) {
-        const bool separated = select_representation(result.selection_scores, model, basis.get(),
-                                                       source_samples, cached, chains, iterations, options);
-        if (nested && separated) {
-            result.fit_seconds = seconds(start);
-            bridge_detail::path_bridge(result, model, likelihood, source_samples, cached, chains,
-                                       iterations, options, interrupt);
-            return result;
+    std::unique_ptr<bridge_detail::PredictorBasis> basis;
+    if (!anneal) {
+        if (std::all_of(model.terms.begin(), model.terms.end(),
+                        [](const RandomTerm& t) { return t.covariance.conjugate(); }))
+            basis = std::make_unique<bridge_detail::PredictorBasis>(model);
+        const bool automatic = options.method == BridgeMethod::Auto && can_anneal;
+        if (basis || automatic) {
+            const bool separated = select_representation(result.selection_scores, model, basis.get(),
+                                                          source_samples, cached, chains, iterations, options);
+            anneal = automatic && separated;
+            if (!(result.selection_scores[1] < result.selection_scores[0])) basis.reset();
         }
-        if (!(result.selection_scores[1] < result.selection_scores[0])) basis.reset();
+    }
+    if (anneal) {
+        result.fit_seconds = seconds(start);
+        bridge_detail::path_bridge(result, model, likelihood, source_samples, cached, chains,
+                                   iterations, options, interrupt);
+        return result;
     }
     Representation representation(model, basis.get(), source_samples, cached, chains, iterations, options);
     result.representation = basis ? "collapsed" : "conditional";

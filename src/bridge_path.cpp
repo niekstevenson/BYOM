@@ -8,161 +8,350 @@ double elapsed(Clock::time_point from) {
     return std::chrono::duration<double>(Clock::now() - from).count();
 }
 
-// In centered coordinates x = map * beta + b - center, the guide is
-// exp(h'x - x'Qx/2). Its normalizing constant cancels in the local correction.
-struct Site {
-    Mat map, Q, cross;
-    Vec center, h, linear;
+// A level either belongs to one local integral or is shared across them.
+// Equal factor sets form a single block, even if the covariance priors differ.
+struct Level {
+    int term, group, offset, column;
+};
 
-    void fit(Mat x, const Mat& fixed, const std::vector<Mat>& prior) {
-        const int d = x.cols(), n = prior.size();
-        center = x.colwise().mean();
-        x.rowwise() -= center.transpose();
-        const Mat I = Mat::Identity(d, d);
-        Mat sample = x.transpose() * x / x.rows();
-        sample.diagonal().array() += std::numeric_limits<double>::epsilon() * sample.trace();
-        Mat H = cholesky(sample);
-        Mat inv = H.triangularView<Eigen::Lower>().solve(I);
-        Mat q = H.transpose() * Q * H;
-        std::vector<Mat> P(n), V(n);
-        Mat y(n, d);
-        for (int i = 0; i < n; ++i) {
-            P[i] = H.transpose() * prior[i] * H;
-            y.row(i) = (H.transpose() * prior[i] * (map * fixed.row(i).transpose() - center)).transpose();
-        }
-        // Match the first two moments averaged over training population states.
-        // In sample-whitened coordinates the desired mean is zero and covariance I.
-        constexpr int passes = 12;
-        for (int step = 0; step < passes; ++step) {
-            Mat sum = Mat::Zero(d, d);
-            Vec rhs = Vec::Zero(d);
-            for (int i = 0; i < n; ++i) {
-                V[i] = precision(cholesky(q + P[i]));
-                sum += V[i];
-                rhs.noalias() -= V[i] * y.row(i).transpose();
+struct Site {
+    std::vector<int> factors;
+    std::vector<Level> levels;
+    int width = 0;
+    Mat Q, cross;
+    Vec linear;
+};
+
+struct Layout {
+    std::vector<Site> sites;
+    std::vector<Level> shared;
+    std::vector<IVec> offsets;  // local column, or -1 - shared column
+    int width;
+
+    explicit Layout(const Model& model) : width(model.fixed_dimension) {
+        std::vector<int> order(model.terms.size());
+        std::iota(order.begin(), order.end(), 0);
+        auto size = [&](int k) { return model.terms[k].levels() * model.terms[k].latent_dimension(); };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return size(a) > size(b); });
+        offsets.resize(order.size());
+        std::vector<int> owner(model.factor_count(), -1);
+        for (int k : order) {
+            const auto& t = model.terms[k];
+            offsets[k].resize(t.levels());
+            for (int g = 0; g < t.levels(); ++g) {
+                const auto& factors = t.level_factors[g];
+                int site = factors.empty() ? -1 : owner[factors.front()];
+                if (site < 0 && std::all_of(factors.begin(), factors.end(), [&](int f) { return owner[f] < 0; })) {
+                    site = sites.size();
+                    sites.emplace_back().factors = factors;
+                    for (int f : factors) owner[f] = site;
+                }
+                const bool local = site >= 0 && sites[site].factors == factors;
+                int& offset = local ? sites[site].width : width;
+                offsets[k][g] = local ? offset : -1 - offset;
+                auto& levels = local ? sites[site].levels : shared;
+                levels.push_back({k, g, offset, model.fixed_dimension + t.effect_offset + g * t.dimension()});
+                offset += t.latent_dimension();
             }
-            h = precision(cholesky(sum)) * rhs;
-            if (step + 1 == passes) break;
-            for (int i = 0; i < n; ++i) {
-                Vec r = V[i] * (h + y.row(i).transpose());
-                sum.noalias() += r * r.transpose();
-            }
-            q += .85 * (I - n * precision(cholesky(sum)));
-            Eigen::SelfAdjointEigenSolver<Mat> eig(q);
-            q = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).asDiagonal() * eig.eigenvectors().transpose();
         }
-        Q = inv.transpose() * q * inv;
-        h = inv.transpose() * h;
+        // Factors involving shared variables alone are constant across local slots.
+        for (int f = 0; f < model.factor_count(); ++f)
+            if (owner[f] < 0) sites.front().factors.push_back(f);
     }
 };
 
-struct Guide {
-    const RandomTerm& term;
+struct Measurements {
+    Vec sum;
+    Mat scatter;
+};
+
+struct Population {
+    Mat P, L, scatter;
+    Vec x;
+};
+
+// Integrate the centered likelihood approximation over training population
+// states and match the empirical moments of the actual coefficients.
+void calibrate(Site& site, const Mat& map, Mat x, const Mat& fixed,
+               const std::vector<Mat>& prior, const Mat& shift) {
+    const int d = x.cols(), n = prior.size();
+    Vec center = x.colwise().mean();
+    x.rowwise() -= center.transpose();
+    const Mat I = Mat::Identity(d, d);
+    Mat sample = x.transpose() * x / x.rows();
+    sample.diagonal().array() += std::numeric_limits<double>::epsilon() * sample.trace();
+    Mat H = cholesky(sample);
+    Mat inv = H.triangularView<Eigen::Lower>().solve(I);
+    Mat q = H.transpose() * site.Q * H;
+    std::vector<Mat> P(n), V(n);
+    Mat y(n, d);
+    for (int i = 0; i < n; ++i) {
+        P[i] = H.transpose() * prior[i] * H;
+        y.row(i) = (H.transpose() * (prior[i] * (map * fixed.row(i).transpose() - center) + shift.row(i).transpose())).transpose();
+    }
+    // Match the first two moments averaged over training population states.
+    // In sample-whitened coordinates the desired mean is zero and covariance I.
+    Vec h;
+    constexpr int passes = 12;
+    for (int step = 0; step < passes; ++step) {
+        Mat sum = Mat::Zero(d, d);
+        Vec rhs = Vec::Zero(d);
+        for (int i = 0; i < n; ++i) {
+            V[i] = precision(cholesky(q + P[i]));
+            sum += V[i];
+            rhs.noalias() -= V[i] * y.row(i).transpose();
+        }
+        h = precision(cholesky(sum)) * rhs;
+        if (step + 1 == passes) break;
+        for (int i = 0; i < n; ++i) {
+            Vec r = V[i] * (h + y.row(i).transpose());
+            sum.noalias() += r * r.transpose();
+        }
+        q += .85 * (I - n * precision(cholesky(sum)));
+        Eigen::SelfAdjointEigenSolver<Mat> eig(q);
+        q = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).asDiagonal() * eig.eigenvectors().transpose();
+    }
+    site.Q = inv.transpose() * q * inv;
+    site.linear = inv.transpose() * h + site.Q * center;
+    site.cross.noalias() = site.Q * map;
+}
+
+struct Guide : Layout {
+    const Model& model;
     const Warp& warp;
-    std::vector<Site> sites;
-    Mat prior;
-    Vec natural;
+    std::vector<Measurements> measurements;
+    Mat prior, Q;
+    Vec natural, linear;
     double constant;
 
-    Guide(const Model& model, const Warp& warp, const Mat& source, const Mat& cached,
+    Guide(const Model& m, const Warp& w, const Mat& source, const Mat& cached,
           int chains, int iterations, int cores)
-        : term(model.terms.front()), warp(warp), sites(term.levels()) {
-        const int d = term.dimension(), p = model.fixed_dimension, half = iterations / 2;
-        prior = Mat::Zero(p, p);
-        natural.resize(p);
-        constant = warp.log_jacobian + .5 * warp.mean.size() * std::log(2 * pi);
-        for (const auto& b : model.fixed) {
+        : Layout(m), model(m), warp(w), measurements(m.terms.size()),
+          prior(Mat::Zero(width, width)), Q(prior),
+          natural(Vec::Zero(width)), linear(natural), constant(w.log_jacobian + .5 * w.mean.size() * std::log(2 * pi)) {
+        for (const auto& b : m.fixed) {
             const Mat F = precision(b.prior_cholesky);
             prior.block(b.offset, b.offset, b.dimension(), b.dimension()) = F;
             natural.segment(b.offset, b.dimension()) = F * b.prior_mean;
             constant -= .5 * (logdet_cholesky(b.prior_cholesky) + b.prior_mean.dot(F * b.prior_mean));
         }
-        const int n = std::min(chains * half, 512);
-        Mat fixed(n, p);
-        std::vector<Mat> population(n);
+        for (int k = 0; k < int(m.terms.size()); ++k) {
+            const Mat& z = m.terms[k].observed;
+            if (z.size()) measurements[k] = {z.colwise().sum().transpose(), z.transpose() * z};
+        }
+        const auto chart = fit_training_guide(m, source, cached, chains, iterations, cores);
+        // Accumulate the quadratic in local and shared coordinates separately.
+        // The shared part of the likelihood correction is applied once per path.
+        for (auto& s : sites) {
+            s.Q = Mat::Zero(s.width, s.width);
+            s.cross = Mat::Zero(s.width, width);
+            s.linear = Vec::Zero(s.width);
+            for (int f : s.factors) {
+                Mat A = Mat::Zero(m.response_count(), s.width), B = Mat::Zero(m.response_count(), width);
+                for (const auto& b : m.fixed) B.middleCols(b.offset, b.dimension()) = b.design[f];
+                for (int k = 0; k < int(m.terms.size()); ++k) {
+                    const auto& t = m.terms[k];
+                    const int g = t.membership[f], d = t.latent_dimension();
+                    if (g < 0 || t.design[f].isZero(0.)) continue;
+                    const int col = offsets[k][g];
+                    if (col >= 0) A.middleCols(col, d) = t.design[f].leftCols(d);
+                    else B.middleCols(-1 - col, d) = t.design[f].leftCols(d);
+                }
+                const Mat& H = chart.precisions[f];
+                Vec anchor = chart.anchors[f];
+                if (m.linear_offset.size())
+                    for (int j = 0; j < anchor.size(); ++j)
+                        if (std::isfinite(m.linear_offset(f, j))) anchor[j] -= m.linear_offset(f, j);
+                Vec h = chart.gradients[f] + H * anchor;
+                s.Q.noalias() += A.transpose() * H * A;
+                s.cross.noalias() += A.transpose() * H * B;
+                s.linear.noalias() += A.transpose() * h;
+                Q.noalias() += B.transpose() * H * B;
+                linear.noalias() += B.transpose() * h;
+            }
+        }
+        if (shared.empty()) fit_centered(source, chains, iterations, cores);
+        prior += Q;
+        natural += linear;
+    }
+
+    // A centered moment fit needs the local coefficients to absorb the fixed design.
+    void fit_centered(const Mat& source, int chains, int iterations, int cores) {
+        const auto& m = model;
+        const int half = iterations / 2, n = std::min(chains * half, 512);
+        std::vector<std::vector<Mat>> population(m.terms.size(), std::vector<Mat>(n));
+        Mat fixed(n, m.fixed_dimension);
         for (int j = 0; j < n; ++j) {
             const int row = int((j + .5) * (chains * half) / n);
             const int i = row / half * iterations + row % half;
-            fixed.row(j) = source.row(i).head(p);
-            population[j] = precision(term.covariance.factor(source.row(i).tail(warp.mean.size()).transpose()));
-        }
-        auto chart = fit_training_guide(model, source, cached, chains, iterations, cores);
-        parallel_for(cores, term.levels(), [&](int g) {
-            auto& site = sites[g];
-            site.map.resize(d, p);
-            for (const auto& a : model.associations) {
-                const auto& b = model.fixed[a.fixed];
-                site.map.middleCols(b.offset, b.dimension()) = a.map(g);
+            fixed.row(j) = source.row(i).head(m.fixed_dimension);
+            for (int k = 0; k < int(m.terms.size()); ++k) {
+                const auto& t = m.terms[k];
+                const int col = source.cols() - warp.mean.size() + t.covariance_offset;
+                population[k][j] = precision(t.covariance.factor(source.row(i).segment(col, t.covariance_dimension()).transpose()));
             }
-            site.Q = Mat::Zero(d, d);
-            for (int f : term.level_factors[g])
-                site.Q.noalias() += term.design[f].transpose() * chart.precisions[f] * term.design[f];
-            Mat x(chains * half, d);
+        }
+        std::vector<std::pair<Mat, Vec>> changes(sites.size());
+        parallel_for(cores, sites.size(), [&](int i) {
+            auto& s = sites[i];
+            if (chains * half <= s.width) return;
+            Mat map = Mat::Zero(s.width, width);
+            for (const auto& b : m.fixed) {
+                if (b.affected.empty()) continue;
+                bool found = false;
+                for (const auto& l : s.levels) for (const auto& a : m.associations) {
+                    if (found || a.term != l.term || m.fixed[a.fixed].offset != b.offset) continue;
+                    const int d = m.terms[l.term].latent_dimension();
+                    map.block(l.offset, b.offset, d, b.dimension()) = a.map(l.group).topRows(d);
+                    found = true;
+                }
+                if (!found) return;
+            }
+            if (!s.cross.isApprox(s.Q * map)) return;
+            Mat x(chains * half, s.width), shift = Mat::Zero(n, s.width);
+            std::vector<Mat> P(n, Mat::Zero(s.width, s.width));
+            for (const auto& l : s.levels) {
+                const auto& t = m.terms[l.term];
+                const int d = t.latent_dimension(), r = t.observed.cols();
+                for (int c = 0; c < chains; ++c)
+                    x.block(c * half, l.offset, half, d) = source.block(c * iterations, l.column, half, d);
+                for (int j = 0; j < n; ++j) {
+                    const Mat& J = population[l.term][j];
+                    P[j].block(l.offset, l.offset, d, d) = J.topLeftCorner(d, d);
+                    if (r) shift.row(j).segment(l.offset, d) = (J.topRightCorner(d, r) *
+                        (fixed.row(j).segment(m.fixed[t.observed_fixed].offset, r) - t.observed.row(l.group)).transpose()).transpose();
+                }
+            }
             for (int c = 0; c < chains; ++c)
-                x.middleRows(c * half, half) = source.block(c * iterations, p + g*d, half, d) +
-                    source.block(c * iterations, 0, half, p) * site.map.transpose();
-            site.fit(std::move(x), fixed, population);
+                x.middleRows(c * half, half).noalias() += source.block(c * iterations, 0, half, width) * map.transpose();
+            const Mat old = s.cross;
+            const Vec old_linear = s.linear;
+            calibrate(s, map, std::move(x), fixed, P, shift);
+            // Replace the same quadratic in the shared block after calibration.
+            changes[i] = {map.transpose() * (s.cross - old), map.transpose() * (s.linear - old_linear)};
         });
-        // Expand each quadratic in (beta, b) once. Only the random-effect
-        // precision changes along a covariance trajectory.
-        for (auto& site : sites) {
-            site.cross.noalias() = site.Q * site.map;
-            site.linear = site.h + site.Q * site.center;
-            prior.noalias() += site.map.transpose() * site.cross;
-            natural.noalias() += site.map.transpose() * site.linear;
-            constant -= .5 * site.center.dot(site.h + site.linear);
+        for (const auto& delta : changes) if (delta.first.size()) {
+            Q += delta.first;
+            linear += delta.second;
         }
     }
 };
 
-// Integrate all Gaussian effects and fixed coefficients. The derivative of the
-// marginal log density uses the conditional expected random-effect scatter.
+// For given covariance parameters, eliminate the independent local blocks
+// before factoring the much smaller system of fixed and shared coefficients.
+struct Conditional {
+    Mat root, slope, V, cross;
+    Vec offset, linear;
+};
+
 struct Marginal {
-    struct Conditional { Mat V, slope; Vec offset; };
     const Guide& guide;
+    std::vector<Population> population;
     std::vector<Conditional> local;
     Mat root;
     Vec mean;
-    explicit Marginal(const Guide& g) : guide(g), local(g.sites.size()) {}
+    explicit Marginal(const Guide& g) : guide(g), population(g.model.terms.size()), local(g.sites.size()) {}
 
     double evaluate(const Vec& z, Vec& gradient) {
-        const int d = guide.term.dimension();
-        const auto& cov = guide.term.covariance;
-        Vec x = guide.warp.mean + guide.warp.factor * z;
-        Mat L = cov.factor(x);
-        if (!L.allFinite() || L.diagonal().minCoeff() <= 0.) return neg_inf;
+        const auto& terms = guide.model.terms;
+        Vec hp = guide.warp.mean + guide.warp.factor * z;
         Mat M = guide.prior;
         Vec b = guide.natural;
-        double value = guide.constant + .5 * z.squaredNorm() + cov.log_density(x);
-        const Mat I = Mat::Identity(d, d);
+        double value = guide.constant + .5 * z.squaredNorm();
+        for (int k = 0; k < int(terms.size()); ++k) {
+            const auto& t = terms[k];
+            auto& pop = population[k];
+            pop.x = hp.segment(t.covariance_offset, t.covariance_dimension());
+            pop.L = t.covariance.factor(pop.x);
+            if (!pop.L.allFinite() || pop.L.diagonal().minCoeff() <= 0.) return neg_inf;
+            pop.P = precision(pop.L);
+            value += t.covariance.log_density(pop.x) - .5 * t.levels() * logdet_cholesky(pop.L);
+            const int r = t.observed.cols();
+            if (r) {
+                // The measured deviations are z - mu. Include their density
+                // once per level, without integrating over z.
+                const int j = guide.model.fixed[t.observed_fixed].offset;
+                const auto R = pop.P.bottomRightCorner(r, r);
+                const auto& z = guide.measurements[k];
+                M.block(j, j, r, r) += t.levels() * R;
+                b.segment(j, r).noalias() += R * z.sum;
+                value -= .5 * (t.observed.size() * std::log(2 * pi) + R.cwiseProduct(z.scatter).sum());
+            }
+        }
+        auto add_level = [&](const Level& l, Conditional* site) {
+            const auto& t = terms[l.term];
+            const auto& P = population[l.term].P;
+            const int d = t.latent_dimension(), r = t.observed.cols();
+            Mat& A = site ? site->root : M;
+            A.block(l.offset, l.offset, d, d) += P.topLeftCorner(d, d);
+            if (r) {
+                const int j = guide.model.fixed[t.observed_fixed].offset;
+                const auto U = P.topRightCorner(d, r);
+                (site ? site->cross : M).block(l.offset, j, d, r) -= U;
+                if (!site) M.block(j, l.offset, r, d) -= U.transpose();
+                (site ? site->linear : b).segment(l.offset, d).noalias() -= U * t.observed.row(l.group).transpose();
+            }
+        };
+        for (const auto& l : guide.shared) add_level(l, nullptr);
         for (int i = 0; i < int(local.size()); ++i) {
             const auto& s = guide.sites[i];
             auto& f = local[i];
-            Mat H = cholesky(I + L.transpose() * s.Q * L);
-            Mat U = H.triangularView<Eigen::Lower>().solve(L.transpose());
-            f.V.noalias() = U.transpose() * U;
-            f.offset.noalias() = f.V * s.linear;
-            f.slope.noalias() = -f.V * s.cross;
-            M.noalias() += s.cross.transpose() * f.slope;
-            b.noalias() -= s.cross.transpose() * f.offset;
-            value += .5 * (s.linear.dot(f.offset) - logdet_cholesky(H));
+            f.cross = s.cross;
+            f.linear = s.linear;
+            f.root = s.Q;
+            for (const auto& l : s.levels) add_level(l, &f);
+            f.root = cholesky(f.root);
+            f.V = precision(f.root);
+            f.offset.noalias() = f.V * f.linear;
+            f.slope.noalias() = -f.V * f.cross;
+            M.noalias() += f.cross.transpose() * f.slope;
+            b.noalias() -= f.cross.transpose() * f.offset;
+            value += .5 * (f.linear.dot(f.offset) - logdet_cholesky(f.root));
         }
         root = cholesky(M);
         Mat S = precision(root);
         mean.noalias() = S * b;
         value += .5 * (b.dot(mean) - logdet_cholesky(root));
         if (!std::isfinite(value)) return neg_inf;
-        Mat scatter = Mat::Zero(d, d);
-        for (const auto& f : local) {
-            Vec r = f.offset + f.slope * mean;
-            scatter += f.V;
-            scatter.noalias() += f.slope * S * f.slope.transpose();
-            scatter.noalias() += r * r.transpose();
+        if (!gradient.size()) return value;
+
+        // Fisher's identity needs only the marginal scatter of each term.
+        for (auto& pop : population) pop.scatter.setZero(pop.P.rows(), pop.P.rows());
+        auto accumulate = [&](const Level& l, const Vec& mu, const Mat& variance, const Mat& cross) {
+            const auto& t = terms[l.term];
+            const int d = t.latent_dimension(), r = t.observed.cols();
+            Vec x(t.dimension());
+            x.head(d) = mu.segment(l.offset, d);
+            Mat& E = population[l.term].scatter;
+            E.topLeftCorner(d, d) += variance.block(l.offset, l.offset, d, d);
+            if (r) {
+                const int j = guide.model.fixed[t.observed_fixed].offset;
+                x.tail(r) = t.observed.row(l.group).transpose() - mean.segment(j, r);
+                E.bottomRightCorner(r, r) += S.block(j, j, r, r);
+                E.topRightCorner(d, r) -= cross.block(l.offset, j, d, r);
+                E.bottomLeftCorner(r, d) -= cross.block(l.offset, j, d, r).transpose();
+            }
+            E.noalias() += x * x.transpose();
+        };
+        for (const auto& l : guide.shared) accumulate(l, mean, S, S);
+        for (int i = 0; i < int(local.size()); ++i) {
+            const auto& f = local[i];
+            Vec mu = f.offset + f.slope * mean;
+            Mat cross = f.slope * S, V = f.V + cross * f.slope.transpose();
+            for (const auto& l : guide.sites[i].levels) accumulate(l, mu, V, cross);
         }
-        Mat inv = L.triangularView<Eigen::Lower>().solve(I);
-        Mat derivative = (inv.transpose() * (inv * scatter) - double(local.size()) * I) * inv.transpose();
-        Vec g = cov.reference<true>(x, Mat(0, d), {}).second;
-        cov.add_gradient(x, L, derivative, g);
+        Vec g(hp.size());
+        for (int k = 0; k < int(terms.size()); ++k) {
+            const auto& t = terms[k];
+            const auto& pop = population[k];
+            const int d = t.dimension();
+            Mat D = pop.P * pop.scatter;
+            D.diagonal().array() -= t.levels();
+            pop.L.transpose().triangularView<Eigen::Upper>().solveInPlace<Eigen::OnTheRight>(D);
+            Vec score = t.covariance.reference<true>(pop.x, Mat(0, d), {}).second;
+            t.covariance.add_gradient(pop.x, pop.L, D, score);
+            g.segment(t.covariance_offset, t.covariance_dimension()) = score;
+        }
         gradient.noalias() = guide.warp.factor.transpose() * g;
         gradient += z;
         return value;
@@ -174,7 +363,7 @@ struct Marginal {
         const int p = z.size(), stages = int(std::ceil(8 * std::sqrt(double(p))));
         const double step = .42 / std::sqrt(std::sqrt(double(p)));
         const int leaps = int(std::ceil(1. / step));
-        Vec grad;
+        Vec grad(p);
         double u = evaluate(z, grad), work = u;
         if (!std::isfinite(u)) return neg_inf;
         for (int j = 1; j < stages; ++j) {
@@ -199,15 +388,75 @@ struct Marginal {
     }
 };
 
-// A product of unbiased local integrals is an unbiased joint integral given
-// the population. In reverse, one slot at each level is the posterior draw.
-// The log mean is symmetric, so the slot can always be the first.
+// Each path draws the shared effects once. Within a site, all factors see
+// the same draw of every local effect. In reverse, slot zero is the saved draw.
+double generate(const Guide& guide, RNG& rng, bool reverse, const Vec& draw,
+                Eigen::Ref<Mat> packed, Eigen::Ref<Mat> correction) {
+    const auto& warp = guide.warp;
+    const auto& model = guide.model;
+    Marginal target(guide);
+    Vec z;
+    if (reverse) {
+        z = draw.tail(warp.mean.size()) - warp.mean;
+        warp.factor.triangularView<Eigen::Lower>().solveInPlace(z);
+    } else z = normal_vector(rng, warp.mean.size());
+    Vec unused;
+    if (reverse && !std::isfinite(target.evaluate(z, unused))) return neg_inf;
+    Vec beta(guide.width);
+    double value = 0;
+    if (reverse) {
+        beta.head(model.fixed_dimension) = draw.head(model.fixed_dimension);
+        for (const auto& l : guide.shared) {
+            const int d = model.terms[l.term].latent_dimension();
+            beta.segment(l.offset, d) = draw.segment(l.column, d);
+        }
+    } else {
+        value = target.path(rng, z, false);
+        if (!std::isfinite(value)) {
+            packed.rowwise() = draw.head(packed.cols()).transpose();
+            return neg_inf;
+        }
+        target.evaluate(z, unused);
+        beta = target.mean + target.root.transpose().triangularView<Eigen::Upper>().solve(normal_vector(rng, guide.width));
+    }
+    packed.leftCols(model.fixed_dimension).rowwise() = beta.head(model.fixed_dimension).transpose();
+    for (const auto& l : guide.shared) {
+        const int d = model.terms[l.term].latent_dimension();
+        packed.middleCols(l.column, d).rowwise() = beta.segment(l.offset, d).transpose();
+    }
+    for (const auto& t : model.terms) if (t.observed.size()) {
+        const int j = model.fixed[t.observed_fixed].offset, r = t.observed.cols();
+        for (int g = 0; g < t.levels(); ++g) {
+            const int col = model.fixed_dimension + t.effect_offset + g * t.dimension() + t.latent_dimension();
+            packed.middleCols(col, r).rowwise() = t.observed.row(g) - beta.segment(j, r).transpose();
+        }
+    }
+    for (int i = 0; i < int(guide.sites.size()); ++i) {
+        const auto& s = guide.sites[i];
+        const auto& f = target.local[i];
+        Vec mu = f.offset + f.slope * beta, h = s.linear - s.cross * beta;
+        for (int j = 0; j < correction.rows(); ++j) {
+            Vec x(s.width);
+            const bool saved = reverse && j == 0;
+            if (!saved)
+                x = mu + f.root.transpose().triangularView<Eigen::Upper>().solve(normal_vector(rng, s.width));
+            for (const auto& l : s.levels) {
+                const int d = model.terms[l.term].latent_dimension();
+                if (saved) x.segment(l.offset, d) = draw.segment(l.column, d);
+                else packed.row(j - int(reverse)).segment(l.column, d) = x.segment(l.offset, d).transpose();
+            }
+            correction(j, i) = x.dot(.5 * s.Q * x - h);
+        }
+    }
+    if (reverse) value = target.path(rng, z, true);
+    return value + beta.dot(.5 * guide.Q * beta - guide.linear);
+}
+
 Vec work(const Guide& guide, BatchLikelihood& likelihood, const Mat& source, const Mat& cached,
          int chains, int iterations, int count, int particles, int cores, RNG& rng, bool reverse,
          const std::function<void()>& interrupt) {
-    const auto& term = guide.term;
-    const auto& warp = guide.warp;
-    const int d = term.dimension(), p = guide.prior.rows(), k = particles - int(reverse);
+    const int groups = guide.sites.size(), k = particles - int(reverse);
+    const int width = guide.model.fixed_dimension + guide.model.effect_dimension;
     const int half = iterations / 2, per_chain = count / chains;
     const int batch = std::max(1, 4096 / particles);
     Vec result(count);
@@ -216,63 +465,28 @@ Vec work(const Guide& guide, BatchLikelihood& likelihood, const Mat& source, con
     };
     for (int begin = 0; begin < count; begin += batch) {
         const int n = std::min(batch, count - begin);
-        Mat packed(n * k, p + term.levels() * d), correction(n * particles, term.levels());
+        Mat packed(n * k, width), correction(n * particles, groups);
         std::vector<uint64_t> seeds(n);
         for (auto& seed : seeds) seed = rng();
         parallel_for(cores, n, [&](int i) {
             RNG stream(seeds[i]);
             const int j = begin + i;
             const int row = posterior_row(j);
-            Marginal target(guide);
-            Vec z;
-            if (reverse) {
-                z = source.row(row).tail(warp.mean.size()).transpose() - warp.mean;
-                warp.factor.triangularView<Eigen::Lower>().solveInPlace(z);
-            } else z = normal_vector(stream, warp.mean.size());
-            result[j] = target.path(stream, z, reverse);
-            if (!std::isfinite(result[j])) {
-                if (reverse) throw std::runtime_error("nonfinite bridge guide at a posterior draw");
-                packed.middleRows(i*k, k) = source.row(row).head(packed.cols()).replicate(k, 1);
-                return;
-            }
-            Vec beta(p);
-            if (reverse) beta = source.row(row).head(p).transpose();
-            else {
-                Vec grad;
-                target.evaluate(z, grad);
-                beta = target.mean + target.root.transpose().triangularView<Eigen::Upper>().solve(normal_vector(stream, p));
-            }
-            packed.block(i*k, 0, k, p).rowwise() = beta.transpose();
-            const Vec hp = reverse ? Vec(source.row(row).tail(z.size()).transpose()) : Vec(warp.mean + warp.factor * z);
-            const Mat P = precision(term.covariance.factor(hp));
-            for (int g = 0; g < term.levels(); ++g) {
-                const auto& s = guide.sites[g];
-                const Vec offset = s.map * beta - s.center;
-                const Mat A = cholesky(P + s.Q);
-                Vec b = A.triangularView<Eigen::Lower>().solve(s.h - s.Q * offset);
-                for (int l = 0; l < particles; ++l) {
-                    const int col = p + g*d;
-                    Vec x;
-                    if (reverse && !l) x = source.row(row).segment(col, d).transpose();
-                    else {
-                        x = A.transpose().triangularView<Eigen::Upper>().solve(b + normal_vector(stream, d));
-                        packed.row(i*k + l - int(reverse)).segment(col, d) = x.transpose();
-                    }
-                    x += offset;
-                    correction(i * particles + l, g) = x.dot(.5 * s.Q * x - s.h);
-                }
-            }
+            result[j] = generate(guide, stream, reverse, source.row(row).transpose(),
+                                 packed.middleRows(i * k, k), correction.middleRows(i * particles, particles));
+            if (reverse && !std::isfinite(result[j]))
+                throw std::runtime_error("nonfinite bridge guide at a posterior draw");
         });
         const Mat& ll = likelihood.factors(packed);
         for (int i = 0; i < n; ++i) {
             const int j = begin + i;
             if (result[j] == neg_inf) continue;
             const int row = posterior_row(j);
-            for (int g = 0; g < term.levels(); ++g) {
+            for (int g = 0; g < groups; ++g) {
                 auto w = correction.col(g).segment(i * particles, particles);
-                for (int f : term.level_factors[g]) {
+                for (int f : guide.sites[g].factors) {
                     if (reverse) w[0] += cached(row, f);
-                    w.tail(k) += ll.col(f).segment(i*k, k);
+                    w.tail(k) += ll.col(f).segment(i * k, k);
                 }
                 result[j] += logsumexp(w) - std::log(double(particles));
             }
@@ -290,14 +504,15 @@ void path_bridge(BridgeResult& result, const Model& model, BatchLikelihood& like
                  const BridgeOptions& options, const std::function<void()>& interrupt) {
     auto start = Clock::now();
     const int half = iterations / 2, p = model.covariance_dimension;
-    const int particles = std::max(2, int(std::ceil(std::sqrt(2. * model.terms[0].levels()))));
+    Warp warp = fit_warp(source.rightCols(p), chains, iterations, options.cores);
+    Guide guide(model, warp, source, cached, chains, iterations, options.cores);
+    const int particles = std::max(2, int(std::ceil(std::sqrt(2. * guide.sites.size()))));
     // Spend the usual three likelihood rows per held-out draw on fewer, more
     // informative paths. Reuse reverse paths across independent forward runs.
     const int n = chains * std::max(4, 3 * (iterations - half) / (2 * particles - 1));
-    Warp warp = fit_warp(source.rightCols(p), chains, iterations, options.cores);
-    Guide guide(model, warp, source, cached, chains, iterations, options.cores);
     result.representation = "annealed";
     result.dimension = source.cols();
+    for (const auto& t : model.terms) result.dimension -= t.observed.size();
     result.shrinkage = warp.shrinkage;
     result.fitting_draws = chains * half;
     result.evaluation_draws = n;

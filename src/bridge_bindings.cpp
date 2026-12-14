@@ -5,7 +5,7 @@ using namespace Rcpp;
 
 // [[Rcpp::export]]
 Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws,
-                      double cores, double repetitions, double seed) {
+                      double cores, double repetitions, double seed, std::string method) {
     const auto start = std::chrono::steady_clock::now();
     auto model = byom_r::model_value(graph);
     auto positive_integer = [](double value) {
@@ -45,8 +45,10 @@ Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws,
         for (int c = 0; c < chains; ++c)
             for (int t = 0; t < iterations; ++t)
                 cached(c * iterations + t, f) = logs[c + R_xlen_t(chains) * (t + R_xlen_t(iterations) * f)];
+    const auto mode = method == "warp" ? byom::BridgeMethod::Warp :
+                      method == "annealed" ? byom::BridgeMethod::Annealed : byom::BridgeMethod::Auto;
     auto result = byom::warp_bridge(model, byom_r::likelihood_values(model, providers), packed, cached,
-        chains, iterations, {int(cores), int(repetitions), uint64_t(seed)}, [] { checkUserInterrupt(); });
+        chains, iterations, {int(cores), int(repetitions), uint64_t(seed), mode}, [] { checkUserInterrupt(); });
     NumericVector logml(repetitions), mcse(repetitions), ess(repetitions), proposal_ess(repetitions), overlap(repetitions);
     IntegerVector niter(repetitions);
     LogicalVector converged(repetitions);

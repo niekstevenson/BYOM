@@ -6,7 +6,7 @@
 \usage{
 bridge_sampling(x, ...)
 \method{bridge_sampling}{byom_fit}(x, cores = 1L, repetitions = 1L, seed = 20261006,
-                model = NULL)
+                model = NULL, method = c("auto", "warp", "annealed"))
 \method{print}{byom_bridge}(x, ...)
 }
 \arguments{
@@ -19,6 +19,9 @@ All repetitions share the posterior draws and fitted transformation.}
 \item{seed}{Nonnegative integer seed for the auxiliary draws and proposals.}
 \item{model}{When reopening a saved fit in a new session, recreate its
 model with the same data, priors and likelihood and supply it here.}
+\item{method}{Use automatic selection (\code{"auto"}), Warp-III
+(\code{"warp"}) or the annealed bridge (\code{"annealed"}).
+Annealing requires at least one free covariance parameter.}
 \item{...}{Additional arguments passed to the fitting method.}
 }
 \description{
@@ -69,20 +72,24 @@ with greater estimated overlap on the second quarter and refits it on
 the full first half. Models with LKJ or custom covariance priors use
 the conditional representation for Warp-III.
 
-If the held-out log density ratios predict fewer than one overlapping
-draw for every available representation, BYOM can use an annealed bridge.
-This requires a single random term with a centered representation of
-all fixed effects, no measured coordinates and a level for every factor.
-BYOM matches Gaussian approximations to each level's moments, integrates
-out the coefficients and anneals the remaining covariance parameters.
-It corrects each level with the original likelihood, averaging over
-several conditional draws. The reverse calculation includes the saved
-draw at each level. BYOM spaces the reverse paths evenly through the
-second half of each chain to keep the likelihood cost close to Warp-III.
+With \code{method = "auto"}, BYOM switches to annealing when the
+held-out log density ratios predict fewer than one overlapping draw for
+every available Warp-III representation and the model has free covariance
+parameters. Choosing \code{"annealed"} skips the Warp-III fits.
+
+The annealed bridge integrates the coefficients under a Gaussian
+approximation and moves the covariance parameters along a sequence of
+intermediate distributions. It corrects the approximation with the
+original likelihood. Effects with the same likelihood factors form one
+local block. In a crossed design, BYOM draws shared effects once per path
+and averages the corrections for each local block conditional on those
+effects. Measured covariates enter the joint density once per level.
+Reverse paths include the saved draw in each block and are spaced evenly
+through the second half of each chain.
 
 BYOM uses stored likelihoods to fit the transformation. Warp-III evaluates
 the likelihood for reflected posterior draws and for both signs of each
-Gaussian proposal. The final covariance fit needs memory proportional
+Gaussian proposal. Its covariance fit needs memory proportional
 to the square of the number of joint parameters.
 }
 \value{

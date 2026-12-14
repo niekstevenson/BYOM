@@ -313,10 +313,12 @@ print(evidence)
 ```
 
 BYOM fits the bridge on the first half of each chain and estimates log
-evidence with the second half. It checks Warp-III overlap using cached
-likelihoods. For nested models with poor overlap, an annealed bridge can
-integrate out the coefficients under a Gaussian approximation and correct
-each level with the original likelihood.
+evidence with the second half. The default `method = "auto"` uses cached
+likelihoods to assess Warp-III overlap. When overlap looks poor, BYOM can
+anneal the covariance parameters and correct the Gaussian approximation
+with the original likelihood. Use `method = "warp"` or `method = "annealed"`
+to choose directly. Both support crossed effects, separate covariance
+blocks and observed covariates.
 
 The result includes the selected representation, overlap, conditional MCSE
 and added likelihood cost. Repetitions share the posterior evaluations and

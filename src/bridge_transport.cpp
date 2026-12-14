@@ -21,10 +21,12 @@ Vec guide_offset(const Model& model, int factor) {
 struct FreeLayout {
     int dimension;
     std::vector<int> offsets;
-    explicit FreeLayout(const Model& model) : dimension(model.fixed_dimension) {
+    std::vector<int> stride;
+    explicit FreeLayout(const Model& model, bool packed = false) : dimension(model.fixed_dimension) {
         for (const auto& t : model.terms) {
             offsets.push_back(dimension);
-            dimension += t.levels() * t.latent_dimension();
+            stride.push_back(packed ? t.dimension() : t.latent_dimension());
+            dimension += t.levels() * stride.back();
         }
     }
 
@@ -34,7 +36,7 @@ struct FreeLayout {
         for (int k = 0; k < int(model.terms.size()); ++k) {
             const auto& t = model.terms[k];
             const int g = t.membership[factor], p = t.latent_dimension();
-            if (g >= 0) append(t.design[factor].leftCols(p), offsets[k] + g * p);
+            if (g >= 0) append(t.design[factor].leftCols(p), offsets[k] + g * stride[k]);
         }
     }
 };
@@ -45,7 +47,7 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
                                   int iterations, int cores) {
     const int half = iterations / 2, n = chains * half,
               factors = model.factor_count(), p = model.response_count();
-    const FreeLayout layout(model);
+    const FreeLayout layout(model, true);
     QuadraticGuide result;
     result.anchors.resize(factors);
     result.gradients.resize(factors);
