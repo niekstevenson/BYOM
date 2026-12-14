@@ -248,14 +248,24 @@ struct Marginal {
     const Guide& guide;
     std::vector<Population> population;
     std::vector<Conditional> local;
-    Mat root;
-    Vec mean;
+    Mat root, S, inverse;
+    Vec mean, residual;
     explicit Marginal(const Guide& g) : guide(g), population(g.model.terms.size()), local(g.sites.size()) {}
+
+    // Both the conditional moments and endpoint sampling need this factorization.
+    bool factorize(Mat& A, Mat& V) {
+        Eigen::LLT<Eigen::Ref<Mat>> factor(A);
+        if (factor.info() != Eigen::Success) return false;
+        inverse.setIdentity(A.rows(), A.cols());
+        factor.matrixL().solveInPlace(inverse);
+        V.noalias() = inverse.transpose() * inverse;
+        return true;
+    }
 
     double evaluate(const Vec& z, Vec& gradient) {
         const auto& terms = guide.model.terms;
         Vec hp = guide.warp.mean + guide.warp.factor * z;
-        Mat M = guide.prior;
+        root = guide.prior;
         Vec b = guide.natural;
         double value = guide.constant + .5 * z.squaredNorm();
         for (int k = 0; k < int(terms.size()); ++k) {
@@ -273,7 +283,7 @@ struct Marginal {
                 const int j = guide.model.fixed[t.observed_fixed].offset;
                 const auto R = pop.P.bottomRightCorner(r, r);
                 const auto& z = guide.measurements[k];
-                M.block(j, j, r, r) += t.levels() * R;
+                root.block(j, j, r, r) += t.levels() * R;
                 b.segment(j, r).noalias() += R * z.sum;
                 value -= .5 * (t.observed.size() * std::log(2 * pi) + R.cwiseProduct(z.scatter).sum());
             }
@@ -282,13 +292,13 @@ struct Marginal {
             const auto& t = terms[l.term];
             const auto& P = population[l.term].P;
             const int d = t.latent_dimension(), r = t.observed.cols();
-            Mat& A = site ? site->root : M;
+            Mat& A = site ? site->root : root;
             A.block(l.offset, l.offset, d, d) += P.topLeftCorner(d, d);
             if (r) {
                 const int j = guide.model.fixed[t.observed_fixed].offset;
                 const auto U = P.topRightCorner(d, r);
-                (site ? site->cross : M).block(l.offset, j, d, r) -= U;
-                if (!site) M.block(j, l.offset, r, d) -= U.transpose();
+                (site ? site->cross : root).block(l.offset, j, d, r) -= U;
+                if (!site) root.block(j, l.offset, r, d) -= U.transpose();
                 (site ? site->linear : b).segment(l.offset, d).noalias() -= U * t.observed.row(l.group).transpose();
             }
         };
@@ -300,16 +310,14 @@ struct Marginal {
             f.linear = s.linear;
             f.root = s.Q;
             for (const auto& l : s.levels) add_level(l, &f);
-            f.root = cholesky(f.root);
-            f.V = precision(f.root);
+            if (!factorize(f.root, f.V)) return neg_inf;
             f.offset.noalias() = f.V * f.linear;
             f.slope.noalias() = -f.V * f.cross;
-            M.noalias() += f.cross.transpose() * f.slope;
+            root.noalias() += f.cross.transpose() * f.slope;
             b.noalias() -= f.cross.transpose() * f.offset;
             value += .5 * (f.linear.dot(f.offset) - logdet_cholesky(f.root));
         }
-        root = cholesky(M);
-        Mat S = precision(root);
+        if (!factorize(root, S)) return neg_inf;
         mean.noalias() = S * b;
         value += .5 * (b.dot(mean) - logdet_cholesky(root));
         if (!std::isfinite(value)) return neg_inf;
@@ -320,25 +328,28 @@ struct Marginal {
         auto accumulate = [&](const Level& l, const Vec& mu, const Mat& variance, const Mat& cross) {
             const auto& t = terms[l.term];
             const int d = t.latent_dimension(), r = t.observed.cols();
-            Vec x(t.dimension());
-            x.head(d) = mu.segment(l.offset, d);
+            residual.resize(t.dimension());
+            residual.head(d) = mu.segment(l.offset, d);
             Mat& E = population[l.term].scatter;
             E.topLeftCorner(d, d) += variance.block(l.offset, l.offset, d, d);
             if (r) {
                 const int j = guide.model.fixed[t.observed_fixed].offset;
-                x.tail(r) = t.observed.row(l.group).transpose() - mean.segment(j, r);
+                residual.tail(r) = t.observed.row(l.group).transpose() - mean.segment(j, r);
                 E.bottomRightCorner(r, r) += S.block(j, j, r, r);
                 E.topRightCorner(d, r) -= cross.block(l.offset, j, d, r);
                 E.bottomLeftCorner(r, d) -= cross.block(l.offset, j, d, r).transpose();
             }
-            E.noalias() += x * x.transpose();
+            E.noalias() += residual * residual.transpose();
         };
         for (const auto& l : guide.shared) accumulate(l, mean, S, S);
+        // The conditional linear and cross terms can now hold marginal moments.
         for (int i = 0; i < int(local.size()); ++i) {
-            const auto& f = local[i];
-            Vec mu = f.offset + f.slope * mean;
-            Mat cross = f.slope * S, V = f.V + cross * f.slope.transpose();
-            for (const auto& l : guide.sites[i].levels) accumulate(l, mu, V, cross);
+            auto& f = local[i];
+            f.linear.noalias() = f.slope * mean;
+            f.linear += f.offset;
+            f.cross.noalias() = f.slope * S;
+            f.V.noalias() += f.cross * f.slope.transpose();
+            for (const auto& l : guide.sites[i].levels) accumulate(l, f.linear, f.V, f.cross);
         }
         Vec g(hp.size());
         for (int k = 0; k < int(terms.size()); ++k) {
@@ -357,31 +368,35 @@ struct Marginal {
         return value;
     }
 
-    // Work on a path from the normalized Gaussian to the integrated guide.
-    // Metropolized leapfrog is reversible at each intermediate temperature.
+    // Split off the standard Gaussian and integrate its rotation exactly.
+    // The Metropolis step reverses under a momentum flip. Refreshing between
+    // steps is self-adjoint, so the reverse path just reverses the temperatures.
     double path(RNG& rng, Vec& z, bool reverse) {
-        const int p = z.size(), stages = int(std::ceil(8 * std::sqrt(double(p))));
-        const double step = .42 / std::sqrt(std::sqrt(double(p)));
-        const int leaps = int(std::ceil(1. / step));
-        Vec grad(p);
+        const int p = z.size(), stages = int(std::ceil(18 * std::sqrt(double(p))));
+        const double step = .82 / std::sqrt(std::sqrt(double(p)));
+        const double rho = std::exp(-.5 * step);
+        const double noise = std::sqrt(1. - rho * rho);
+        const double c = std::cos(step), s = std::sin(step);
+        Vec grad(p), momentum = normal_vector(rng, p), x(p), g(p), v(p);
         double u = evaluate(z, grad), work = u;
         if (!std::isfinite(u)) return neg_inf;
         for (int j = 1; j < stages; ++j) {
             const double beta = double(reverse ? stages - j : j) / stages;
-            Vec x = z, g = grad, momentum = normal_vector(rng, p);
-            double v = u, start = beta * u - .5 * (z.squaredNorm() + momentum.squaredNorm());
-            for (int k = 0; k < leaps; ++k) {
-                momentum += (.5 * step) * (beta * g - x);
-                x += step * momentum;
-                v = evaluate(x, g);
-                if (!std::isfinite(v)) break;
-                momentum += (.5 * step) * (beta * g - x);
-            }
-            if (std::log(uniform(rng)) < beta * v - .5 * (x.squaredNorm() + momentum.squaredNorm()) - start) {
+            if (j > 1)
+                for (double& m : momentum) m = rho * m + noise * normal(rng);
+            const double start = beta * u - .5 * (z.squaredNorm() + momentum.squaredNorm());
+            v = momentum + (.5 * step * beta) * grad;
+            x = c * z + s * v;
+            v = c * v - s * z;
+            const double next = evaluate(x, g);
+            if (std::isfinite(next)) v += (.5 * step * beta) * g;
+            const double end = beta * next - .5 * (x.squaredNorm() + v.squaredNorm());
+            if (std::log(uniform(rng)) < end - start) {
                 z.swap(x);
                 grad.swap(g);
-                u = v;
-            }
+                momentum.swap(v);
+                u = next;
+            } else momentum = -momentum;
             work += u;
         }
         return work / stages;
