@@ -4,7 +4,21 @@
 
 namespace byom {
 namespace {
+const std::string format = "BYOM-native-checkpoint-31";
 constexpr uint64_t commit = 0x42594f4d44524157ULL;
+
+// Name counters only at the R and checkpoint boundaries.
+template<class Diagnostics, class Visit>
+void transport_counts(Diagnostics& d, Visit visit) {
+    auto phase = [&](Stage stage, auto& p) {
+        visit(stage_name(stage) + "_hamiltonian_", p.hamiltonian);
+        visit(stage_name(stage) + "_coordinate_", p.coordinate);
+        visit(stage_name(stage) + "_scalar_", p.scalar);
+    };
+    phase(Stage::warmup, d.warmup);
+    phase(Stage::adaptation, d.adaptation);
+    phase(Stage::production, d.production);
+}
 
 // Only these fields change after freezing. Each block contains new draws and
 // the complete continuation state at its end, including all hot replicas.
@@ -40,8 +54,7 @@ void write_record(std::ostream& out, Write write) {
 
 // A missing commit marker leaves the previous complete record authoritative.
 // Validate bytes before interpreting allocation sizes, using bounded memory.
-bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, int version) {
-    const bool block = !version;
+bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, bool block) {
     if (block && remaining < 24) return false;
     Reader header(in, remaining);
     uint64_t size, expected;
@@ -60,7 +73,7 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, int ver
         header(marker);
         if (marker != commit) throw std::runtime_error("invalid checkpoint commit");
         in.seekg(begin);
-    } else if (size > remaining - 16 || (version < 31 && size != remaining - 16)) {
+    } else if (size > remaining - 16) {
         throw std::runtime_error("invalid checkpoint payload size");
     }
     uint64_t digest = checksum("");
@@ -90,30 +103,62 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, int ver
         in.seekg(sizeof(commit), std::ios::cur);
     } else {
         archive(run);
-        if (version >= 21) archive(run.directional);
-        if (version >= 22) archive(run.training);
-        if (version >= 31) {
-            auto& bank = run.training;
-            const size_t overlap = bank.logs.size() - bank.states.size();
-            if (overlap > run.transport_history.size()) throw std::runtime_error("invalid checkpoint history");
-            bank.states.insert(bank.states.end(), run.transport_history.end() - overlap, run.transport_history.end());
+        // Thinned histories are stored in full. Reconnect the shared snapshots.
+        auto& bank = run.training;
+        if (bank.stride > 1) {
+            auto it = bank.states.rbegin();
+            for (size_t back = run.adapt_completed % bank.stride;
+                 back < bank.recent.size() && it != bank.states.rend(); back += bank.stride)
+                bank.recent[bank.recent.size() - 1 - back] = *it++;
         }
-        if (version == 24) {
-            uint64_t charts;
-            archive(charts);
-            if (charts)
-                throw std::runtime_error("resume this frozen ensemble checkpoint with its original BYOM version");
-            archive(run.local_hmc.frequency);
-        }
-        if (version == 28) archive(run.local_hmc.charts, run.local_hmc.frequency);
-        if (version >= 29) archive(run.local_hmc);
-        if (version >= 30) archive(run.modes, run.tempering);
-        if (version >= 31) archive(run.sums, run.scan_widths);
     }
     if (!archive.complete()) throw std::runtime_error("checkpoint contains extra data");
     return true;
 }
 } // namespace
+
+TransportDiagnostics::Named TransportDiagnostics::named() const {
+    Named result;
+    transport_counts(*this, [&](const std::string& key, const TransportCounts& c) {
+        if (!c.updates) return;
+        result[key + "updates"] = c.updates;
+        result[key + "attempted"] = c.attempted;
+        result[key + "accepted"] = c.accepted;
+        result[key + "density_evaluations"] = c.density_evaluations;
+        result[key + "likelihood_rows"] = c.likelihood_rows;
+        result[key + "squared_jump"] = c.squared_jump;
+        result[key + "invalid"] = c.invalid;
+    });
+    return result;
+}
+
+void TransportDiagnostics::serialize(Reader& a) {
+    Named data;
+    a(data);
+    transport_counts(*this, [&](const std::string& key, TransportCounts& c) {
+        if (!data.count(key + "updates")) { c = {}; return; }
+        c = {data.at(key + "updates"), data.at(key + "attempted"), data.at(key + "accepted"),
+             data.at(key + "density_evaluations"), data.at(key + "likelihood_rows"),
+             data.at(key + "squared_jump"), data.at(key + "invalid")};
+    });
+}
+
+// The rolling window is already in the checkpoint. At unit stride it also
+// supplies the newest training states, one per log likelihood matrix.
+void MapTraining::serialize(Writer& a) {
+    const size_t overlap = stride == 1 ? std::min(states.size(), recent.size()) : 0;
+    const uint64_t count = states.size() - overlap;
+    a(stride, count);
+    for (size_t i = 0; i < count; ++i) a(states[i]);
+    a(logs, reviews);
+}
+
+void MapTraining::serialize(Reader& a) {
+    a(stride, states, logs, reviews);
+    const size_t overlap = logs.size() - states.size();
+    if (overlap > recent.size()) throw std::runtime_error("invalid checkpoint history");
+    states.insert(states.end(), recent.end() - overlap, recent.end());
+}
 
 void save_checkpoint(const std::string& path, const SamplerRun& run) {
     const auto parent = std::filesystem::path(path).parent_path();
@@ -122,16 +167,8 @@ void save_checkpoint(const std::string& path, const SamplerRun& run) {
     try {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
         Writer header(file);
-        header(std::string("BYOM-native-checkpoint-31"), uint32_t(0x01020304));
-        write_record(file, [&](Writer& a) {
-            // Before thinning, the newest training states are already in the rolling history.
-            const auto& bank = run.training;
-            const size_t overlap = bank.stride == 1 ? std::min(bank.states.size(), run.transport_history.size()) : 0;
-            const uint64_t count = bank.states.size() - overlap;
-            a(run, run.directional, bank.stride, count);
-            for (size_t i = 0; i < count; ++i) a(bank.states[i]);
-            a(bank.logs, bank.reviews, run.local_hmc, run.modes, run.tempering, run.sums, run.scan_widths);
-        });
+        header(format, uint32_t(0x01020304));
+        write_record(file, [&](Writer& a) { a(run); });
         file.close();
         if (!file) throw std::runtime_error("checkpoint write failed");
         std::filesystem::rename(temp, path);
@@ -175,15 +212,13 @@ SamplerRun Checkpoint::load() {
     std::string magic;
     uint32_t endian;
     header(magic, endian);
-    int version = 0;
-    for (int v : {20, 21, 22, 24, 28, 29, 30, 31})
-        if (magic == "BYOM-native-checkpoint-" + std::to_string(v)) version = v;
-    if (!version || endian != 0x01020304) throw std::runtime_error("unsupported native checkpoint format");
+    if (magic != format || endian != 0x01020304)
+        throw std::runtime_error("unsupported native checkpoint format");
     SamplerRun run;
-    read_record(file, size - uint64_t(file.tellg()), run, version);
-    if (version == 31 && run.production_started) {
+    read_record(file, size - uint64_t(file.tellg()), run, false);
+    if (run.production_started) {
         offset = file.tellg();
-        while (offset < size && read_record(file, size - offset, run, 0)) offset = file.tellg();
+        while (offset < size && read_record(file, size - offset, run, true)) offset = file.tellg();
         saved = run.draws.fixed.size();
     } else if (uint64_t(file.tellg()) != size) throw std::runtime_error("unexpected checkpoint data");
     return run;

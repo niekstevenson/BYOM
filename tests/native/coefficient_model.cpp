@@ -47,8 +47,8 @@ int main() {
     beta << .2, -.1;
     effects << .3, .4, -.2, .1;
     auto alpha = sample.predictors(beta.transpose(), effects.transpose());
-    auto query = DrawQuery(report, DrawSelection::Individual, DrawScale::Natural,
-                           summary_plan(report, std::nullopt, DrawSelection::Individual));
+    auto query = DrawQuery(report, DrawSelection::Combined, DrawScale::Natural,
+                           summary_plan(report, std::nullopt, DrawSelection::Combined));
     auto individual = query.evaluate(beta, effects)[0];
     auto plan = coefficient_mapping({"intercept", "slope", "log_zero"}, designs,
                                     {{Link::Exp}, {Link::Exp}});

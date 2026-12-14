@@ -124,6 +124,23 @@ Vec bulk_ess(const std::vector<Mat> &trace, int cores) {
   return out;
 }
 
+void sampling_diagnostics(const std::vector<Mat>& trace, int cores, Vec* rhats, Vec* bulk) {
+  const int width = trace.front().cols();
+  if (rhats) rhats->resize(width);
+  if (bulk) bulk->resize(width);
+  parallel_for(cores, width, [&](int j) {
+    const Mat x = split_feature(trace, j);
+    if (!x.allFinite() || (x.rowwise().maxCoeff().array() == x.rowwise().minCoeff().array()).any()) {
+      if (rhats) (*rhats)[j] = std::numeric_limits<double>::infinity();
+      if (bulk) (*bulk)[j] = 0;
+    } else if (rhats) {
+      (*rhats)[j] = split_rhat(x, bulk ? &(*bulk)[j] : nullptr, nullptr);
+    } else if (bulk) {
+      (*bulk)[j] = ess(ranks(x));
+    }
+  });
+}
+
 SamplingCheck check_sampling(const Model& model, const Draws& draws, const SamplerOptions& options) {
   SamplingCheck check;
   const int n = draws.fixed.size();
@@ -132,25 +149,23 @@ SamplingCheck check_sampling(const Model& model, const Draws& draws, const Sampl
   auto review = [&](const std::vector<Mat>& trace) {
     const int width = trace.front().cols();
     if (!width) return;
-    Vec rhats(width), sizes(width);
-    parallel_for(options.cores, width, [&](int j) {
-      const Mat x = split_feature(trace, j);
-      // A chain stuck at its initial value cannot establish agreement.
-      if (!x.allFinite() || (x.rowwise().maxCoeff().array() == x.rowwise().minCoeff().array()).any()) {
-        rhats[j] = std::numeric_limits<double>::infinity();
-        sizes[j] = 0;
-        return;
-      }
-      if (options.rhat) rhats[j] = split_rhat(x, options.ess ? &sizes[j] : nullptr, nullptr);
-      else sizes[j] = ess(ranks(x));
-    });
+    Vec rhats, sizes;
+    sampling_diagnostics(trace, options.cores, options.rhat ? &rhats : nullptr, options.ess ? &sizes : nullptr);
     if (options.rhat) check.max_rhat = std::fmax(check.max_rhat, rhats.maxCoeff());
     if (options.ess) check.min_bulk_ess = std::fmin(check.min_bulk_ess, sizes.minCoeff());
   };
   review(draws.fixed);
   review(draws.effects);
-  // Monitor the covariance entries returned by draws(), one term at a time.
+  // Structured covariances can have fixed entries. Monitor their free parameters.
   for (const auto& term : model.terms) {
+    if (term.covariance.custom()) {
+      std::vector<Mat> parameters;
+      parameters.reserve(n);
+      for (const auto& row : draws.covariance)
+        parameters.push_back(row.middleCols(term.covariance_offset, term.covariance_dimension()));
+      review(parameters);
+      continue;
+    }
     const int d = term.dimension(), width = term.covariance_entries();
     std::vector<Mat> covariance(n, Mat(options.chains, width));
     parallel_for(options.cores, n, [&](int t) {

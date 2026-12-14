@@ -4,6 +4,12 @@
 
 // Shared conversions for the thin R interfaces. Numerical work stays in the core.
 namespace byom_r {
+inline uint64_t checked_seed(double seed) {
+    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.)
+        Rcpp::stop("seed must be a nonnegative exactly represented integer");
+    return uint64_t(seed);
+}
+
 byom::Mat matrix(SEXP);
 byom::Vec vector(SEXP);
 byom::DataFrame data_frame(SEXP);

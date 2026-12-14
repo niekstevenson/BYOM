@@ -1,20 +1,30 @@
 \name{coefficient_draws}
 \alias{coefficient_draws}
-\title{Complete group coefficients before observation mapping}
+\title{Extract combined coefficients for each level of a coefficient model}
 \usage{coefficient_draws(x, regenerate = NULL, seed = 20260812)}
 \arguments{
-\item{x}{Posterior or prior draws from \code{coefficient_model()}.}
-\item{regenerate}{Grouping names to regenerate conditional on each population
-draw, as in \code{draws()}. NULL retains existing effects.}
+\item{x}{Prior or posterior draws from \code{\link{coefficient_model}}.}
+\item{regenerate}{Grouping factor whose random effects should be generated
+anew for each draw. The default keeps the original effects.}
 \item{seed}{Nonnegative integer seed for regeneration.}
 }
-\description{Returns the complete coefficient vectors supplied to group
-likelihood factors: the population contribution plus the random deviation,
-before applying the observation design or links. Fixed constants are excluded.
-This is intended for provider packages that simulate observations from these
-coefficient vectors.}
-\value{An array with dimensions chain, iteration, group and coefficient.}
-\details{Unlike \code{draws(x, "individual", "coefficient")}, which returns
-random deviations, this function includes the population contribution.
-\code{draws(x, "individual", "linear")} also applies the observation design.}
-\seealso{\code{\link{coefficient_model}}, \code{\link{draws}}}
+\description{
+Returns the combined coefficients used by the likelihood before BYOM applies
+the observation design or parameter transformations. Each vector includes
+the fixed contribution for that level and its random effects. Constants are
+excluded. Simulation code can use these coefficients directly.
+}
+\value{An array ordered by chain, iteration, level and coefficient.
+For a model with \code{group = "participant"}, this is the
+\code{participant} element of \code{draws(x, "combined", "coefficient")}.
+With \code{group = NULL}, the level dimension has length one.}
+\seealso{\code{\link{draws}} for random effects alone, observation-specific
+parameters and population summaries.}
+\examples{
+dat <- expand.grid(condition = 0:1, participant = c("P12", "P13"))
+X <- design_matrix(~ condition, dat)$matrix
+cm <- coefficient_model(list(location = X), dat,
+                        group = "participant")
+cp <- sample_prior(cm, 100)
+coefficient_draws(cp)[1, 1, , ]
+}

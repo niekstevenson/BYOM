@@ -8,3 +8,7 @@ src/*.so
 src/*.dll
 src/*.dylib
 *.byom
+
+# Built function map
+inst/doc/BYOM.html
+vignettes/BYOM.html

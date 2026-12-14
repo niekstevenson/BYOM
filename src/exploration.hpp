@@ -19,7 +19,7 @@ class ReplicaExchange {
         Scorer score;
         LevelExecutor levels;
         Worker(Scorer& sc, int chains, int cores, int offset)
-            : score(sc.model, sc.evaluators, cores, offset), levels(score, chains, cores) {}
+            : score(sc, cores, offset), levels(score, chains, cores) {}
     };
     std::deque<Worker> workers;
 

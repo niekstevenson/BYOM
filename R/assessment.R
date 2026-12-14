@@ -4,6 +4,17 @@ assess <- function(x, ...) UseMethod("assess")
 
 .assessment_methods <- c("loo", "waic", "dic", "bpic_approx", "kfold", "lfo", "evidence")
 
+.cost_fields <- c("factor_rows", "observation_rows", "physical_callbacks", "logical_factor_calls",
+                  "same_factor_grouped_rows", "callback_seconds")
+
+.add_cost <- function(cost, extra = NULL) {
+  if (!is.null(extra))
+    for (name in .cost_fields) cost[[name]] <- cost[[name]] + extra[[name]]
+  cost$mean_rows_per_same_factor_call <- if (cost$logical_factor_calls) cost$factor_rows / cost$logical_factor_calls else 0
+  cost$grouped_row_fraction <- if (cost$factor_rows) cost$same_factor_grouped_rows / cost$factor_rows else 0
+  cost
+}
+
 .assessment_draws <- function(x) {
   do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance")], function(a) {
     matrix(a, prod(dim(a)[1:2]), dim(a)[3L])
@@ -136,15 +147,19 @@ assess <- function(x, ...) UseMethod("assess")
         SE = sqrt(nrow(pointwise) * apply(pointwise, 2L, stats::var)))
 }
 
+.loo_totals <- function(pointwise) {
+  estimates <- .assessment_estimates(pointwise[, c("elpd_loo", "p_loo", "looic"), drop = FALSE])
+  c(list(estimates = estimates), stats::setNames(as.list(estimates),
+    c("elpd_loo", "p_loo", "looic", "se_elpd_loo", "se_p_loo", "se_looic")))
+}
+
 .assessment_loo <- function(ll, chains, cores, index = seq_len(ncol(ll))) {
   out <- cpp_loo(ll, chains, cores)
   pointwise <- out$pointwise[index, , drop = FALSE]
-  estimates <- .assessment_estimates(pointwise[, c(1L, 3L, 4L), drop = FALSE])
-  result <- structure(c(list(estimates = estimates, pointwise = pointwise,
+  result <- structure(c(.loo_totals(pointwise), list(pointwise = pointwise,
     diagnostics = list(pareto_k = pointwise[, 5L], n_eff = out$n_eff[index], r_eff = out$r_eff[index]),
-    psis_object = NULL), stats::setNames(as.list(estimates),
-      c("elpd_loo", "p_loo", "looic", "se_elpd_loo", "se_p_loo", "se_looic"))),
-    dims = c(nrow(ll), length(index)), class = c("psis_loo", "importance_sampling_loo", "loo"))
+    psis_object = NULL)), dims = c(nrow(ll), length(index)),
+    class = c("psis_loo", "importance_sampling_loo", "loo"))
   if (nrow(ll) <= 20L)
     warning("Not enough tail samples to fit the generalized Pareto distribution.", call. = FALSE)
   else if (any(is.infinite(out$pointwise[, 5L])))
@@ -188,7 +203,7 @@ assess <- function(x, ...) UseMethod("assess")
 }
 
 .assessment_refit_settings <- function(x, options, cores) {
-  settings <- utils::modifyList(x$sampling, options)
+  settings <- utils::modifyList(x$sampling, options, keep.null = TRUE)
   if (is.null(settings$iterations)) stop("Supply refit sampling settings for a fit created without them")
   settings[c("checkpoint", "checkpoint_every", "resume", "store_predictors")] <- NULL
   settings$progress <- FALSE
@@ -244,8 +259,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     if (!is.null(bridge) || !missing(repetitions)) stop("bridge and repetitions require method = 'evidence'")
   }
   if (!is.null(model)) {
-    if (!inherits(model, "byom_model") || !identical(model$graph, x$model))
-      stop("model must be the original fitted BYOM model")
+    restore_cost <- .restore_likelihoods(x, model)
     x$likelihoods <- model$likelihoods
   }
   if (length(cores) != 1L || !is.finite(cores) || cores < 1 || cores != floor(cores) ||
@@ -264,6 +278,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
                                     log_evidence = logml, mcse_ic = 2 * mean(bridge$mcse)))
     cost <- bridge$cost
     if (cached) cost[] <- lapply(cost, function(value) 0 * value)
+    if (!is.null(model)) cost <- .add_cost(cost, restore_cost)
     return(structure(list(estimates = estimates, pointwise = data.frame(evidence = logml),
       units = data.frame(.unit = 1L, .observations = nrow(data)), observations = data,
       groups = list(seq_len(nrow(data))), target = target, score = score,
@@ -284,11 +299,9 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
       "Response-dependent histories require complete-sequence holdouts or method = 'lfo'")
   groups <- unname(split(seq_len(nrow(data)), target$key))
   packed <- .assessment_draws(x)
-  cost <- as.list(stats::setNames(rep(0, 6L), c("factor_rows", "observation_rows",
-    "physical_callbacks", "logical_factor_calls", "same_factor_grouped_rows", "callback_seconds")))
-  add_cost <- function(used) {
-    for (name in names(cost)) cost[[name]] <<- cost[[name]] + used[[name]]
-  }
+  cost <- .add_cost(as.list(stats::setNames(numeric(length(.cost_fields)), .cost_fields)))
+  add_cost <- function(used) cost <<- .add_cost(cost, used)
+  if (!is.null(model)) add_cost(restore_cost)
   refitted <- any(method %in% c("kfold", "lfo"))
   if (refitted) refit <- .assessment_refit_settings(x, refit, cores)
   integration <- list()
@@ -370,10 +383,8 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
           integration[[paste0("refit_", i)]] <- corrected[c("integration_mcse", "integration_ess")]
         }
         if (length(flagged)) {
-          for (name in c("elpd_loo", "p_loo", "looic")) {
-            values <- results$loo$pointwise[, name]
-            results$loo$estimates[name, ] <- c(sum(values), sqrt(length(values) * stats::var(values)))
-          }
+          totals <- .loo_totals(results$loo$pointwise)
+          results$loo[names(totals)] <- totals
           results$reloo <- flagged
         }
       }
@@ -448,8 +459,6 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
   }
   units <- .assessment_units(data, groups)
   if (!is.null(fold_id)) units$.fold <- fold_id
-  cost$mean_rows_per_same_factor_call <- if (cost$logical_factor_calls) cost$factor_rows / cost$logical_factor_calls else 0
-  cost$grouped_row_fraction <- if (cost$factor_rows) cost$same_factor_grouped_rows / cost$factor_rows else 0
   structure(list(estimates = do.call(rbind, estimates), pointwise = as.data.frame(pointwise),
     units = units, observations = data, groups = groups, target = target, score = score,
     results = results, integration = integration, cost = cost, fit = x,

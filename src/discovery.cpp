@@ -206,6 +206,7 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
   Vec cached(chains);
   for (int c = 0; c < chains; ++c)
     cached[c] = prior(current.row(c).transpose(), c) + out.loglik.row(c).sum();
+  const auto counters = scorer.account(label, Stage::population);
   GessTarget target = [&](const Mat &rows, const std::vector<int> &pending) {
     Vec values(rows.rows());
     for (int c = 0; c < rows.rows(); ++c)
@@ -215,7 +216,7 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
       for (int k = 0; k < rows.rows(); ++k)
         eta.row(k) = state.predictors[factors[j]].row(pending[k]) +
                      (design[j] * (rows.row(k) - current.row(pending[k])).transpose()).transpose();
-      const Vec logs = scorer.score(factors[j], eta, label, "population");
+      const Vec logs = scorer.score(factors[j], eta, counters);
       values += logs;
       for (int k = 0; k < rows.rows(); ++k) {
         out.predictors[j].row(pending[k]) = eta.row(k);

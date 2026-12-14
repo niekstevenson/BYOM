@@ -35,12 +35,51 @@ NumericVector prior_array(const byom::Mat& x, const std::vector<std::string>& na
 // [[Rcpp::export]]
 Rcpp::List cpp_prior(Rcpp::List graph, int iterations, double seed, bool effects) {
     auto model = model_value(graph);
-    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.)
-        stop("seed must be a nonnegative exactly represented integer");
-    auto state = byom::sample_prior(model, iterations, uint64_t(seed), effects);
+    const auto random_seed = byom_r::checked_seed(seed);
+    auto state = byom::sample_prior(model, iterations, random_seed, effects);
     return List::create(_["fixed"] = prior_array(state.fixed, fixed_names(model)),
                         _["effects"] = prior_array(state.effects, effects ? effect_names(model) : std::vector<std::string>{}),
                         _["covariance"] = prior_array(state.covariance, covariance_names(model)));
+}
+
+// [[Rcpp::export]]
+Rcpp::List cpp_covariance_draws(Rcpp::List graph, SEXP coordinates) {
+    const auto model = model_value(graph);
+    DrawArray draws(coordinates, model.covariance_dimension);
+    const R_xlen_t n = R_xlen_t(draws.chains) * draws.iterations;
+    List out;
+    for (const auto& term : model.terms) {
+        if (!term.covariance.custom()) continue;
+        const auto& spec = term.covariance.model;
+        List block;
+        std::vector<NumericVector> arrays;
+        int last = 0;
+        for (const auto& p : spec.parameters) {
+            last = std::max(last, p.output);
+            std::vector<int> shape{draws.chains, draws.iterations, p.rows};
+            List labels = List::create(R_NilValue, R_NilValue, R_NilValue);
+            if (p.rows == term.dimension()) labels[2] = term.coefficient_names;
+            if (p.cols > 1) { shape.push_back(p.cols); labels.push_back(R_NilValue); }
+            NumericVector values(n * p.rows * p.cols);
+            values.attr("dim") = wrap(shape);
+            values.attr("dimnames") = labels;
+            block[p.name] = values;
+            arrays.push_back(values);
+        }
+        byom::Vec x(spec.width);
+        std::vector<byom::Mat> values;
+        for (R_xlen_t i = 0; i < n; ++i) {
+            for (int j = 0; j < spec.width; ++j)
+                x[j] = draws.values[i + n * (term.covariance_offset + j)];
+            spec.evaluate(x, values, last, NA_REAL);
+            for (size_t j = 0; j < arrays.size(); ++j) {
+                const auto& y = values[spec.parameters[j].output];
+                for (int k = 0; k < y.size(); ++k) arrays[j][i + n * k] = y(k);
+            }
+        }
+        out[term.name] = block;
+    }
+    return out;
 }
 
 // [[Rcpp::export]]
@@ -49,7 +88,9 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
                SEXP coefficients = R_NilValue) {
     using byom::DrawSelection; using byom::DrawScale;
     DrawSelection selected;
-    if (selection == "individual") selected = DrawSelection::Individual;
+    if (selection == "combined") selected = DrawSelection::Combined;
+    else if (selection == "fixed") selected = DrawSelection::Fixed;
+    else if (selection == "random") selected = DrawSelection::Random;
     else if (selection == "mean") selected = DrawSelection::Mean;
     else if (selection == "variance") selected = DrawSelection::Variance;
     else if (selection == "covariance") selected = DrawSelection::Covariance;
@@ -60,12 +101,12 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     else if (scale == "linear") transformed = DrawScale::Linear;
     else if (scale == "natural") transformed = DrawScale::Natural;
     else stop("unknown draw scale");
-    const bool individual = selected == DrawSelection::Individual;
-    const bool mean = selected == DrawSelection::Mean;
+    const bool by_level = byom::uses_effects(selected);
+    const bool mean = selected == DrawSelection::Mean || selected == DrawSelection::Fixed;
     const bool matrix_result = selected == DrawSelection::Covariance || selected == DrawSelection::Correlation;
     const bool coefficient = transformed == DrawScale::Coefficient;
     auto model = model_value(graph);
-    const bool fixed_coefficients = mean || (individual && model.terms.empty());
+    const bool combined = coefficient && selected == DrawSelection::Combined;
     std::optional<std::string> rhs;
     if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
     if (coefficient && rhs) stop("a marginalization formula cannot be used on the coefficient scale");
@@ -83,7 +124,8 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     NumericVector alpha;
     IntegerVector alpha_dim;
     if (!Rf_isNull(mapping)) {
-        if (!individual || coefficient || TYPEOF(mapping) != EXTPTRSXP ||
+        if ((selected != DrawSelection::Combined && selected != DrawSelection::Fixed) ||
+            coefficient || TYPEOF(mapping) != EXTPTRSXP ||
             R_ExternalPtrTag(mapping) != Rf_install("byom_observation_mapping") ||
             !R_ExternalPtrAddr(mapping)) stop("invalid native observation mapping");
         native = static_cast<byom::ObservationMapping*>(R_ExternalPtrAddr(mapping));
@@ -110,13 +152,14 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
         observation_values.resize(model.factor_count(), model.response_count());
     }
     DrawArray beta(draws["fixed"], model.fixed_dimension);
-    DrawArray other(draws[individual ? "effects" : "covariance"],
-                    individual ? model.effect_dimension : model.covariance_dimension);
+    DrawArray other(draws[by_level ? "effects" : "covariance"],
+                    by_level ? model.effect_dimension : model.covariance_dimension);
     if (beta.chains != other.chains || beta.iterations != other.iterations)
         stop("joint draw arrays have different chain or iteration counts");
     const int C = beta.chains, N = beta.iterations;
     if (native && (alpha_dim[0] != C || alpha_dim[1] != N)) stop("mapping draws are not aligned");
-    const int count = coefficient ? (fixed_coefficients ? 1 : model.terms.size()) : plan.profiles.size();
+    const int count = !coefficient ? plan.profiles.size() :
+        combined ? query->coefficients().size() : model.terms.size();
     List output(count);
     CharacterVector names(count);
     std::vector<NumericVector> arrays;
@@ -124,13 +167,15 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
         std::vector<int> shape{C, N};
         List labels = List::create(R_NilValue, R_NilValue);
         if (coefficient) {
-            if (fixed_coefficients) {
-                shape.push_back(model.fixed_dimension); labels.push_back(wrap(fixed_names(model)));
-                names[b] = individual ? "individual" : "mean";
+            if (combined) {
+                const auto& layout = query->coefficients()[b];
+                names[b] = layout.name;
+                shape.push_back(layout.levels.size()); labels.push_back(wrap(layout.levels));
+                shape.push_back(layout.columns.size()); labels.push_back(wrap(layout.columns));
             } else {
                 const auto& term = model.terms[b];
                 names[b] = term.name;
-                if (individual) {
+                if (by_level) {
                     shape.push_back(term.levels()); labels.push_back(wrap(term.level_names));
                 }
                 shape.push_back(term.dimension()); labels.push_back(wrap(term.coefficient_names));
@@ -188,6 +233,6 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
         }
     }
     output.attr("names") = names;
-    if ((coefficient && fixed_coefficients) || (!coefficient && !rhs && (individual || mean))) return output[0];
+    if (!coefficient && !rhs && (by_level || mean)) return output[0];
     return output;
 }

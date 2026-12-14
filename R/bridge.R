@@ -1,3 +1,29 @@
+# A graph identifies the design and priors. The provider can also hold data
+# and likelihood settings (e.g. known residual scales) outside the graph.
+.likelihood_probe <- function(a) {
+  n <- dim(a)[2L]
+  part <- a[, c(1L, n), , drop = FALSE]
+  matrix(part, 2L * dim(a)[1L], dim(a)[3L])
+}
+
+.restore_likelihoods <- function(x, model) {
+  if (!inherits(model, "byom_model") || !identical(model$graph, x$model) ||
+      (length(x$likelihoods) && !identical(lapply(model$likelihoods, `[[`, "observations"),
+                                          lapply(x$likelihoods, `[[`, "observations"))))
+    stop("Supply the fitted model with its original observations")
+  x$likelihoods <- model$likelihoods
+  rows <- do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance")], .likelihood_probe))
+  plans <- lapply(seq_along(x$model$factors), function(i)
+    list(parts = list(list(factor = i, full = TRUE, columns = integer(), weights = numeric())),
+         levels = matrix(integer(), 0L, 2L)))
+  probe <- .assessment_call(x, rows, plans, rows, 2L, 0, 1L)
+  cached <- .likelihood_probe(x$draws$log_likelihood)
+  if (any(!is.finite(probe$log_likelihood)) ||
+      any(abs(probe$log_likelihood - cached) > 1e-8 * (1 + abs(cached))))
+    stop("The supplied likelihood disagrees with the saved fit")
+  probe$cost
+}
+
 #' Warp-III bridge estimate of the marginal likelihood
 #'
 #' Uses complete joint posterior draws and the original likelihood. Each chain's
@@ -21,16 +47,17 @@ bridge_sampling <- function(x, ...) UseMethod("bridge_sampling")
 #' @export
 bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
                             model = NULL) {
-  providers <- x$likelihoods
   if (!is.null(model)) {
-    if (!inherits(model, "byom_model") || !identical(model$graph, x$model))
-      stop("model must be the original fitted BYOM model")
-    providers <- model$likelihoods
+    cost <- .restore_likelihoods(x, model)
+    x$likelihoods <- model$likelihoods
   }
+  providers <- x$likelihoods
   if (!length(providers)) stop("Supply the original model to provide its likelihoods")
   out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), x$draws,
                     cores, repetitions, seed)
+  if (!is.null(model)) out$cost <- .add_cost(out$cost, cost)
   out$model <- x$model
+  out$likelihood_probe <- .likelihood_probe(x$draws$log_likelihood)
   out$observations <- lapply(providers, `[[`, "observations")
   if (any(!out$converged)) warning("Bridge equation did not converge; inspect overlap and effective draws")
   structure(out, class = "byom_bridge")
@@ -39,8 +66,9 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
 .bridge_check <- function(bridge, x) {
   if (!inherits(bridge, "byom_bridge") || !inherits(x, "byom_fit") ||
       !identical(bridge$model, x$model) ||
+      !identical(bridge$likelihood_probe, .likelihood_probe(x$draws$log_likelihood)) ||
       !identical(bridge$observations, lapply(x$likelihoods, `[[`, "observations")))
-    stop("bridge must be a bridge_sampling() result for the same model and observations")
+    stop("bridge must be a bridge_sampling() result for this fit")
   bridge
 }
 

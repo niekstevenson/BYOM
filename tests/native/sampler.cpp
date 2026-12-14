@@ -156,39 +156,39 @@ void transition_and_cost() {
         }
     };
     scorer.changed(0, state.predictors[0], state.predictors[0], state.loglik.col(0), "cache",
-                   "probe");
+                   Stage::production);
     require(scorer.cost.factor_rows == before, "identical endpoint charged likelihood rows");
     require(observed == 0, "identical endpoint reached proposal observer");
     auto callbacks_before = scorer.cost.physical_callbacks;
     Vec updated =
-        scorer.changed(0, state.predictors[0], proposed, state.loglik.col(0), "cache", "probe");
+        scorer.changed(0, state.predictors[0], proposed, state.loglik.col(0), "cache", Stage::production);
     require(observed == 1 && scorer.cost.factor_rows == before + 2 &&
                 scorer.cost.physical_callbacks == callbacks_before + 1,
             "partial proposal did not batch exactly its changed rows");
     require(exact(updated, expected), "partial proposal lost cached or updated likelihoods");
     scorer.observer = {};
     Guide guide = fit_quadratic(scorer, state, 2);
-    fixed_update(m, scorer, state, rngs, 0, .5, FixedGuide(m.fixed[0], guide), "probe");
+    fixed_update(m, scorer, state, rngs, 0, .5, FixedGuide(m.fixed[0], guide), Stage::production);
     check_cache(m, state);
     for (int term = 0; term < 2; ++term) {
         auto mh = collapsed_update(m, scorer, state, rngs, term, Vec::Constant(2, .5), {0, 0},
-                                   guide, guide, "probe");
+                                   guide, guide, Stage::production);
         check_cache(m, state);
         auto slice = collapsed_update(m, scorer, state, rngs, term, Vec::Constant(2, .5), {1, 2},
-                                      guide, guide, "probe");
+                                      guide, guide, Stage::production);
         require((slice.accepted.array() == 1).all(), "slice endpoint was not accepted");
         check_cache(m, state);
         const int d = m.terms[term].dimension();
         scalar_transport(m, scorer, state, rngs, term, guide, transport_geometry(m, term, guide),
-                         Vec::Constant(d, 1. / d), "probe");
+                         Vec::Constant(d, 1. / d), Stage::production);
         check_cache(m, state);
         hamiltonian_transport(m, scorer, state, rngs, term, guide,
-                              transport_geometry(m, term, guide), .05, "probe");
+                              transport_geometry(m, term, guide), .05, Stage::production);
         check_cache(m, state);
         const auto geometry = transport_geometry(m, term, guide);
         const int D = geometry.columns.size() + m.terms[term].covariance_dimension();
         coordinate_transport(m, scorer, state, rngs, term, guide, geometry,
-                             Mat::Identity(D, D), Vec::Constant(D, .3), "probe");
+                             Mat::Identity(D, D), Vec::Constant(D, .3), Stage::production);
         check_cache(m, state);
     }
     require(paid == scorer.cost.factor_rows, "likelihood rows not completely counted");
@@ -218,7 +218,7 @@ void parallel_panel() {
     State state;
     state.fixed = Mat::Zero(4, m.fixed_dimension);
     state.predictors.assign(4, Mat::Zero(4, 2));
-    state.loglik = scorer.panel(state.predictors, "initial", "probe");
+    state.loglik = scorer.panel(state.predictors, "initial", Stage::production);
     auto proposed = state.predictors;
     proposed[0](1, 0) = .2;
     proposed[1].setConstant(.1);
@@ -230,7 +230,7 @@ void parallel_panel() {
     };
     auto before = scorer.cost;
     Mat actual = scorer.changed_panel({3, 0, 2, 1}, state,
-        {proposed[3], proposed[0], proposed[2], proposed[1]}, {1, 3}, "parallel", "probe");
+        {proposed[3], proposed[0], proposed[2], proposed[1]}, {1, 3}, "parallel", Stage::production);
     require(observed == std::vector<int>({3, 0, 1}), "parallel observer order changed");
     require(paid == 4 && scorer.cost.factor_rows - before.factor_rows == 4 &&
             scorer.cost.physical_callbacks - before.physical_callbacks == 3,
@@ -247,7 +247,7 @@ void parallel_panel() {
     before = scorer.cost;
     bool caught = false;
     try {
-        scorer.changed_panel({0, 1, 2, 3}, state, proposed, {1, 3}, "failure", "probe");
+        scorer.changed_panel({0, 1, 2, 3}, state, proposed, {1, 3}, "failure", Stage::production);
     } catch (const std::runtime_error& error) {
         caught = std::string(error.what()) == "injected native failure";
     }
@@ -304,13 +304,13 @@ void checkpoint_continuation(bool crossed) {
     std::filesystem::remove(path);
     o.checkpoint = path.string();
     o.iterations = 25;  // A shorter initial request must learn the same frozen kernel.
-    for (const std::string stage : {"construction", "warmup", "adaptation", "production"}) {
+    for (Stage stage : {Stage::construction, Stage::warmup, Stage::adaptation, Stage::production}) {
         Scorer scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
         bool interrupted = false;
         try {
-            sample_mcmc(m, scorer, o, [&](const std::string &current, int sweep) {
-                const int stop = stage == "construction" ? 1 :
-                    stage == "warmup" ? 65 : stage == "adaptation" ? 40 : 20;
+            sample_mcmc(m, scorer, o, [&](Stage current, int sweep) {
+                const int stop = stage == Stage::construction ? 1 :
+                    stage == Stage::warmup ? 65 : stage == Stage::adaptation ? 40 : 20;
                 if (current == stage && sweep == stop)
                     throw std::runtime_error("test interruption");
             });
@@ -321,7 +321,7 @@ void checkpoint_continuation(bool crossed) {
         }
         require(interrupted, "checkpoint interruption not reached");
         o.resume = true;
-        o.cores = stage == "construction" ? 2 : 8;
+        o.cores = stage == Stage::construction ? 2 : 8;
     }
     o.iterations = baseline.draws.fixed.size();
     Scorer resumed_scorer(m, {{gaussian_likelihood, {}, gaussian_worker}});
@@ -400,8 +400,8 @@ void failed_transition_checkpoint() {
     };
     Scorer scorer(m, {{evaluate, {}, [&](int f, const Mat& rows, int) { return evaluate(f, rows); }}});
     try {
-        sample_mcmc(m, scorer, o, [&](const std::string &stage, int sweep) {
-            if (stage == "warmup" && sweep == 1) {
+        sample_mcmc(m, scorer, o, [&](Stage stage, int sweep) {
+            if (stage == Stage::warmup && sweep == 1) {
                 std::ifstream file(path, std::ios::binary);
                 std::ostringstream bytes;
                 bytes << file.rdbuf();

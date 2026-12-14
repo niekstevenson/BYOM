@@ -11,6 +11,6 @@ inline bool direction_trial_on(int elapsed) {
 void prepare_direction(const Model &, DirectionalMove &);
 void learn_direction(const Model &, Scorer &, SamplerRun &);
 void directional_update(const Model &, Scorer &, State &, std::vector<RNG> &, const DirectionalMove &,
-                        int index, const std::string &stage);
+                        int index, Stage stage);
 void score_direction(const Model &, SamplerRun &, double rows, int cores);
 } // namespace byom

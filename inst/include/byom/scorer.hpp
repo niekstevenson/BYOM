@@ -1,29 +1,61 @@
 #pragma once
 #include "model.hpp"
 #include <array>
+#include <memory>
 
 namespace byom {
+enum class Stage {
+    initialization, population, construction, warmup, adaptation, production, resume,
+    axis_calibration, direction_calibration, hmc_review, trajectory_calibration,
+    hmc_calibration, mode_discovery, tempering_calibration, count
+};
+const std::string& stage_name(Stage);
+
 class Scorer {
 public:
     const Model& model;
-    std::vector<Likelihood> evaluators;
+    struct Plan {
+        std::vector<Likelihood> evaluators;
+        std::vector<std::vector<int>> order;
+        int max_levels = 0;
+        bool native;
+        Plan(const Model&, std::vector<Likelihood>);
+    };
+    std::shared_ptr<const Plan> plan;
     Cost cost;
-    CostMap factor_cost, stage_cost, kernel_cost, evaluator_cost;
+    CostMap kernel_cost;
+    Cost& stage_cost(Stage stage) { return stages_[static_cast<size_t>(stage)]; }
+    void restore_stages(const CostMap&);
+    CostMap report_stages() const;
+    struct Account { Cost& kernel; Cost& stage; };
+    Account account(const std::string& kernel, Stage stage) {
+        return {kernel_cost[kernel], stage_cost(stage)};
+    }
+    uint64_t factor_rows(int f) const { return factors_[f].factor_rows; }
+    void restore_factors(const CostMap&);
+    void report_factors(CostMap& factors, CostMap& evaluators) const;
     ProposalObserver observer;
     std::array<int, 3> proposal_order{}; // kernel, level, slice round
     Scorer(const Model& m,std::vector<Likelihood> callbacks, int cores=1, int worker_offset=-1);
+    Scorer(const Scorer& parent, int cores, int worker_offset = -1);
     void prepare(int cores, int workers = 0);
     int worker_offset() const { return worker_offset_; }
     void collect(Scorer& other);
-    Vec score(int factor,const Mat& rows,const std::string& kernel,const std::string& stage);
+    Vec score(int factor, const Mat& rows, Account);
+    Vec score(int factor, const Mat& rows, const std::string& kernel, Stage stage) {
+        return score(factor, rows, account(kernel, stage));
+    }
+    Vec changed(int factor, const Mat& old_rows, const Mat& new_rows, const Vec& old_logs, Account);
     Vec changed(int factor,const Mat& old_rows,const Mat& new_rows,const Vec& old_logs,
-                const std::string& kernel,const std::string& stage);
+                const std::string& kernel,Stage stage) {
+        return changed(factor, old_rows, new_rows, old_logs, account(kernel, stage));
+    }
     Mat changed_panel(const std::vector<int>& factors,const State& state,
                       const std::vector<Mat>& proposed,const std::vector<int>& chains,
-                      const std::string& kernel,const std::string& stage);
-    Mat panel(const std::vector<Mat>& predictors,const std::string& kernel,const std::string& stage);
+                      const std::string& kernel,Stage stage);
+    Mat panel(const std::vector<Mat>& predictors,const std::string& kernel,Stage stage);
     Mat initial_panel(const std::vector<Mat>& predictors,const std::string& kernel,
-                      const std::string& stage);
+                      Stage stage);
 private:
     struct PanelScratch {
         std::vector<std::vector<int>> selected;
@@ -33,9 +65,11 @@ private:
         std::vector<int> native;
     } panel_;
     Mat input_;
+    std::array<Cost, static_cast<size_t>(Stage::count)> stages_{};
+    std::vector<Cost> factors_;
+    std::vector<int> touched_;
     int cores_ = 1, worker_offset_ = -1;
     const Mat& likelihood_rows(int factor, const Mat& rows, Mat& input) const;
-    void charge(int factor, const Cost& used, const std::string& kernel,
-                const std::string& stage);
+    void charge(int factor, const Cost& used, Account);
 };
 }

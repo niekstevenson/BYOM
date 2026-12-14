@@ -18,7 +18,7 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
     LocalHMCTuning result;
     if (count < 2)
         return result;
-    const int C = history.front().fixed.rows(), N = C * count;
+    const int C = history.front()->fixed.rows(), N = C * count;
     for (int term = 0; term < int(m.terms.size()); ++term) {
         const auto& t = m.terms[term];
         const int d = t.dimension();
@@ -27,8 +27,7 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
         std::vector<Mat> prior(N);
         Mat regularizer = Mat::Zero(d, d);
         for (int i = 0; i < N; ++i) {
-            const Mat L = t.covariance.factor(history[i / C]
-                                                .covariance.row(i % C)
+            const Mat L = t.covariance.factor(history[i / C]->covariance.row(i % C)
                                                 .segment(t.covariance_offset, t.covariance_dimension())
                                                 .transpose());
             prior[i] = precision(L);
@@ -38,8 +37,8 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
             Mat x(N, d), score(N, d);
             auto& q = ref.levels[g];
             for (int i = 0; i < count; ++i) {
-                const auto u = history[i].effects.middleCols(t.effect_offset + g * d, d);
-                const Mat offset = population_offset(m, history[i].fixed, term, g);
+                const auto u = history[i]->effects.middleCols(t.effect_offset + g * d, d);
+                const Mat offset = population_offset(m, history[i]->fixed, term, g);
                 x.middleRows(i * C, C) = u + offset;
                 for (int c = 0; c < C; ++c) {
                     score.row(i * C + c).noalias() = u.row(c) * prior[i * C + c];
@@ -76,10 +75,11 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
 
 void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs, int term, int g,
                      const LocalHMCTerm& ref, const std::vector<Mat>& prior, KernelStats& stats,
-                     const std::string& stage, Mat* expected_jump) {
+                     Stage stage, Mat* expected_jump) {
     const auto& t = m.terms[term];
     const int C = state.chains(), d = t.dimension();
     const auto& q = ref.levels[g];
+    const auto counters = scorer.account("local HMC", stage);
     auto effects = state.effects.middleCols(t.effect_offset + g * d, d);
     const Mat offset = population_offset(m, state.fixed, term, g);
     for (const auto& block : t.local_blocks) {
@@ -145,7 +145,7 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
         for (int j = 0; j < int(factors.size()); ++j) {
             const int f = factors[j];
             predictors.push_back(state.predictors[f] + deltas * design[f].transpose());
-            logs.col(j) = scorer.score(f, predictors.back(), "local HMC", stage);
+            logs.col(j) = scorer.score(f, predictors.back(), counters);
             ratio += state.beta * (logs.col(j) - state.loglik.col(f));
         }
         if (expected_jump) {
@@ -177,7 +177,7 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
 }
 
 void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, LevelExecutor& levels,
-                     const LocalHMCTuning& guide, int cores, const std::string& stage,
+                     const LocalHMCTuning& guide, int cores, Stage stage,
                      std::vector<KernelStats>& stats, int steps, PosteriorMeans* sums) {
     for (int j = 0; j < steps; ++j) {
         for (size_t t = 0; t < m.terms.size(); ++t) {
@@ -197,7 +197,8 @@ void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, Level
 }
 
 namespace {
-Mat individuals(const Model& m, const TransportState& state) {
+template<class T>
+Mat individuals(const Model& m, const T& state) {
     Mat x = state.effects;
     for (const auto& a : m.associations) {
         const auto& term = m.terms[a.term];
@@ -209,7 +210,8 @@ Mat individuals(const Model& m, const TransportState& state) {
     }
     return x;
 }
-Mat local_hmc_features(const Model& m, const TransportState& state) {
+template<class T>
+Mat local_hmc_features(const Model& m, const T& state) {
     const int C = state.fixed.rows();
     int width = 0;
     for (const auto &term : m.terms) width += term.covariance_entries();
@@ -241,12 +243,12 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
     const auto& history = bank.states;
     const int n = history.size(), early = n / 2, late = 3 * n / 4;
     const auto old = fit_local_hmc(m, bank, early, cores), current = fit_local_hmc(m, bank, late, cores);
-    const int C = history.front().fixed.rows();
-    Scorer pilot(m, scorer.evaluators, cores);
+    const int C = history.front()->fixed.rows();
+    Scorer pilot(scorer, cores);
     LevelExecutor levels(pilot, C, cores);
     Vec mean = Vec::Zero(m.effect_dimension), squares = mean;
     for (int i = 0; i < late; ++i) {
-        const Mat x = individuals(m, history[i]);
+        const Mat x = individuals(m, *history[i]);
         const Vec block_mean = x.colwise().mean(), delta = block_mean - mean;
         squares += (x.rowwise() - block_mean.transpose()).colwise().squaredNorm().transpose() +
                    (double(C) * i / (i + 1)) * delta.cwiseProduct(delta);
@@ -256,7 +258,7 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
     Vec gain(4);
     for (int k = 0; k < gain.size(); ++k) {
         const int i = late + (2 * k + 1) * (n - late) / (2 * gain.size());
-        const auto& h = history[i];
+        const auto& h = *history[i];
         State start;
         start.fixed = h.fixed;
         start.effects = h.effects;
@@ -267,7 +269,7 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
             State s = start;
             auto rng = make_rngs(k + 1, C);
             for (int t = 0; t < int(m.terms.size()); ++t)
-                levels.local_hmc(s, rng, t, q.charts[t], "local HMC review");
+                levels.local_hmc(s, rng, t, q.charts[t], Stage::hmc_review);
             return .5 *
                    ((s.effects - h.effects).array().square().rowwise() / scale.transpose().array()).mean();
         };
@@ -285,7 +287,7 @@ namespace {
 void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& bank, LocalHMCTuning& tuning,
                      uint64_t seed, int cores) {
     constexpr int choices = 5, repeats = 4;
-    const int epochs = std::min<int>(8, bank.states.size()), C = bank.states.front().fixed.rows();
+    const int epochs = std::min<int>(8, bank.states.size()), C = bank.states.front()->fixed.rows();
     const int contexts = epochs * C;
     std::array<Mat, choices> rates;
     for (auto& r : rates)
@@ -298,7 +300,7 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
             }
         for (int j = 0; j < epochs; ++j) {
             const int index = (2LL * j + 1) * bank.states.size() / (2 * epochs);
-            const auto& h = bank.states[index];
+            const auto& h = *bank.states[index];
             State start;
             start.fixed = h.fixed;
             start.effects = h.effects;
@@ -312,7 +314,7 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
                     const auto& term = m.terms[t];
                     const int off = term.effect_offset, width = term.dimension() * term.levels();
                     Mat jump = Mat::Zero(C, width);
-                    levels.local_hmc(state, rng, t, tuning.charts[t], "trajectory calibration", &jump);
+                    levels.local_hmc(state, rng, t, tuning.charts[t], Stage::trajectory_calibration, &jump);
                     rates[k].block(j * C, off, C, width) += jump / repeats;
                 }
             }
@@ -361,43 +363,43 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
     if (n < 2 || bank.size() < 2)
         return;
     run.local_hmc = fit_local_hmc(m, run.training, bank.size(), o.cores);
-    Scorer pilot(m, sc.evaluators, o.cores);
+    Scorer pilot(sc, o.cores);
     LevelExecutor levels(pilot, C, o.cores);
     learn_durations(m, levels, run.training, run.local_hmc, o.seed ^ 0x94d049bb133111ebULL, o.cores);
     State a = run.state, b = a;
     auto r1 = make_rngs(o.seed ^ 0xb34599c7ULL, C), r2 = r1;
     std::vector<KernelStats> stats(m.terms.size());
-    std::vector<Mat> stock{local_hmc_features(m, TransportState(a))}, local_hmc{stock[0]};
+    std::vector<Mat> stock{local_hmc_features(m, a)}, local_hmc{stock[0]};
     for (int i = 0; i < n; ++i) {
         regular_sweep(pilot, a, r1, levels, i);
-        stock.push_back(local_hmc_features(m, TransportState(a)));
+        stock.push_back(local_hmc_features(m, a));
     }
-    const double regular = pilot.stage_cost.at("production").factor_rows / double(n);
+    const double regular = pilot.stage_cost(Stage::production).factor_rows / double(n);
     MapTraining pilot_states;
     int pilot_sweep = 0;
     auto step = [&] {
-        local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, "local HMC calibration", stats);
-        pilot_states.record(b, ++pilot_sweep, int(bank.size()));
+        local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, Stage::hmc_calibration, stats);
+        pilot_states.append(b, ++pilot_sweep, int(bank.size()));
     };
     step();
-    const double unit = pilot.stage_cost.at("local HMC calibration").factor_rows;
+    const double unit = pilot.stage_cost(Stage::hmc_calibration).factor_rows;
     // Compare complete transitions that spend about the same number of likelihood rows.
     run.local_hmc.steps = std::max(1L, std::lround(regular / unit));
     for (int i = 0; i < n; ++i) {
         for (int j = (i == 0); j < run.local_hmc.steps; ++j)
             step();
-        local_hmc.push_back(local_hmc_features(m, TransportState(b)));
+        local_hmc.push_back(local_hmc_features(m, b));
     }
     const double alternative = unit * run.local_hmc.steps;
-    pilot.stage_cost["local HMC calibration"] += pilot.stage_cost.at("production");
-    pilot.stage_cost.erase("production");
+    pilot.stage_cost(Stage::hmc_calibration) += pilot.stage_cost(Stage::production);
+    pilot.stage_cost(Stage::production) = {};
     sc.collect(pilot);
     const int width = stock.front().cols();
     const int covariance_width = width - m.fixed_dimension - m.effect_dimension;
     Vec mean = Vec::Zero(width), scale = mean;
     int count = 0;
     for (const auto& h : bank) {
-        const Mat x = local_hmc_features(m, h);
+        const Mat x = local_hmc_features(m, *h);
         const Vec block = x.colwise().mean(), delta = block - mean;
         scale += (x.rowwise() - block.transpose()).colwise().squaredNorm().transpose() +
                  (double(C) * count / (count + 1)) * delta.cwiseProduct(delta);

@@ -27,6 +27,10 @@ struct CoefficientConstants {
     std::vector<std::string> names;
     Vec values;
 };
+struct Observed {
+    std::vector<std::string> names;
+    Mat values;
+};
 struct CoefficientModels {
     Model sampling, reporting;
     // Maps original observation rows to grouping levels.
@@ -39,7 +43,8 @@ CoefficientModels compile_coefficient_model(
     const CoefficientConstants &constants = {},
     const std::vector<std::pair<std::string, std::vector<std::string>>> &covariance_blocks = {},
     const std::vector<int> &observation_count = {}, const std::string &target_id = "",
-    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks = {});
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks = {},
+    const Observed &observed = {});
 
 // Compile the same named observation mapping used by the reporting graph.
 MappingPlan coefficient_mapping(const std::vector<std::string> &coefficients,

@@ -5,18 +5,15 @@ discarded warmup and adaptation, with those counts as upper bounds.
 Retained sampling uses frozen guides, maps,
 step sizes and coordinate probabilities. Local updates try independent mixture
 proposals with full-block mapped slice as fallback.
-All learning uses the compiled graph, paid likelihood values and trajectories.
-There are no benchmark labels, likelihood derivatives or dense covariances
-across participants.
+Learning uses the graph, likelihood values and chain trajectories.
+Each level has its own local approximation.
 
-Models without random effects use the same construction and learning phases.
-Warmup uses guided fixed-block Metropolis updates. The saved coefficient draws
-then fit the existing triangular shear, power warp and robust Student reference.
-The map follows the same refit schedule as random blocks. Each fixed block
-uses generalized elliptical slice sampling in mapped coordinates, with the true
-likelihood, Gaussian coefficient prior and inverse-map Jacobian in its residual.
-No population covariance or hierarchy updates are needed. Native chains use the
-same parallel executor as hierarchical fits.
+For models with only fixed effects, warmup uses guided Metropolis updates
+for each block. The coefficient draws train the triangular shear, power
+transformation and Student reference on the same schedule used for random
+effects. Generalized elliptical slice sampling then updates each block in
+mapped coordinates. Its residual includes the likelihood, Gaussian
+coefficient prior and inverse-map Jacobian.
 
 ## Factor geometry
 
@@ -39,15 +36,15 @@ observations as prospective evidence. The first window can promote an existing
 chart, but cannot install a regression.
 
 Candidates are scored with `1 - exp(-abs(actual - predicted))` on likelihood
-differences. Bayesian-bootstrap weights select a chart. No fixed improvement
-threshold permanently excludes a candidate. GCV and bootstrap selection are
-heuristics on dependent observations, not calibrated evidence of improved ESS.
+differences. Bayesian-bootstrap weights select a chart. Candidates remain
+eligible at each review. GCV and bootstrap scores are heuristics based on
+dependent observations. Evaluate ESS separately on retained draws.
 
 A separate archive preserves visited geometry. Pair midpoints and unoriented
 directions use fixed first-window median/MAD scales and bounded arctangent
 coordinates. Greedy max-min compression retains up to 256 coverage witnesses;
 its largest distance matrix is 512 by 512 per factor at a learning update.
-Duplicates retain the older witness. The archive is not a posterior sample.
+Duplicate points count once. The archive is used for proposal training.
 
 Promoting an existing chart preserves the bank. Installing a regression selects
 companion charts by their combined prediction coverage on the archive. The bank
@@ -56,8 +53,8 @@ incident factor charts by common component index, not their Cartesian product.
 Guide replacement clears the affected geometry caches.
 The final learning window can select an existing shadow but does not fit another.
 
-This passive guide learning buys **no additional likelihood evaluations**.
-The separate independence guide described below uses paid finite differences.
+Guide learning reuses likelihood values from proposals. The independence
+guide below uses additional likelihood evaluations for finite differences.
 Initial probes and all proposals are charged as usual. Finite memory
 can forget rare regions; visited coverage cannot establish unseen-mode coverage
 or containment of future kernels.
@@ -74,13 +71,13 @@ The batched transition draws eight independent candidates from a Student-t
 mixture and resamples them together with the incumbent using exact target/proposal
 weights. The mixture includes its component determinants. Conditional on the
 other levels and the Huang–Wand auxiliaries, its distribution is independent of
-the incumbent. Each random term learns how often to integrate covariance out.
+the incumbent. Each random-effects term learns how often to integrate covariance out.
 Intervening sweeps condition on covariance and can update levels in parallel.
 Both restore covariance before transport.
 
 Only factors touched by selected independence updates receive fresh quadratic
 charts at window boundaries. These charts belong to a separate guide; the
-passively validated guide still serves ordinary Metropolis, slice and global
+passively validated guide serves ordinary Metropolis, slice and global
 transport. Shared-factor refresh costs are divided among the selecting levels
 and included in their next-window rewards. All evaluations enter total cost once.
 The final warmup boundary does not refresh independence charts because later
@@ -101,7 +98,7 @@ Each chain has its own log reward. Their average is **one observation per
 window**, and uncertainty comes from variation between window averages.
 Shared conditions are not counted as independent chain replicates.
 
-Within each random term, an empirical-Bayes inverse-chi-square model pools
+Within each random-effects term, an empirical-Bayes inverse-chi-square model pools
 within-method residual variances across levels and methods. Mean differences
 do not enter the variance fit. Residual marginal likelihood learns pooling
 strength and scale, including the common-variance boundary. With insufficient
@@ -118,21 +115,18 @@ Student-t draws of latent current means first select a slice dimension. A fresh
 draw then compares that dimension against Metropolis and batched independence.
 This prevents the number of slice dimensions from giving slice more chances to
 win. Inverse-window-count exploration assigns equal mass to the three families,
-then divides slice's mass among dimensions. This learns slice dimension and usage
-without equating eventual slice acceptance with efficiency. No method is
-permanently rejected. Historical `scores` and filtered `current_scores` are
-computed from the same saved window observations; no duplicate running-moment
-state is stored.
+then divides slice's mass among dimensions. Every method remains eligible in later windows.
+Historical `scores` and filtered `current_scores` use the same window data.
 
-This reward is a movement proxy, **not posterior ESS**. It can miss variance
-allocation between crossed terms and cannot perfectly attribute whole-window
-movement to one local method. Adjacent windows are dependent and hyperparameters
-are plug-in estimates. Winner frequencies are not probabilities of optimal ESS;
-retained effect and covariance diagnostics remain essential.
+The reward measures movement during a window. It can miss slow changes
+in how variation is divided between crossed terms. Several updates affect
+each window, so the contribution of one local method is uncertain.
+Adjacent windows are dependent and the hyperparameters are plug-in estimates.
+Assess posterior ESS separately for effects and covariance parameters.
 
 ## Local maps
 
-`src/local_transport.cpp` fits one map per random level and likelihood block
+`src/local_transport.cpp` fits one map per level and likelihood block
 from discarded coefficient states. Each state stores fixed coefficients,
 random coefficients and covariance coordinates; required predictor rows are
 reconstructed during fitting. Triangular polynomial shifts remove fitted linear
@@ -190,7 +184,7 @@ not update fitted coefficients, powers or mixture weights.
 ## Schedule
 
 Warmup readiness is checked at window boundaries after 128 sweeps. It uses
-up to 512 recent states and covers fixed effects, individual deviations and
+up to 512 recent states and covers fixed effects, random effects and
 every covariance coordinate. Two consecutive windows with maximum rank-normalized
 split Rhat below 1.2 and minimum bulk ESS of at least `2 * (d + 1)` qualify,
 where `d` is the largest fixed-block or local-update dimension.
@@ -206,9 +200,9 @@ The first window spans 64 sweeps. After `j` completed windows, its length is
 has its own seeded random stream, independent of mechanism selection, and sets
 the discarded learning windows. During warmup, local scales use pooled acceptance
 after each sweep. Population transport geometry and coordinate steps are updated
-only at window boundaries, using a robust fit to paid population draws and
+only at window boundaries, using a robust fit to population draws and
 pooled coordinate acceptance. During adaptation, native chains execute each window independently,
-then join to replay paid proposal pairs and pool its observations. Map refits can
+then join to replay evaluated proposals and pool its observations. Map refits can
 split a window without resetting its partial sums. Candidate and factor parallelism
 within each chain uses the same pool, capped at `cores`.
 
@@ -255,7 +249,7 @@ leave fitted coefficients unchanged receive no movement credit.
 
 During training, one pass visits every coordinate in the scan. The allocation
 prices a retained scan at twice that cost because it uses two passes.
-For each random term, accepted joint displacement and the net displacement of
+For each random-effects term, accepted joint displacement and the net displacement of
 an ordinary sweep have separate squared-movement rates per likelihood row.
 The ordinary sweep excludes all supplementary coordinate moves, including their
 costs. Window averaging uses the same decreasing gain as fixed-proposal allocation.
@@ -272,12 +266,11 @@ sweep. Frequency starts at one eighth and approaches the window target without
 an exclusion threshold. Step sizes and frequencies freeze before sampling.
 Allocation and disagreement measurements stop at that boundary.
 
-When the compiled design has likelihood-invariant shifts between random terms,
-each sweep adds eight existing structural/covariance Gibbs scans before global
+When the compiled design has likelihood-invariant shifts between random-effects terms,
+each sweep adds eight structural and covariance Gibbs scans before global
 transport. These redistribute variation between the coupled terms without
-likelihood evaluations. Nested models without these shifts keep the original
-schedule. Covariance has already been restored after all collapsed updates before
-these scans begin.
+likelihood evaluations. These scans follow the covariance draw at the end
+of a collapsed update.
 
 Before retention, the last window is finalized, scalar-coordinate probabilities
 are fixed, proposal observation stops, and fitting history is released, including
@@ -294,7 +287,7 @@ recursively would add another controller without current supporting evidence.
 
 ## Local Hamiltonian proposals
 
-For an individual coefficient vector $a=m+u$, write $g=\Sigma^{-1}u$.
+For a combined coefficient vector $a=m+u$, write $g=\Sigma^{-1}u$.
 Under the joint posterior, integration by parts gives
 $E[\nabla\log L]=E[g]$ and
 $\operatorname{Cov}(\nabla\log L,a)=\operatorname{Cov}(g,a)-I$
@@ -313,11 +306,11 @@ Centered population means and covariances then use antithetic Gaussian and
 Bartlett updates. Ordinary sweeps retain opportunities to move every block.
 
 Discarded states and common random numbers compare five dyadic trajectory
-lengths separately for each random level. Each squared proposal displacement is
+lengths separately for each level. Each squared proposal displacement is
 weighted by its Metropolis acceptance probability. The mixture weights maximize
 average log movement across coordinates and pilot contexts, with one uniform
 pseudo-observation. Two short discarded trajectories then compare ordinary and
-Hamiltonian sweeps on changes in population means, covariances and individual
+Hamiltonian sweeps on changes in population means, covariances and combined
 coefficients at several lags, at approximately equal likelihood cost. If the
 Hamiltonian move is selected, its discarded pilot states and cached likelihoods
 join the original training data for one final force fit. This needs no further
@@ -360,14 +353,11 @@ Warmup reward history storage is linear in levels times completed warmup windows
 Extending a retained run continues the same frozen transition and RNG streams.
 Resume cache checks are charged separately.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for measured results and the frozen experiment
-records, including the primary-source reviews that motivated the controller.
-
 ## Collapsed and conditional sweeps
 
-Each random term starts with an equal allocation. During discarded phases,
+Each random-effects term starts with an equal allocation. During discarded phases,
 measure each local sweep's changes in fitted coefficient locations, empirical
-means and covariances across levels, and individual coefficients. Individual
+means and covariances across levels, and coefficients for each level. The
 squared changes are averaged across levels separately for each coefficient.
 Measurements bracket only that term's local sweep. Covariance draws and later
 population transports receive no credit for these changes.

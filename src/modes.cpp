@@ -62,10 +62,11 @@ struct Target {
         Mat delta = z * root.transpose();
         delta.rowwise() += (a.mean - a.x).transpose();
         Vec ll = Vec::Zero(z.rows());
+        const auto counters = sc.account(kernel, Stage::mode_discovery);
         for (int f : site.factors) {
             Mat rows = delta * site.design[f].transpose();
             rows.rowwise() += eta[f].row(c);
-            ll += sc.score(f, rows, kernel, "mode discovery");
+            ll += sc.score(f, rows, counters);
         }
         return ll;
     }
@@ -94,12 +95,23 @@ void screen(const Target& target, int time, const Mat& baseline, Peak& best) {
     for (int j = 0; j < d; ++j) {
         Vec v(2 * radius + 1);
         v << values.segment(j * 2 * radius, radius), middle, values.segment(j * 2 * radius + radius, radius);
+        // A rising edge can lead to a peak outside this conditional scale.
+        // Estimate interior heights between grid points so a narrow mode is
+        // not penalized for lying halfway between two probes.
+        auto height = [&](int h) {
+            if (!h || h == 2 * radius) return v[h];
+            const double left = v[h] - v[h - 1], right = v[h] - v[h + 1];
+            const double curvature = left + right;
+            if (!(curvature > 0 && std::isfinite(curvature))) return v[h];
+            return v[h] + .125 * (left - right) * ((left - right) / curvature);
+        };
         int prev = -1;
-        for (int h = 1; h < 2 * radius; ++h) {
-            if (!(v[h] > v[h - 1] && v[h] >= v[h + 1] && std::isfinite(v[h]))) continue;
+        for (int h = 0; h <= 2 * radius; ++h) {
+            if (!std::isfinite(v[h]) || (h && v[h] <= v[h - 1]) ||
+                (h < 2 * radius && v[h] < v[h + 1])) continue;
             if (prev >= 0) {
                 double dip = std::min(v[h], v[prev]) - v.segment(prev, h - prev + 1).minCoeff();
-                double score = 2 * logistic(-std::abs(v[h] - v[prev])) * (-std::expm1(-dip));
+                double score = 2 * logistic(-std::abs(height(h) - height(prev))) * (-std::expm1(-dip));
                 if (score > best.score) {
                     const int at = std::abs(h - radius) > std::abs(prev - radius) ? h : prev;
                     best = {score, time, target.c,
@@ -169,7 +181,7 @@ Mat discover(const Target& target, RNG& rng, int n) {
 Mat starts(const Target& search, const MapTraining& bank, const ModeMove& move, RNG& rng) {
     const auto& m = search.sc.model;
     const auto& b = search.site;
-    const int d = search.root.rows(), C = bank.states.front().fixed.rows();
+    const int d = search.root.rows(), C = bank.states.front()->fixed.rows();
     // Independent populations keep resampling in one search from eliminating
     // the only representatives of a narrow region in the others.
     const int clouds = bank.disagreement() ? 3 : 1, size = std::max(128, 24 * d);
@@ -183,7 +195,7 @@ Mat starts(const Target& search, const MapTraining& bank, const ModeMove& move, 
     const int times = std::min<int>(bank.states.size(), std::max(1, n / C));
     x.conservativeResize(n + C * times, d);
     for (int i = 0; i < times; ++i) {
-        const auto& h = bank.states[(2 * i + 1) * bank.states.size() / (2 * times)];
+        const auto& h = *bank.states[(2 * i + 1) * bank.states.size() / (2 * times)];
         const Mat offset = population_offset(m, h.fixed, move.term, move.level);
         for (int j = 0; j < d; ++j) {
             const int col = b.block.columns[j];
@@ -308,7 +320,7 @@ struct Mixture {
 
 void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move, RNG& rng) {
     const auto& m = sc.model;
-    const auto& s = bank.states[peak.time];
+    const auto& s = *bank.states[peak.time];
     const Site site(m, move, s.fixed);
     const auto eta = m.predictors(s.fixed, s.effects);
     const Target target(sc, site, eta, s, peak.chain);
@@ -316,7 +328,17 @@ void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move
     // Search from the model's broader prior scale, then fit at actual draws.
     Target search = target;
     const auto& t = site.term;
-    Mat V = t.covariance.scale.array().square().matrix().asDiagonal();
+    Mat V;
+    if (t.covariance.custom()) {
+        // A structured prior has no per-coefficient scale. Pool the training chains.
+        V = Mat::Zero(t.dimension(), t.dimension());
+        for (int c = 0; c < s.covariance.rows(); ++c) {
+            const Mat L = t.covariance.factor(s.covariance.row(c).segment(
+                t.covariance_offset, t.covariance_dimension()).transpose());
+            V.noalias() += L * L.transpose();
+        }
+        V /= s.covariance.rows();
+    } else V = t.covariance.scale.array().square().matrix().asDiagonal();
     Vec center = Vec::Zero(t.dimension());
     for (const auto& a : m.associations)
         if (a.term == move.term) {
@@ -354,7 +376,7 @@ void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move
     const int C = std::min<int>(s.fixed.rows(), 4);
     for (int c = 0; c < C; ++c) {
         const int at = (2 * c + 1) * bank.states.size() / (2 * C);
-        const auto& h = bank.states[at];
+        const auto& h = *bank.states[at];
         const Site b(m, move, h.fixed);
         const auto predictors = m.predictors(h.fixed, h.effects);
         const Target other(sc, b, predictors, h, (2 * c + 1) * s.fixed.rows() / (2 * C));
@@ -377,17 +399,16 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
     }
     const int n = blocks.size();
     if (!n) return;
-    const bool native = std::all_of(sc.evaluators.begin(), sc.evaluators.end(),
-                                    [](const auto& p) { return bool(p.evaluate_worker); });
+    const bool native = sc.plan->native;
     const int workers = native ? std::min(o.cores, n) : 1;
     std::vector<Scorer> scores;
-    for (int i = 0; i < workers; ++i) scores.emplace_back(m, sc.evaluators, 1, native ? i : -1);
+    for (int i = 0; i < workers; ++i) scores.emplace_back(sc, 1, native ? i : -1);
     std::vector<Peak> peaks(n);
     // Probe beyond the occupied region even if all chains agree.
     const int epochs = bank.disagreement() ? 4 : 1;
     for (int k = 0; k < epochs; ++k) {
         const int at = (2 * k + 1) * bank.states.size() / (2 * epochs);
-        const auto& s = bank.states[at];
+        const auto& s = *bank.states[at];
         const auto eta = m.predictors(s.fixed, s.effects);
         parallel_for(workers, workers, [&](int w) {
             for (int j = w; j < n; j += workers) {
@@ -417,7 +438,7 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
                       [&](int i, int j) { return mass[i] > mass[j]; });
     const int tasks = std::min(count, workers), width = o.cores / tasks;
     scores.clear();
-    for (int w = 0; w < tasks; ++w) scores.emplace_back(m, sc.evaluators, width, native ? w * width : -1);
+    for (int w = 0; w < tasks; ++w) scores.emplace_back(sc, width, native ? w * width : -1);
     parallel_for(tasks, tasks, [&](int w) {
         for (int i = w; i < count; i += tasks) {
             int j = order[i];
@@ -447,7 +468,7 @@ void move_modes(Scorer& sc, State& state, std::vector<RNG>& rngs, std::vector<Mo
         }
         std::vector<Mat> proposed;
         for (int f : b.factors) proposed.push_back(state.predictors[f] + delta * b.design[f].transpose());
-        Mat logs = sc.changed_panel(b.factors, state, proposed, chains, "mode jump", "production");
+        Mat logs = sc.changed_panel(b.factors, state, proposed, chains, "mode jump", Stage::production);
         for (int j = 0; j < int(b.factors.size()); ++j) ratio += logs.col(j) - state.loglik.col(b.factors[j]);
         move.attempts += C;
         for (int c = 0; c < C; ++c)

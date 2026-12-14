@@ -8,7 +8,56 @@ namespace {
 double logadd(double a, double b) {
     return std::max(a, b) + std::log1p(std::exp(-std::abs(a - b)));
 }
+double log_gamma(RNG& rng, double a) {
+    if (a >= 1) return std::log(gamma(rng, a));
+    const double g = gamma(rng, a + 1);
+    return std::log(g) + std::log(uniform(rng)) / a;
+}
+double draw_log_scale(RNG& rng, double df) {
+    double x = std::log(std::abs(normal(rng)));
+    if (std::isfinite(df)) x += .5 * (std::log(df / 2) - log_gamma(rng, df / 2));
+    return x;
+}
+double scale_constant(double df) {
+    return std::isinf(df) ? .5 * std::log(2 / pi) :
+        std::log(2.) + std::lgamma((df + 1) / 2) - std::lgamma(df / 2) - .5 * std::log(df * pi);
+}
+double scale_density(double df, double x, double *gradient = nullptr) {
+    if (std::isinf(df)) {
+        const double square = std::exp(2 * x);
+        if (gradient) *gradient = 1 - square;
+        return x - .5 * square;
+    }
+    const double z = 2 * x - std::log(df);
+    if (gradient) *gradient = 1 - (df + 1) / (1 + std::exp(-z));
+    return x - .5 * (df + 1) * logadd(0., z);
+}
 } // namespace
+
+// Custom models use standard normal coordinates or log standardized positive values.
+Vec CovarianceModel::draw(RNG& rng) const {
+    Vec x(width);
+    int i = 0;
+    for (const auto& p : parameters)
+        for (size_t j = 0; j < p.active.size(); ++j)
+            x[i++] = p.df ? draw_log_scale(rng, p.df) : normal(rng);
+    return x;
+}
+
+double CovarianceModel::density(const Vec& x, Vec* gradient) const {
+    double value = constant;
+    if (gradient) gradient->resize(width);
+    int i = 0;
+    for (const auto& p : parameters)
+        for (size_t j = 0; j < p.active.size(); ++j, ++i) {
+            if (p.df) value += scale_density(p.df, x[i], gradient ? &(*gradient)[i] : nullptr);
+            else {
+                value -= .5 * x[i] * x[i];
+                if (gradient) (*gradient)[i] = -x[i];
+            }
+        }
+    return value;
+}
 
 Mat unpack_covariance(const Vec &packed, int d) {
     Mat L = Mat::Zero(d, d);
@@ -84,7 +133,7 @@ Mat hw_prior_factor(RNG &rng, int d, double degrees, const Vec &scale) {
 double Covariance::scale_change(const Vec &packed, int j, double delta) const {
     if (!conjugate()) {
         const double x = packed[j] - log_scale[j];
-        return scale_density(x + delta) - scale_density(x);
+        return scale_density(df, x + delta) - scale_density(df, x);
     }
     // At fixed correlation and standardized effects the Gaussian determinants cancel
     // the effect Jacobian. Only the j-dependent part of the packed HW prior remains.
@@ -96,8 +145,20 @@ double Covariance::scale_change(const Vec &packed, int j, double delta) const {
     return -(df+d-1)*delta - .5*(df+d)*(logadd(a-2*delta,b)-logadd(a,b));
 }
 
-double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale) {
-    Mat L = unpack_covariance(packed, d), corr = L;
+namespace {
+double hw_constant(int d, double degrees, const Vec& scale) {
+    const double shape = .5 * (degrees + d), covdf = degrees + d - 1;
+    double multi = .25 * d * (d - 1) * std::log(pi);
+    for (int j = 0; j < d; ++j)
+        multi += std::lgamma(.5 * covdf - .5 * j);
+    double value = .5 * d * covdf * std::log(degrees) - multi + d * std::log(2.);
+    for (int j = 0; j < d; ++j)
+        value += -std::log(scale[j]) - std::lgamma(.5) + std::lgamma(shape);
+    return value;
+}
+
+double hw_density(const Vec& packed, Mat corr, double degrees, const Vec& log_scale, double constant) {
+    const int d = corr.rows();
     for (int i = 0; i < d; ++i)
         corr.row(i) /= std::exp(packed[i]);
     Mat inv = corr.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
@@ -110,28 +171,40 @@ double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale
             ld += l;
             jac += .5 * (d - j) * l;
         }
-    double ishape = .5 * (degrees + d), covdf = degrees + d - 1,
-           multi = .25 * d * (d - 1) * std::log(pi);
+    const double ishape = .5 * (degrees + d);
     for (int j = 0; j < d; ++j)
-        multi += std::lgamma(.5 * covdf - .5 * j);
-    double constant = .5 * d * covdf * std::log(degrees) - multi + d * std::log(2.);
-    for (int j = 0; j < d; ++j) {
         lr += logadd(std::log(degrees) + std::log(inv.col(j).squaredNorm()) - 2 * packed[j],
-                     -2 * std::log(scale[j]));
-        constant += -std::log(scale[j]) - std::lgamma(.5) + std::lgamma(ishape);
-    }
+                     -2 * log_scale[j]);
     return constant - .5 * (degrees + 2 * d) * ld - ishape * lr + (d + 1) * packed.head(d).sum() +
            jac;
 }
 
+} // namespace
+
+double hw_log_density(const Vec &packed, int d, double degrees, const Vec &scale) {
+    return hw_density(packed, unpack_covariance(packed, d), degrees, scale.array().log().matrix(),
+                      hw_constant(d, degrees, scale));
+}
+
 void Covariance::compile(int d) {
+    if (custom()) {
+        model.compile(d);
+        scale.resize(0);
+        model.constant = 0;
+        for (const auto& p : model.parameters)
+            model.constant += p.active.size() * (p.df ? scale_constant(p.df) : -.5 * std::log(2 * pi));
+        return;
+    }
     if (scale.size() != d || !scale.allFinite() || (scale.array() <= 0).any() ||
         !(df > 0) || (conjugate() ? !std::isfinite(df) : !(eta > 0 && std::isfinite(eta))))
         throw std::invalid_argument("invalid covariance prior");
-    if (conjugate()) return;
+    if (conjugate()) {
+        log_scale = scale.unaryExpr([](double x) { return std::log(x); });
+        constant = hw_constant(d, df, scale);
+        return;
+    }
     log_scale = scale.array().log();
-    constant = d * (std::isinf(df) ? .5 * std::log(2 / pi) :
-        std::log(2.) + std::lgamma((df + 1) / 2) - std::lgamma(df / 2) - .5 * std::log(df * pi));
+    constant = d * scale_constant(df);
     // Each partial correlation in column j has (rho + 1)/2 ~ Beta(a, a).
     for (int j = 0; j < d - 1; ++j) {
         const double a = eta + .5 * (d - j - 2);
@@ -140,6 +213,13 @@ void Covariance::compile(int d) {
 }
 
 Vec Covariance::draw(RNG &rng, Mat *lower) const {
+    if (custom()) {
+        Vec x = model.draw(rng);
+        Mat L = factor(x);
+        if (!L.allFinite()) throw std::domain_error("prior draw produced an invalid covariance matrix");
+        if (lower) *lower = std::move(L);
+        return x;
+    }
     const int d = scale.size();
     if (conjugate()) {
         Mat L = hw_prior_factor(rng, d, df, scale);
@@ -147,39 +227,23 @@ Vec Covariance::draw(RNG &rng, Mat *lower) const {
         if (lower) *lower = std::move(L);
         return x;
     }
-    auto log_gamma = [&](double a) {
-        if (a >= 1) return std::log(gamma(rng, a));
-        const double g = gamma(rng, a + 1);
-        return std::log(g) + std::log(uniform(rng)) / a;
-    };
     Vec x(size());
     int k = d;
     for (int i = 0; i < d; ++i) {
-        x[i] = log_scale[i] + std::log(std::abs(normal(rng)));
-        if (std::isfinite(df)) x[i] += .5 * (std::log(df / 2) - log_gamma(df / 2));
+        x[i] = log_scale[i] + draw_log_scale(rng, df);
         for (int j = 0; j < i; ++j) {
-            const double a = eta + .5 * (d - j - 2), left = log_gamma(a);
-            x[k++] = .5 * (left - log_gamma(a));
+            const double a = eta + .5 * (d - j - 2), left = log_gamma(rng, a);
+            x[k++] = .5 * (left - log_gamma(rng, a));
         }
     }
     if (lower) *lower = factor(x);
     return x;
 }
 
-double Covariance::scale_density(double x, double *gradient) const {
-    if (std::isinf(df)) {
-        const double square = std::exp(2 * x);
-        if (gradient) *gradient = 1 - square;
-        return x - .5 * square;
-    }
-    const double z = 2 * x - std::log(df);
-    if (gradient) *gradient = 1 - (df + 1) / (1 + std::exp(-z));
-    return x - .5 * (df + 1) * logadd(0., z);
-}
-
 // Density with respect to the free coordinates, including all Jacobians.
-double Covariance::log_density(const Vec &x) const {
-    return conjugate() ? hw_log_density(x, scale.size(), df, scale) : lkj_density(x);
+double Covariance::log_density(const Vec& x, const Mat& lower) const {
+    if (custom()) return model.density(x);
+    return conjugate() ? hw_density(x, lower, df, log_scale, constant) : lkj_density(x);
 }
 
 double Covariance::lkj_density(const Vec &x, Vec *gradient) const {
@@ -188,7 +252,7 @@ double Covariance::lkj_density(const Vec &x, Vec *gradient) const {
     if (gradient) gradient->resize(x.size());
     int k = d;
     for (int i = 0; i < d; ++i) {
-        value += scale_density(x[i] - log_scale[i], gradient ? &(*gradient)[i] : nullptr);
+        value += scale_density(df, x[i] - log_scale[i], gradient ? &(*gradient)[i] : nullptr);
         for (int j = 0; j < i; ++j, ++k) {
             const double power = 2 * eta + d - j - 2;
             value += power * (std::log(2.) - logadd(x[k], -x[k]));
@@ -239,7 +303,7 @@ void Covariance::lkj_update(RNG &rng, Vec &x, const Mat &effects) const {
             const double square = L.row(i).head(i + 1).squaredNorm(), log_sd = .5 * std::log(square);
             const double exponent = power + d - 2 * i - n;
             double g;
-            value += scale_density(log_sd - prior[i], &g) - (power + 1) * log_sd +
+            value += scale_density(df, log_sd - prior[i], &g) - (power + 1) * log_sd +
                      exponent * std::log(L(i, i));
             grad(i, i) += exponent;
             grad.topLeftCorner(i + 1, i + 1).selfadjointView<Eigen::Lower>().rankUpdate(
@@ -314,23 +378,36 @@ Vec Covariance::update(RNG &rng, const Vec &current, const Mat &effects, int sca
         }
         return pack_covariance(L);
     }
+    if (custom()) return model.update(rng, current, effects, scans);
     Vec x = current;
     for (int s = 0; s < scans; ++s) lkj_update(rng, x, effects);
     return x;
 }
 
-// Log density after integrating out the levels in the quadratic guide.
+Mat observed_first(const Mat &factor, int r) {
+    Mat rows(factor.rows(), factor.cols());
+    rows.leftCols(r) = factor.bottomRows(r).transpose();
+    rows.rightCols(factor.rows() - r) = factor.topRows(factor.rows() - r).transpose();
+    return gram_factor(rows);
+}
+
+// Log density after integrating out the latent levels in the quadratic guide.
 // Only differences matter. Keep the conjugate calculation in factor space.
 template<bool Gradient>
 std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natural,
-                                            const std::vector<Mat> &curvature) const {
+                                            const std::vector<Mat> &curvature, int observed, Mat* lower) const {
     const int d = natural.cols();
-    Mat factor = this->factor(packed);
+    std::vector<Mat> values;
+    Mat scratch;
+    Mat& factor = lower ? *lower : scratch;
+    factor = custom() ? model.factor(packed, values) : this->factor(packed);
+    if (custom() && !factor.allFinite()) return {neg_inf, {}};
     Mat derivative;
     Vec gradient;
     double value;
     if (!conjugate()) {
-        value = lkj_density(packed, Gradient ? &gradient : nullptr);
+        Vec* grad = Gradient ? &gradient : nullptr;
+        value = custom() ? model.density(packed, grad) : lkj_density(packed, grad);
         if constexpr (Gradient) derivative = Mat::Zero(d, d);
     } else {
         const double degrees = df;
@@ -351,7 +428,34 @@ std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natur
             derivative = inverse.transpose() * (scaled_inverse * scaled_inverse.transpose() -
                                                 (degrees + 2 * d) * Mat::Identity(d, d));
     }
-    for (int g = 0; g < natural.rows(); ++g) {
+    if (observed) {
+        // The final columns contain measured deviations. Integrate only the
+        // latent coordinates and differentiate via their expected scatter.
+        const int k = d - observed, n = natural.rows();
+        const Mat Q = precision(factor);
+        const auto z = natural.rightCols(observed);
+        Mat means, scatter;
+        if constexpr (Gradient) {
+            means = natural;
+            scatter = Mat::Zero(d, d);
+        }
+        value -= n * factor.diagonal().array().log().sum() +
+                 .5 * (z * Q.bottomRightCorner(observed, observed)).cwiseProduct(z).sum();
+        for (int g = 0; g < n; ++g) {
+            Mat L = cholesky(Q.topLeftCorner(k, k) + curvature[g].topLeftCorner(k, k));
+            Vec h = natural.row(g).head(k).transpose() - Q.topRightCorner(k, observed) * z.row(g).transpose();
+            Vec u = L.triangularView<Eigen::Lower>().solve(h);
+            value += .5 * u.squaredNorm() - L.diagonal().array().log().sum();
+            if constexpr (Gradient) {
+                means.row(g).head(k) = L.transpose().triangularView<Eigen::Upper>().solve(u).transpose();
+                scatter.topLeftCorner(k, k) += precision(L);
+            }
+        }
+        if constexpr (Gradient) {
+            scatter.noalias() += means.transpose() * means;
+            derivative += Q * (scatter * Q - n * Mat::Identity(d, d)) * factor;
+        }
+    } else for (int g = 0; g < natural.rows(); ++g) {
         Mat weighted = curvature[g] * factor,
             marginal = Mat::Identity(d, d) + factor.transpose() * weighted,
             chol = cholesky(marginal);
@@ -364,7 +468,18 @@ std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natur
                           weighted * (inv + mean * mean.transpose());
     }
     if (!conjugate()) {
-        if constexpr (Gradient) pullback(packed, factor, derivative, gradient);
+        if constexpr (Gradient) {
+            if (custom()) {
+                // Reverse Cholesky on symmetric perturbations (Murray, 2016).
+                Mat P = factor.transpose() * derivative;
+                P.triangularView<Eigen::StrictlyUpper>().setZero();
+                P.diagonal() *= .5;
+                const auto upper = factor.transpose().triangularView<Eigen::Upper>();
+                upper.solveInPlace(P);
+                factor.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(P);
+                model.reverse(values, symmetric(P), gradient);
+            } else pullback(packed, factor, derivative, gradient);
+        }
         return {value, std::move(gradient)};
     }
     value += d * std::log(2.) + (d + 1) * packed.head(d).sum();
@@ -393,7 +508,7 @@ std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natur
     return {value, std::move(gradient)};
 }
 
-template std::pair<double, Vec> Covariance::reference<true>(const Vec &, const Mat &, const std::vector<Mat> &) const;
-template std::pair<double, Vec> Covariance::reference<false>(const Vec &, const Mat &, const std::vector<Mat> &) const;
+template std::pair<double, Vec> Covariance::reference<true>(const Vec &, const Mat &, const std::vector<Mat> &, int, Mat*) const;
+template std::pair<double, Vec> Covariance::reference<false>(const Vec &, const Mat &, const std::vector<Mat> &, int, Mat*) const;
 
 } // namespace byom

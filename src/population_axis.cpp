@@ -56,7 +56,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
     }
     auto logs = scorer.changed_panel(axis.factors, state, values, valid,
                                      axis.scale ? "population_axis_scale" : "population_axis_mean",
-                                     rng ? "production" : "axis_calibration");
+                                     rng ? Stage::production : Stage::axis_calibration);
     for (int c : valid) {
         for (size_t k = 0; k < axis.factors.size(); ++k)
             ratio[c] += state.beta * (logs(c, k) - state.loglik(c, axis.factors[k]));
@@ -155,6 +155,8 @@ std::vector<PopulationAxis> population_axes(const Model &m) {
     }
     for (int i = 0; i < int(m.terms.size()); ++i) {
         const auto &t = m.terms[i];
+        // The joint rescaling requires an independent log SD at fixed correlation.
+        if (t.covariance.custom()) continue;
         for (int j = 0; j < t.dimension(); ++j) {
             auto factors = affected(t.affected, t.design, j);
             if (!factors.empty())
@@ -166,23 +168,18 @@ std::vector<PopulationAxis> population_axes(const Model &m) {
 
 void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
                                const std::vector<PopulationAxis> &axes, const Mat &location) {
-    const auto &history = run.transport_history;
+    const auto &history = run.training.recent;
     const int n = history.size(), K = axes.size(), C = run.state.chains();
     if (n < 2 || !K) return;
     double budget = 0;
     for (const auto &t : run.transport) {
-        for (const std::string &prefix : {std::string("adaptation_coordinate_"),
-                                          std::string("warmup_coordinate_")}) {
-            const auto calls = t.diagnostics.find(prefix + "updates");
-            if (calls == t.diagnostics.end()) continue;
-            budget += t.frequency * t.diagnostics.at(prefix + "likelihood_rows") / (C * calls->second);
-            break;
-        }
+        const auto& d = t.diagnostics;
+        const auto& scans = d.adaptation.coordinate.updates ? d.adaptation.coordinate : d.warmup.coordinate;
+        if (scans.updates) budget += t.frequency * scans.likelihood_rows / (C * scans.updates);
     }
     if (!(budget > 0)) return;
-    const auto adapt = scorer.stage_cost.find("adaptation");
-    const bool use_adapt = adapt != scorer.stage_cost.end() && adapt->second.factor_rows > 0;
-    const auto &stage = use_adapt ? adapt->second : scorer.stage_cost.at("warmup");
+    const bool use_adapt = scorer.stage_cost(Stage::adaptation).factor_rows > 0;
+    const auto &stage = scorer.stage_cost(use_adapt ? Stage::adaptation : Stage::warmup);
     const int sweeps = use_adapt ? run.adapt_completed : run.warmup_completed;
     const double total = stage.factor_rows / (double(C) * sweeps);
     const int samples = std::min(n * C, 32);
@@ -193,16 +190,16 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
     for (int r = 0; r < samples; ++r) {
         const int c = C <= samples ? r % C : int((r + .5) * C / samples);
         const int i = int((r + .5) * n / samples);
-        pilot.fixed.row(r) = history[i].fixed.row(c);
-        pilot.effects.row(r) = history[i].effects.row(c);
-        pilot.covariance.row(r) = history[i].covariance.row(c);
+        pilot.fixed.row(r) = history[i]->fixed.row(c);
+        pilot.effects.row(r) = history[i]->effects.row(c);
+        pilot.covariance.row(r) = history[i]->covariance.row(c);
     }
     pilot.predictors = m.predictors(pilot.fixed, pilot.effects);
-    pilot.loglik = scorer.panel(pilot.predictors, "population_axis_reference", "axis_calibration");
+    pilot.loglik = scorer.panel(pilot.predictors, "population_axis_reference", Stage::axis_calibration);
     Vec background = Vec::Zero(K);
-    Mat last = features(m, history[0], axes, location);
+    Mat last = features(m, *history[0], axes, location);
     for (int i = 1; i < n; ++i) {
-        Mat x = features(m, history[i], axes, location);
+        Mat x = features(m, *history[i], axes, location);
         background += (x - last).array().square().colwise().mean().transpose().matrix();
         last.swap(x);
     }

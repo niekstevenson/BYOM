@@ -115,8 +115,8 @@ int main(int argc, char** argv) {
         Scorer scorer(model, {fixture.evaluator()});
         SamplerRun run;
         if (summarize) run = load_checkpoint(options.checkpoint);
-        else run = sample_mcmc(model, scorer, options, [](const std::string& stage, int iteration) {
-            if (iteration % 500 == 0) std::cout << stage << " " << iteration << std::endl;
+        else run = sample_mcmc(model, scorer, options, [](Stage stage, int iteration) {
+            if (iteration % 500 == 0) std::cout << stage_name(stage) << " " << iteration << std::endl;
         });
         uint64_t compressed_rows = 0;
         for (int f = 0; f < model.factor_count(); ++f) {

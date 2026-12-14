@@ -3,7 +3,13 @@
 #include "local_hmc.hpp"
 
 namespace byom {
-void MapTraining::record(const State& state, int sweep, int capacity) {
+void MapTraining::record(const State& state, int adapt_sweep) {
+    recent.push_back(std::make_shared<TransportState>(state));
+    if (recent.size() > 512) recent.pop_front();
+    if (adapt_sweep) append(state, adapt_sweep, 4096, recent.back());
+}
+
+void MapTraining::append(const State& state, int sweep, int capacity, Snapshot snapshot) {
     if (sweep % stride)
         return;
     while (int(states.size()) >= capacity) {
@@ -18,7 +24,7 @@ void MapTraining::record(const State& state, int sweep, int capacity) {
     }
     if (sweep % stride)
         return;
-    states.emplace_back(state);
+    states.push_back(snapshot ? std::move(snapshot) : std::make_shared<TransportState>(state));
     logs.push_back(state.loglik);
 }
 
@@ -39,7 +45,7 @@ std::deque<PaidPair> long_pairs(const Mat& x, const Vec& y, int first, int count
 } // namespace
 
 Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
-    const int n = states.size(), chains = states.front().fixed.rows();
+    const int n = states.size(), chains = states.front()->fixed.rows();
     Mat gains = Mat::Zero(8, m.factor_count());
     parallel_for(cores, m.factor_count(), [&](int f) {
         std::vector<int> active;
@@ -62,11 +68,11 @@ Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
                 values.setConstant(m.linear_offset.size() ? m.linear_offset(f, j) : 0.);
                 for (const auto& b : m.fixed)
                     values.noalias() +=
-                        states[i].fixed.middleCols(b.offset, b.dimension()) * b.design[f].row(j).transpose();
+                        states[i]->fixed.middleCols(b.offset, b.dimension()) * b.design[f].row(j).transpose();
                 for (const auto& t : m.terms)
                     if (t.membership[f] >= 0)
                         values.noalias() +=
-                            states[i].effects.middleCols(t.effect_offset + t.membership[f] * t.dimension(),
+                            states[i]->effects.middleCols(t.effect_offset + t.membership[f] * t.dimension(),
                                                          t.dimension()) *
                             t.design[f].row(j).transpose();
             }
@@ -144,12 +150,12 @@ Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
 }
 // Proper held-out scores for the location and spread of the population coordinates.
 Vec MapTraining::population_gain() const {
-    const int n = states.size(), C = states.front().fixed.rows();
+    const int n = states.size(), C = states.front()->fixed.rows();
     Vec gain = Vec::Zero(4);
     int families = 0;
     for (bool covariance : {false, true}) {
         auto values = [&](int i) -> const Mat& {
-            return covariance ? states[i].covariance : states[i].fixed;
+            return covariance ? states[i]->covariance : states[i]->fixed;
         };
         const int p = values(0).cols();
         if (!p)
@@ -207,8 +213,6 @@ bool MapTraining::review(Scorer& scorer, Guide& guide, int iteration, double rha
         hmc = gain(local_hmc_training_gain(scorer, *this, cores));
         improving = hmc > 0;
     }
-    // Earlier checkpoint formats stored a horizon-dependent cost in their reviews.
-    if (!reviews.empty() && reviews.back().size() == 6) reviews.clear();
     const bool plateau = !improving && !reviews.empty() && reviews.back()[5] == 0;
     Vec result(7);
     result << iteration, rhat, local, population, hmc, double(improving), double(refitted);

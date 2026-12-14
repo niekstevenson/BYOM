@@ -131,11 +131,14 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
         return result;
     };
     byom::CoefficientConstants fixed{names(constants), vector(constants)};
+    byom::Observed observed;
+    if (!Rf_isNull(options["observed"]))
+        observed = {axis_names(options["observed"], 1), matrix(options["observed"])};
     auto model =
         byom::compile_coefficient_model(declared, data_frame(data), group, mean, p, fixed,
                                         partition(covariance_blocks, "covariance_blocks"),
                                         as<std::vector<int>>(observations), target_id,
-                                        partition(likelihood_blocks, "likelihood_blocks"));
+                                        partition(likelihood_blocks, "likelihood_blocks"), observed);
     parameter_options(model.reporting, options);
     return List::create(
         _["graph"] = model_list(model.sampling), _["reporting_graph"] = model_list(model.reporting),
@@ -148,12 +151,13 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
 SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
     auto source = model_value(graph);
     if (source.factors.front().columns.empty())
-        return cpp_draws(graph, draws, "individual", "linear", R_NilValue, R_NilValue, R_NilValue);
+        return cpp_draws(graph, draws, "combined", "linear", R_NilValue, R_NilValue, R_NilValue);
     auto groups = byom::grouping_index(source.design_data, source.grouping_variables);
     const int G = groups.names.size(), K = source.response_count();
     auto model = source;
     model.factors.clear();
-    model.fixed[0].design.assign(G, byom::Mat::Zero(K, model.fixed[0].dimension()));
+    for (auto& block : model.fixed)
+        block.design.assign(G, byom::Mat::Zero(K, block.dimension()));
     for (auto& term : model.terms) {
         term.design.assign(G, byom::Mat::Zero(K, term.dimension()));
         term.membership = byom::IVec::LinSpaced(G, 0, G - 1);
@@ -172,5 +176,5 @@ SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
             model.terms[t].design[g] += source.terms[t].design[f];
     }
     model.compile();
-    return cpp_draws(model_list(model), draws, "individual", "linear", R_NilValue, R_NilValue, R_NilValue);
+    return cpp_draws(model_list(model), draws, "combined", "linear", R_NilValue, R_NilValue, R_NilValue);
 }

@@ -107,6 +107,16 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_sampler_defaults
+Rcpp::List cpp_sampler_defaults();
+RcppExport SEXP _BYOM_cpp_sampler_defaults() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(cpp_sampler_defaults());
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_sample
 Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options);
 RcppExport SEXP _BYOM_cpp_sample(SEXP graphSEXP, SEXP likelihoodsSEXP, SEXP optionsSEXP) {
@@ -236,6 +246,18 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_covariance_draws
+Rcpp::List cpp_covariance_draws(Rcpp::List graph, SEXP coordinates);
+RcppExport SEXP _BYOM_cpp_covariance_draws(SEXP graphSEXP, SEXP coordinatesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type coordinates(coordinatesSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_covariance_draws(graph, coordinates));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_draws
 SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula, SEXP mapping, SEXP coefficients);
 RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP, SEXP mappingSEXP, SEXP coefficientsSEXP) {
@@ -277,6 +299,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
     {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 1},
+    {"_BYOM_cpp_sampler_defaults", (DL_FUNC) &_BYOM_cpp_sampler_defaults, 0},
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
     {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 4},
     {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 6},
@@ -286,6 +309,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},
     {"_BYOM_cpp_hypothesis_normal", (DL_FUNC) &_BYOM_cpp_hypothesis_normal, 5},
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
+    {"_BYOM_cpp_covariance_draws", (DL_FUNC) &_BYOM_cpp_covariance_draws, 2},
     {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 7},
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {NULL, NULL, 0}

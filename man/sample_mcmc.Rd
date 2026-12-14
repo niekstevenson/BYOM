@@ -1,0 +1,159 @@
+\name{sample_mcmc}
+\alias{sample_mcmc}
+\alias{diagnostics}
+\title{Fit a model and check the posterior draws}
+\description{
+\code{sample_mcmc()} runs Markov chain Monte Carlo (MCMC) to draw values
+from the posterior distribution of your model parameters. BYOM runs four
+chains by default. Check \code{fit$stopping} to see why sampling ended.
+Use \code{diagnostics(fit)} to inspect individual parameters.
+}
+\usage{
+sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
+  seed = 20260812,
+  adapt = 4096L, store_predictors = FALSE,
+  checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
+  progress = interactive(), cores = 1L,
+  transport_acceptance = 0.65, coordinate_acceptance = 0.75,
+  collapsed_batch = 1L, rhat = 1.1, ess = NULL, max_iterations = NULL)
+diagnostics(x)
+}
+\arguments{
+\item{model}{A BYOM model with a likelihood for the observed data.
+See \code{\link{byom_model}} or \code{\link{coefficient_model}}.}
+\item{iterations}{Minimum number of posterior draws to keep per chain.
+On resuming a fit, this includes the draws in the checkpoint.}
+\item{chains}{Number of chains. Checking Rhat requires at least two.}
+\item{warmup}{Maximum number of preliminary iterations per chain for
+learning how to explore the posterior. Allow at least eight for models
+with random effects.}
+\item{seed}{Nonnegative integer controlling the random draws.}
+\item{adapt}{Maximum number of additional iterations for refining
+proposals after warmup. Set to zero to skip this phase.}
+\item{store_predictors}{Save the linear predictors for each likelihood
+factor at each retained draw.}
+\item{checkpoint}{Path to a file where BYOM saves the state of the fit.
+Give the model a unique \code{target_id} when you create it.}
+\item{checkpoint_every}{Number of iterations between saves.}
+\item{resume}{Continue a fit from \code{checkpoint}. See
+\emph{Continuing a fit} below.}
+\item{progress}{Print periodic progress reports.}
+\item{cores}{Maximum number of threads shared across chains and within
+each chain. Parallel likelihood evaluation requires a provider that
+supports it.}
+\item{transport_acceptance, coordinate_acceptance}{Target acceptance
+probabilities for two kinds of joint proposal, each strictly between
+zero and one. The first uses an approximation to the likelihood. The
+second moves one coordinate at a time using the likelihood directly.
+Higher targets generally lead to smaller steps.}
+\item{collapsed_batch}{Number of levels proposed together when BYOM
+integrates out a random-effects covariance matrix during an update.
+The default updates one level at a time. Larger batches use a joint
+acceptance decision.}
+\item{rhat}{Upper limit for rank-normalized split Rhat. Every monitored
+value must be strictly below this limit. Use \code{NULL} to skip this check.}
+\item{ess}{Optional minimum bulk effective sample size for each monitored
+quantity, pooled across chains. For example, \code{ess = 400} requests
+at least 400 effective draws per quantity in total.}
+\item{max_iterations}{Maximum retained draws per chain, at least
+\code{iterations}. The default allows sampling to continue until the
+requested targets are met.}
+\item{x}{A fitted model or a numeric array with chain and iteration as
+the first two dimensions and one or more dimensions for the quantities
+of interest.}
+}
+\details{
+With \code{iterations = 1000} and four chains, BYOM collects at least
+4,000 posterior draws. Warmup and adaptation are separate. BYOM
+discards those draws and fixes the proposal settings before sampling.
+
+Rhat measures agreement across chains. Values close to 1 indicate that
+the chains explore similar distributions. Bulk ESS measures how much
+information the draws provide about the central part of a distribution,
+accounting for dependence between draws. You can check a quantity of
+interest directly, for example the difference between two condition means.
+}
+\section{When sampling stops}{
+BYOM checks each fixed effect, each random effect and each distinct
+entry of each random-effects covariance matrix. For a custom covariance
+model it checks the free parameters of that matrix, since some entries
+may be fixed by design.
+
+The first check uses all retained draws at the requested minimum, with
+at least six per chain. BYOM checks again after each 25\% increase in
+chain length and at \code{max_iterations}. All requested targets must
+pass at the same check. Sampling returns every retained draw even if
+it reaches the limit first. For an exact draw count set both
+\code{rhat = NULL} and \code{ess = NULL}.
+}
+\section{Continuing a fit}{
+For a long analysis, set \code{target_id} when building the model and
+\code{checkpoint} when fitting it. To continue, use the same model, seed,
+chain count, warmup and adaptation settings, and checkpoint path.
+Set \code{resume = TRUE} and give the desired total draw count per chain.
+For example, resuming 1,000 draws with \code{iterations = 1500} requests
+at least 500 additional draws per chain. In a new R session, recreate the
+model and its likelihood from the same data first.
+}
+\section{How BYOM adapts}{
+During warmup the chains share information about which proposals work
+well. Warmup can end early when the sampler stabilizes. During adaptation,
+BYOM compares proposals trained on shorter and longer histories using
+later draws held out for evaluation. Two successive reviews without a
+measurable improvement end adaptation. The setting for \code{iterations}
+applies only to retained draws.
+
+For posteriors with separated peaks, BYOM can learn proposals that jump
+between regions. It can also run extra chains with a flatter likelihood
+and exchange states with them. Only draws from the target posterior
+contribute to the results.
+}
+\value{
+\code{sample_mcmc()} returns a \code{byom_fit}. Use \code{\link{draws}}
+to extract coefficients, model parameters or population summaries.
+\describe{
+\item{\code{stopping}}{Draw count per chain, final diagnostic values and
+reason for stopping. \code{"targets"} means all requested checks passed.
+\code{"max_iterations"} means the limit was reached first.
+\code{"iterations"} means sampling used a fixed draw count.}
+\item{\code{posterior_mean}}{Means of fixed effects, random effects and
+covariance matrices. These estimates also use intermediate states from
+the target posterior, giving each iteration equal weight. The draw
+arrays and diagnostics use one draw per iteration.}
+\item{\code{cost}, \code{stage_cost}}{Likelihood evaluations for the full
+fit and by phase, including training and rejected proposals.}
+\item{\code{learning}, \code{transport_diagnostics}, \code{exploration}}{
+Training lengths, proposal settings and use of jumps or exchanges
+between chains at different likelihood powers. See
+\code{learning$adapt$reviews} for the decisions at each review.}
+\item{\code{fixed_frequency}, \code{population_axes}}{How often BYOM
+proposes changes to fixed effects and which step sizes and frequencies
+it uses for individual population means and scales.}
+\item{\code{local_hmc_frequency}, \code{local_hmc_steps}}{Fraction of
+iterations allocated to local Hamiltonian proposals and the number of
+updates in each of those iterations.}
+}
+\code{diagnostics(fit)} returns Rhat and bulk ESS for fixed effects,
+random effects, internal covariance parameters and log likelihoods.
+For a draw array, \code{diagnostics()} returns \code{rhat} and
+\code{bulk_ess} for each quantity. If a quantity stays constant in any
+half-chain, BYOM returns \code{Inf} for Rhat and zero for ESS because
+it cannot assess mixing for that quantity. To check covariance matrix entries
+on their reported scale, pass the corresponding array from \code{draws()}.
+}
+\seealso{The \link[=BYOM-package]{worked example},
+\code{\link{plot_chains}} for trace plots and
+\code{\link{sample_prior}} for draws from the prior.}
+\examples{
+\dontrun{
+# Use the model in the worked example in ?BYOM.
+fit <- sample_mcmc(model, iterations = 1000, ess = 400, max_iterations = 5000)
+fit$stopping
+diagnostics(fit)$fixed
+
+# Check the difference between conditions, keeping chains separate.
+mu <- draws(fit, "mean", formula = ~ condition)$all
+difference <- mu[, , 2, , drop = FALSE] - mu[, , 1, , drop = FALSE]
+diagnostics(difference)
+}
+}

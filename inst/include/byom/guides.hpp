@@ -52,7 +52,7 @@ void quadratic_stencil(Mat&, int start, const Vec& anchor, const Vec& step, cons
 void quadratic_derivatives(const Vec& values, double baseline, const Vec& step,
                            const std::vector<int>& columns, Vec& gradient, Mat& precision);
 Guide fit_quadratic(Scorer &, const State &, int components = 4,
-                    const std::string &stage = "construction",
+                    Stage stage = Stage::construction,
                     const std::vector<int> &selected = {});
 
 struct PaidPair {

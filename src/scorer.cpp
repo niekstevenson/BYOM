@@ -11,36 +11,111 @@ bool input_changed(const Factor& factor, const Mat& previous, const Mat& propose
                        [&](int j) { return previous(row,j) != proposed(row,j); });
 }
 }
-Scorer::Scorer(const Model &m, std::vector<Likelihood> callbacks, int cores, int worker_offset)
-    : model(m), evaluators(std::move(callbacks)), cores_(cores), worker_offset_(worker_offset) {
-    for (const auto &factor : model.factors)
-        if (factor.evaluator < 0 || factor.evaluator >= static_cast<int>(evaluators.size()) ||
-            !evaluators[factor.evaluator])
-            throw std::invalid_argument("factor requires a valid likelihood evaluator");
-}
-void Scorer::prepare(int cores, int workers) {
-    cores_ = cores;
-    for (auto& likelihood : evaluators)
-        if (likelihood.prepare) likelihood.prepare(workers ? workers : cores);
-}
-void Scorer::collect(Scorer& other) {
-    cost += other.cost;
-    other.cost = {};
-    for (auto pair : {std::pair<CostMap*, CostMap*>{&factor_cost, &other.factor_cost},
-                      {&stage_cost, &other.stage_cost}, {&kernel_cost, &other.kernel_cost},
-                      {&evaluator_cost, &other.evaluator_cost}})
-        for (auto& entry : *pair.second) {
-            (*pair.first)[entry.first] += entry.second;
-            entry.second = {};
-        }
+const std::string& stage_name(Stage stage) {
+    static const std::string names[] = {
+        "initialization", "population", "construction", "warmup", "adaptation", "production", "resume",
+        "axis_calibration", "direction_calibration", "local HMC review", "trajectory calibration",
+        "local HMC calibration", "mode discovery", "tempering calibration"
+    };
+    static_assert(std::size(names) == static_cast<size_t>(Stage::count));
+    return names[static_cast<size_t>(stage)];
 }
 
-void Scorer::charge(int f, const Cost& used, const std::string& kernel, const std::string& stage) {
+void Scorer::restore_stages(const CostMap& named) {
+    for (size_t i = 0; i < stages_.size(); ++i) {
+        const auto it = named.find(stage_name(static_cast<Stage>(i)));
+        if (it != named.end()) stages_[i] = it->second;
+    }
+}
+
+CostMap Scorer::report_stages() const {
+    CostMap named;
+    for (size_t i = 0; i < stages_.size(); ++i)
+        if (stages_[i].physical_callbacks) named.emplace(stage_name(static_cast<Stage>(i)), stages_[i]);
+    return named;
+}
+
+Scorer::Plan::Plan(const Model& model, std::vector<Likelihood> callbacks)
+    : evaluators(std::move(callbacks)) {
+    for (const auto& factor : model.factors)
+        if (factor.evaluator < 0 || factor.evaluator >= int(evaluators.size()) ||
+            !evaluators[factor.evaluator])
+            throw std::invalid_argument("factor requires a valid likelihood evaluator");
+    native = std::all_of(evaluators.begin(), evaluators.end(),
+                         [](const auto& p) { return bool(p.evaluate_worker); });
+    for (const auto& t : model.terms) {
+        max_levels = std::max(max_levels, t.levels());
+        auto& levels = order.emplace_back(t.levels());
+        std::iota(levels.begin(), levels.end(), 0);
+        std::vector<uint64_t> observations(t.levels());
+        for (int g = 0; g < t.levels(); ++g)
+            for (int f : t.level_factors[g]) observations[g] += model.factors[f].observations;
+        std::stable_sort(levels.begin(), levels.end(), [&](int a, int b) {
+            return observations[a] > observations[b];
+        });
+    }
+}
+
+Scorer::Scorer(const Model& m, std::vector<Likelihood> callbacks, int cores, int worker_offset)
+    : model(m), plan(std::make_shared<Plan>(m, std::move(callbacks))),
+      factors_(m.factor_count()), cores_(cores), worker_offset_(worker_offset) {}
+
+Scorer::Scorer(const Scorer& parent, int cores, int worker_offset)
+    : model(parent.model), plan(parent.plan), factors_(model.factor_count()),
+      cores_(cores), worker_offset_(worker_offset) {}
+
+void Scorer::prepare(int cores, int workers) {
+    cores_ = cores;
+    for (const auto& likelihood : plan->evaluators)
+        if (likelihood.prepare) likelihood.prepare(workers ? workers : cores);
+}
+
+void Scorer::restore_factors(const CostMap& factors) {
+    for (int f = 0; f < model.factor_count(); ++f) {
+        auto it = factors.find(model.factors[f].name);
+        if (it != factors.end()) factors_[f] = it->second;
+    }
+}
+
+void Scorer::report_factors(CostMap& factors, CostMap& evaluators) const {
+    std::vector<Cost> totals(plan->evaluators.size());
+    for (int f = 0; f < model.factor_count(); ++f) {
+        if (!factors_[f].physical_callbacks) continue;
+        factors[model.factors[f].name] = factors_[f];
+        totals[model.factors[f].evaluator] += factors_[f];
+    }
+    for (int i = 0; i < int(totals.size()); ++i)
+        if (totals[i].physical_callbacks) evaluators[std::to_string(i)] = totals[i];
+}
+
+void Scorer::collect(Scorer& other) {
+    if (!other.cost.physical_callbacks) return;
+    cost += other.cost;
+    other.cost = {};
+    for (int f : other.touched_) {
+        if (!factors_[f].physical_callbacks) touched_.push_back(f);
+        factors_[f] += other.factors_[f];
+        other.factors_[f] = {};
+    }
+    other.touched_.clear();
+    for (size_t i = 0; i < stages_.size(); ++i) {
+        if (!other.stages_[i].physical_callbacks) continue;
+        stages_[i] += other.stages_[i];
+        other.stages_[i] = {};
+    }
+    for (auto& [name, used] : other.kernel_cost) {
+        if (!used.physical_callbacks) continue;
+        kernel_cost[name] += used;
+        used = {};
+    }
+}
+
+void Scorer::charge(int f, const Cost& used, Account account) {
+    if (!factors_[f].physical_callbacks) touched_.push_back(f);
+    factors_[f] += used;
+    account.kernel += used;
+    account.stage += used;
     cost += used;
-    factor_cost[model.factors[f].name] += used;
-    stage_cost[stage] += used;
-    kernel_cost[kernel] += used;
-    evaluator_cost[std::to_string(model.factors[f].evaluator)] += used;
 }
 
 const Mat& Scorer::likelihood_rows(int f, const Mat& rows, Mat& input) const {
@@ -51,11 +126,11 @@ const Mat& Scorer::likelihood_rows(int f, const Mat& rows, Mat& input) const {
     return input;
 }
 
-Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::string &stage) {
+Vec Scorer::score(int f, const Mat &rows, Account counters) {
     if (rows.rows() == 0)
         return Vec(0);
     const auto &factor = model.factors[f];
-    const auto &evaluator = evaluators[factor.evaluator];
+    const auto &evaluator = plan->evaluators[factor.evaluator];
     const Mat& input = likelihood_rows(f, rows, input_);
     if (worker_offset_ >= 0 && cores_ > 1 && rows.rows() > 1) {
         const int count = std::min(cores_, int(rows.rows()));
@@ -64,7 +139,7 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
         auto record = [&] {
             Cost total;
             for (const auto& used : costs) total += used;
-            charge(f, total, kernel, stage);
+            charge(f, total, counters);
         };
         try {
             parallel_for(cores_, count, [&](int worker) {
@@ -97,7 +172,7 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
     auto charge = [&]() {
         used.callback_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        this->charge(f, used, kernel, stage);
+        this->charge(f, used, counters);
     };
     Vec result;
     try {
@@ -112,7 +187,8 @@ Vec Scorer::score(int f, const Mat &rows, const std::string &kernel, const std::
 }
 Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                          const std::vector<Mat>& proposed, const std::vector<int>& chains,
-                         const std::string& kernel, const std::string& stage) {
+                         const std::string& kernel, Stage stage) {
+    const auto counters = account(kernel, stage);
     const int F = factors.size(), P = model.response_count();
     Mat result(state.chains(), F);
     panel_.selected.resize(F);
@@ -138,14 +214,14 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
         rows[j].resize(selected[j].size(), P);
         for (int r = 0; r < rows[j].rows(); ++r)
             rows[j].row(r) = proposed[j].row(selected[j][r]);
-        if (cores_ > 1 && F > 1 && evaluators[model.factors[f].evaluator].evaluate_worker)
+        if (cores_ > 1 && F > 1 && plan->evaluators[model.factors[f].evaluator].evaluate_worker)
             native.push_back(j);
         else
-            values[j] = score(f, rows[j], kernel, stage);
+            values[j] = score(f, rows[j], counters);
     }
     auto record = [&] {
         for (int j : native)
-            if (used[j].physical_callbacks) charge(factors[j], used[j], kernel, stage);
+            if (used[j].physical_callbacks) charge(factors[j], used[j], counters);
     };
     try {
         const int workers = std::min(cores_, int(native.size()));
@@ -163,7 +239,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                 count.same_factor_grouped_rows = rows[j].rows() > 1 ? rows[j].rows() : 0;
                 const auto start = std::chrono::steady_clock::now();
                 try {
-                    values[j] = evaluators[factor.evaluator].evaluate_worker(factor.data_index, input, std::max(0, worker_offset_) + worker);
+                    values[j] = plan->evaluators[factor.evaluator].evaluate_worker(factor.data_index, input, std::max(0, worker_offset_) + worker);
                 } catch (...) {
                     count.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     throw;
@@ -193,12 +269,11 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
     }
     return result;
 }
-Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs,
-                    const std::string &kernel, const std::string &stage) {
+Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs, Account counters) {
     if (new_rows.rows() == 1) {
         if (!input_changed(model.factors[f], old_rows, new_rows, 0))
             return old_logs;
-        Vec result = score(f, new_rows, kernel, stage);
+        Vec result = score(f, new_rows, counters);
         if (observer) observer(f, old_rows, new_rows, old_logs, result);
         return result;
     }
@@ -209,7 +284,7 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     if (selected.empty())
         return old_logs;
     if (selected.size() == static_cast<size_t>(new_rows.rows())) {
-        Vec result = score(f, new_rows, kernel, stage);
+        Vec result = score(f, new_rows, counters);
         if (observer)
             observer(f, old_rows, new_rows, old_logs, result);
         return result;
@@ -218,7 +293,7 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     Mat proposed(selected.size(), new_rows.cols());
     for (size_t j = 0; j < selected.size(); ++j)
         proposed.row(j) = new_rows.row(selected[j]);
-    Vec values = score(f, proposed, kernel, stage);
+    Vec values = score(f, proposed, counters);
     if (observer) {
         Mat incumbent(selected.size(), new_rows.cols());
         Vec previous(selected.size());
@@ -233,24 +308,26 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     return result;
 }
 Mat Scorer::panel(const std::vector<Mat> &predictors, const std::string &kernel,
-                  const std::string &stage) {
+                  Stage stage) {
+    const auto counters = account(kernel, stage);
     Mat out(predictors.front().rows(), predictors.size());
     for (size_t f = 0; f < predictors.size(); ++f)
-        out.col(f) = score(f, predictors[f], kernel, stage);
+        out.col(f) = score(f, predictors[f], counters);
     return out;
 }
 
 Mat Scorer::initial_panel(const std::vector<Mat> &predictors, const std::string &kernel,
-                         const std::string &stage) {
+                         Stage stage) {
     if (predictors.size() != model.factors.size())
         throw std::invalid_argument("predictor factor count mismatch");
+    const auto counters = account(kernel, stage);
     const int rows = predictors.front().rows();
     Mat out(rows, predictors.size());
     for (size_t f = 0; f < predictors.size(); ++f) {
         const Mat &values = predictors[f];
         if (values.rows() != rows || values.cols() != model.response_count() || !values.allFinite())
             throw std::invalid_argument("likelihood predictor dimensions or values are invalid");
-        Vec result = score(f, values, kernel, stage);
+        Vec result = score(f, values, counters);
         if (result.size() != rows)
             throw std::runtime_error("likelihood returned the wrong number of rows");
         for (int i = 0; i < rows; ++i)

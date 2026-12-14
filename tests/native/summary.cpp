@@ -39,10 +39,10 @@ Model factorial() {
 
 int main() {
     Model model = factorial();
-    auto individuals = summary_plan(model, std::nullopt, DrawSelection::Individual);
-    check(!individuals.marginal && individuals.profiles.size() == 1 &&
-              individuals.profiles[0].cells.size() == 8,
-          "individual NULL summary changed original rows");
+    auto combined = summary_plan(model, std::nullopt, DrawSelection::Combined);
+    check(!combined.marginal && combined.profiles.size() == 1 &&
+              combined.profiles[0].cells.size() == 8,
+          "combined NULL summary changed original rows");
     auto rows = summary_plan(model, std::nullopt, DrawSelection::Covariance);
     check(rows.profiles.size() == 2 && rows.profiles[0].name == "participant" &&
               rows.profiles[1].name == "item",
@@ -51,19 +51,19 @@ int main() {
               rows.profiles[1].terms == std::vector<int>{1},
           "population profile selected the wrong random terms");
     for (const auto &profile : rows.profiles) {
-        check(profile.cells.size() == 4, "population conditions repeated observed individuals");
+        check(profile.cells.size() == 4, "population conditions repeated observed levels");
         for (const auto &cell : profile.cells)
             check(cell.rows.size() == 1 && cell.weights[0] == 1 &&
                       cell.name.find("participant") == std::string::npos,
                   "default conditions retained group labels or duplicate geometry");
     }
-    individuals = summary_plan(model, "A | participant", DrawSelection::Individual);
-    check(individuals.profiles.size() == 2, "individual summaries lost fitted identities");
-    for (const auto &profile : individuals.profiles)
+    combined = summary_plan(model, "A | participant", DrawSelection::Combined);
+    check(combined.profiles.size() == 2, "combined summaries lost fitted identities");
+    for (const auto &profile : combined.profiles)
         check(profile.cells.size() == 2 && profile.cells[0].rows.size() == 2,
-              "individual participant profile lost conditions");
-    check(summary_plan(model, "A", DrawSelection::Individual).profiles.size() == 4,
-          "plain individual formula dropped grouping identities");
+              "combined participant profile lost conditions");
+    check(summary_plan(model, "A", DrawSelection::Combined).profiles.size() == 4,
+          "plain combined formula dropped grouping identities");
 
     for (auto selection :
          {DrawSelection::Variance, DrawSelection::Covariance, DrawSelection::Correlation}) {
@@ -112,5 +112,5 @@ int main() {
         rejected = true;
     }
     check(rejected, "a population mean accepted a grouping selector");
-    std::cout << "population families, compact conditions and individual summaries passed\n";
+    std::cout << "population families, compact conditions and combined summaries passed\n";
 }

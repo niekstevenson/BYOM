@@ -7,7 +7,7 @@ implemented and tested, but no tested version earned replacement. The earlier
 marginal metric is also removed. This decision weighs substantial, repeated LBA
 losses and LNR losses against the DDM gains; it is not a per-model hard cutoff.
 Active sampler code and tests match `ecceabe`. Experimental code remains in the
-[compact evidence artifact](build/conditional-metric-20261003/evidence.rds).
+[compact evidence artifact](../build/conditional-metric-20261003/evidence.rds).
 
 The transported variables are packed covariance coordinates and random effects.
 The held quantities are the other model blocks and each effect's standardized
@@ -208,7 +208,7 @@ comparison summaries only. Total fresh cost is **93,939,475 likelihood rows**:
 33,390,732 before retention and 60,548,743 in production, across 53,375,590
 callbacks (1.760 rows/callback, 46.72% in batches larger than one).
 
-The [compact evidence](build/geometry-selection-20261003/evidence.rds) contains all
+The [compact evidence](../build/geometry-selection-20261003/evidence.rds) contains all
 runs, family diagnostics, stage costs, source patches, runners, literature notes
 and probe logs. Fixed-metric gradient/energy, stationary-target, cache, row-cost
 and checkpoint-continuation probes passed. The final shared-history consolidation
@@ -315,7 +315,7 @@ a state-independent, guide-preconditioned direction and
 charging every endpoint and shrinkage evaluation. None of these fixed-kernel
 arguments proves convergence under continued adaptation.
 
-The [compact artifact](build/mechanics-20261003/evidence.rds) retains all 18 runs,
+The [compact artifact](../build/mechanics-20261003/evidence.rds) retains all 18 runs,
 family diagnostics, stage and callback costs, exact source patches, scripts,
 literature notes and native probe outputs. Total expensive-fit cost is
 **61,278,822 likelihood rows**: 22,728,654 before retention and 38,550,168 in
@@ -379,7 +379,7 @@ diagnostics therefore remain unchanged. These transfer runs have no fresh paired
 timing controls. Focused native transition, covariance, cache, cost-accounting and
 continuation tests passed. The tested shared library is installed in R.
 
-The [compact artifact](build/optimization-20261003/evidence.rds) contains every
+The [compact artifact](../build/optimization-20261003/evidence.rds) contains every
 run, stage/callback costs, source patch, scripts, raw profiles and test outputs.
 All 19 expensive fits, including profiles and reverted experiments, cost
 65,661,925 likelihood rows; analytic native probes are separate.
@@ -439,7 +439,7 @@ subtracted from wall time. These are single-run observations, not evidence of
 target correctness: the previously demonstrated original EMC2 transition defect
 and BYOM's continued-adaptation convergence limitation remain.
 
-The compact [comparison artifact](build/comparison-20261002/evidence.rds) contains
+The compact [comparison artifact](../build/comparison-20261002/evidence.rds) contains
 scripts, instrumentation, source identities, all coordinate diagnostics and stage
 costs. BYOM reproduced the adopted draw hash and likelihood counts exactly. The
 temporary EMC2 installation and build products were removed; installed packages
@@ -479,7 +479,7 @@ coefficients, random deviations and packed covariances for the fixtures.
 | LNR | 1,538,644 | 1.4652 | 34.74% |
 | Crossed DDM | 5,073,556 | 1.2336 | 20.69% |
 
-[build/adoption/evidence.rds](build/adoption/evidence.rds) contains configurations,
+[build/adoption/evidence.rds](../build/adoption/evidence.rds) contains configurations,
 complete summary diagnostics, hashes, source identity, callback seconds and stage
 costs for construction, warm-up and production. No full draw files were retained.
 Focused checks cover fixed-kernel stationarity, overflow rejection, caches, cost
@@ -529,12 +529,12 @@ Single-seed development results do not imply a uniformly better fixed kernel or
 universally optimal tuning.
 
 Full experiment records, profiles and exact experimental sources are retained in
-[build/conditional-followup/evidence.rds](build/conditional-followup/evidence.rds).
+[build/conditional-followup/evidence.rds](../build/conditional-followup/evidence.rds).
 The original conditional study is in
-[build/conditional/evidence.rds](build/conditional/evidence.rds). Detailed earlier
+[build/conditional/evidence.rds](../build/conditional/evidence.rds). Detailed earlier
 reports, removed implementations and the original EMC2 comparison are preserved
 in commit `9021a48`. Current executable fixture instructions are in
-[examples/benchmarks/README.md](examples/benchmarks/README.md).
+[examples/benchmarks/README.md](../examples/benchmarks/README.md).
 
 The refresh ordering follows the requirements for
 [Metropolis–Hastings within partially collapsed Gibbs](https://arxiv.org/abs/1309.3217):
@@ -654,7 +654,7 @@ The [2026 bridge diagnostics analysis](https://arxiv.org/html/2508.14487v3)
 informs the actual bridge-contribution mean ESS and conditional MCSE. Its
 score-matching proposal requires gradients that BYOM's value-only interface
 does not supply. The retained exact conditional/power transformations and their
-primary references are described in [DESIGN.md](DESIGN.md).
+primary references are described in [DESIGN.md](../DESIGN.md).
 
 EMC2's old bridge was inspected rather than imported. Its second-split indexing
 repeats the first split, covariance projection/flooring changes the target, and
@@ -1003,11 +1003,11 @@ higher in that family (5.99 versus 4.33).
 Sampling paid 72,901,972 participant likelihood rows. Fixture checks paid another
 2,712 rows, including the setup probe; these are outside the sampling table.
 EMC2 counters run only in a temporary build. No production sampler code changed.
-The [evidence artifact](build/joint-move-20261012/evidence.rds) retains scripts,
+The [evidence artifact](../build/joint-move-20261012/evidence.rds) retains scripts,
 instrumentation, source snapshots/hashes, logs, stage costs and every coordinate's
-diagnostics. Flat results are in [summary.csv](build/joint-move-20261012/summary.csv),
-[families.csv](build/joint-move-20261012/families.csv) and
-[coordinates.csv](build/joint-move-20261012/coordinates.csv).
+diagnostics. Flat results are in [summary.csv](../build/joint-move-20261012/summary.csv),
+[families.csv](../build/joint-move-20261012/families.csv) and
+[coordinates.csv](../build/joint-move-20261012/coordinates.csv).
 
 ## Windowed adaptation and chain execution (2026-10-13)
 
@@ -1119,9 +1119,9 @@ rejected at loading.
 
 Compact experiment configurations, per-coordinate diagnostics, costs, timing,
 source patches and fixture provenance are in
-[the evidence archive](build/adaptation-20261012/evidence.tar.gz).
-[Summary](build/adaptation-20261012/summary.csv) and
-[family results](build/adaptation-20261012/families.csv) include unsuccessful trials.
+[the evidence archive](../build/adaptation-20261012/evidence.tar.gz).
+[Summary](../build/adaptation-20261012/summary.csv) and
+[family results](../build/adaptation-20261012/families.csv) include unsuccessful trials.
 Recorded fits and the analytic probes spent 434,834,598 likelihood rows;
 scaling-fixture reference generation spent a further 17,760 rows.
 
@@ -1226,9 +1226,9 @@ still lacks a general convergence argument for its continued adaptation.
 
 Scripts, source patches, exact configurations, fixture provenance, draw hashes,
 per-coordinate diagnostics and all stage/callback counters are retained in
-[the evidence archive](build/exogenous-20261013/evidence.tar.gz).
-[Summary](build/exogenous-20261013/summary.csv) and
-[family results](build/exogenous-20261013/families.csv) include every empirical
+[the evidence archive](../build/exogenous-20261013/evidence.tar.gz).
+[Summary](../build/exogenous-20261013/summary.csv) and
+[family results](../build/exogenous-20261013/families.csv) include every empirical
 trial. No posterior draw arrays or experimental binaries are retained. The 38 empirical
 fits and four analytic probes spent 239,105,481 likelihood rows. Only the
 calibrated bank was evaluated across all six benchmarks; the anchor trials cover
@@ -1305,9 +1305,9 @@ nonlinear maps and ended learning before retaining draws.
 
 Configurations, per-coordinate diagnostics, stage and mechanism costs, source
 patches and immutable fixtures are in
-[the evidence archive](build/lba-geometry-20261013/evidence.tar.gz).
-[Summary](build/lba-geometry-20261013/summary.csv) and
-[family results](build/lba-geometry-20261013/families.csv) include all empirical
+[the evidence archive](../build/lba-geometry-20261013/evidence.tar.gz).
+[Summary](../build/lba-geometry-20261013/summary.csv) and
+[family results](../build/lba-geometry-20261013/families.csv) include all empirical
 trials. The 79 empirical fits, one initialization prefix and two analytic probes
 spent 338,202,646 likelihood rows. The final LBA rerun reproduced the earlier
 conditional-map draw hash after cleanup; both actual runs are charged.
@@ -1353,9 +1353,9 @@ likelihood cost. The full-block configuration is not a general replacement for
 the existing local update mixture. The active sampler was unchanged.
 
 The six runs spent 154,433,849 likelihood rows.
-[Overall comparisons](build/fullslice-20261013/comparison.csv) and
-[family comparisons](build/fullslice-20261013/family-comparison.csv) retain the
-full results. [The evidence archive](build/fullslice-20261013/evidence.tar.gz)
+[Overall comparisons](../build/fullslice-20261013/comparison.csv) and
+[family comparisons](../build/fullslice-20261013/family-comparison.csv) retain the
+full results. [The evidence archive](../build/fullslice-20261013/evidence.tar.gz)
 contains the exact source patch, configuration, fixture provenance, scripts,
 per-coordinate diagnostics, stage and mechanism costs, hashes and baseline
 records. No fitted posterior draws or experimental binaries are retained.
@@ -1469,11 +1469,11 @@ not from-scratch empirical efficiency.
 
 The 53 empirical fits and four analytic probes spent 621,250,522 likelihood rows.
 The final six-model configuration accounts for 122,438,628 of those rows.
-[Summary](build/transport-refinement-20261013/summary.csv),
-[overall comparisons](build/transport-refinement-20261013/comparison.csv),
-[family comparisons](build/transport-refinement-20261013/family-comparison.csv) and
-[local costs and weights](build/transport-refinement-20261013/local-cost-comparison.csv)
-retain the results. [The evidence archive](build/transport-refinement-20261013/evidence.tar.gz)
+[Summary](../build/transport-refinement-20261013/summary.csv),
+[overall comparisons](../build/transport-refinement-20261013/comparison.csv),
+[family comparisons](../build/transport-refinement-20261013/family-comparison.csv) and
+[local costs and weights](../build/transport-refinement-20261013/local-cost-comparison.csv)
+retain the results. [The evidence archive](../build/transport-refinement-20261013/evidence.tar.gz)
 keeps both the original and revised configurations, the complete reproducible
 source patch, runner, fixtures, compact diagnostics and analytic probes.
 Experimental binaries and full posterior draws are not retained.
@@ -1508,12 +1508,12 @@ adaptation and rejected-proposal rows are charged.
 
 | Model | Seconds | Likelihood rows | Min bulk ESS | Max Rhat | ESS per row ratio | Rows per callback / grouped fraction |
 |---|---:|---:|---:|---:|---:|---:|
-| [DDM25](build/frozen-efficiency-20261013/independent-fixed-ddm25.rds) | 11.880 | 2,357,630 | 636.32 | 1.00483 | 1.303 | 1.152 / 14.10% |
-| [DDM100](build/frozen-efficiency-20261013/independent-fixed-ddm100.rds) | 43.487 | 9,163,227 | 341.38 | 1.01805 | 1.271 | 1.140 / 13.21% |
-| [LNR](build/frozen-efficiency-20261013/independent-fixed-lnr.rds) | 21.610 | 2,541,698 | 305.10 | 1.01222 | 1.518 | 1.391 / 30.43% |
-| [LBA](build/frozen-efficiency-20261013/independent-fixed-lba.rds) | 24.959 | 2,817,420 | 420.39 | 1.00889 | 7.395 | 1.342 / 27.22% |
-| [Crossed 8 x 5](build/frozen-efficiency-20261013/independent-fixed-crossed.rds) | 7.419 | 7,585,544 | 696.12 | 1.00740 | 0.813 | 1.157 / 14.67% |
-| [Crossed 32 x 20](build/frozen-efficiency-20261013/independent-fixed-crossed32x20.rds) | 49.531 | 98,377,112 | 581.59 | 1.00554 | 1.479 | 1.136 / 12.89% |
+| [DDM25](../build/frozen-efficiency-20261013/independent-fixed-ddm25.rds) | 11.880 | 2,357,630 | 636.32 | 1.00483 | 1.303 | 1.152 / 14.10% |
+| [DDM100](../build/frozen-efficiency-20261013/independent-fixed-ddm100.rds) | 43.487 | 9,163,227 | 341.38 | 1.01805 | 1.271 | 1.140 / 13.21% |
+| [LNR](../build/frozen-efficiency-20261013/independent-fixed-lnr.rds) | 21.610 | 2,541,698 | 305.10 | 1.01222 | 1.518 | 1.391 / 30.43% |
+| [LBA](../build/frozen-efficiency-20261013/independent-fixed-lba.rds) | 24.959 | 2,817,420 | 420.39 | 1.00889 | 7.395 | 1.342 / 27.22% |
+| [Crossed 8 x 5](../build/frozen-efficiency-20261013/independent-fixed-crossed.rds) | 7.419 | 7,585,544 | 696.12 | 1.00740 | 0.813 | 1.157 / 14.67% |
+| [Crossed 32 x 20](../build/frozen-efficiency-20261013/independent-fixed-crossed32x20.rds) | 49.531 | 98,377,112 | 581.59 | 1.00554 | 1.479 | 1.136 / 12.89% |
 
 Family results retain substantial losses hidden by the overall minimum.
 Population-mean minimum ESS per row falls 33.2% on DDM25 and 50.3% on DDM100,
@@ -1526,17 +1526,17 @@ within 2.5% of the online results and mean differences within 1.27 combined
 Monte Carlo standard errors, so a substantially wider marginal distribution
 does not explain their slower ESS.
 
-The [runner](build/frozen-efficiency-20261013/run.R),
-[setup](build/frozen-efficiency-20261013/setup.R),
-[baseline records](build/frozen-efficiency-20261013/reference/baseline/),
-[local kernel](build/frozen-efficiency-20261013/independence-radial-kernels.cpp)
-and [fixed-mean sampler](build/frozen-efficiency-20261013/sampler-fixed-only.cpp)
+The [runner](../build/frozen-efficiency-20261013/run.R),
+[setup](../build/frozen-efficiency-20261013/setup.R),
+[baseline records](../build/frozen-efficiency-20261013/reference/baseline/),
+[local kernel](../build/frozen-efficiency-20261013/independence-radial-kernels.cpp)
+and [fixed-mean sampler](../build/frozen-efficiency-20261013/sampler-fixed-only.cpp)
 retain the measured configuration. The table retains the original measured
 costs. Removing unused adaptation refits subsequently reduced DDM25 to
 2,340,222 rows, saving 17,408, with identical draw and map hashes in the
-[consolidated run](build/frozen-efficiency-20261013/selected-ddm25.rds).
+[consolidated run](../build/frozen-efficiency-20261013/selected-ddm25.rds).
 
-The [consolidated analytic probe](build/frozen-efficiency-20261013/analytic-selected.rds)
+The [consolidated analytic probe](../build/frozen-efficiency-20261013/analytic-selected.rds)
 spent 108,804 likelihood rows and reached a maximum moment discrepancy of 1.648
 estimated standard errors, with 500 warm-up, 1,000 discarded adaptation and
 3,072 retained sweeps. Existing native sampler/checkpoint, stationarity, guide,
@@ -1576,7 +1576,7 @@ lower. Large-cross participant-scale ESS per row is 37.9% lower. Its `log_sv`
 scale draws have 27.9% greater SD than the online run, while the means differ by
 1.41 combined Monte Carlo errors; the observed tail coverage differs. Small-cross
 mean and item families lose about 10–13%, mostly from preliminary cost. The full
-[family comparison](build/frozen-efficiency-20261013/candidate-family-comparison.csv)
+[family comparison](../build/frozen-efficiency-20261013/candidate-family-comparison.csv)
 also records production-only ratios, phase costs, callbacks and batching.
 
 The affine replacement alone improved LBA and crossed models but lost DDM100
@@ -1598,7 +1598,7 @@ skew-banana targets, both directions of the maps, and their Jacobians. Its
 sources and outputs are retained with the experiments. The consolidated native
 sampler/checkpoint and transition checks passed. Checkpoints now use format 8.
 
-The [runner](build/frozen-efficiency-20261013/run.R) and compact
+The [runner](../build/frozen-efficiency-20261013/run.R) and compact
 `four-guided-scalar-*.rds` records retain the selected runs. Experimental source
 variants and per-run paid-row records remain under
 `build/frozen-efficiency-20261013/`; compiled experimental artifacts are removed.
@@ -1672,10 +1672,10 @@ Expected squared jumping distance measures short-range movement rather than
 long-run ESS; see [Schmon and Gagnon (2022)](https://doi.org/10.1007/s11222-022-10080-8).
 No transition or sampling frequency was changed in this audit.
 
-[Coordinate comparison](build/population-movement-20261014/comparison.csv),
-[individual update measurements](build/population-movement-20261014/coordinate-movement.csv),
-[within-sweep overlap](build/population-movement-20261014/within-sweep-overlap.csv),
-and [costs and diagnostics](build/population-movement-20261014/summary.csv) retain
+[Coordinate comparison](../build/population-movement-20261014/comparison.csv),
+[individual update measurements](../build/population-movement-20261014/coordinate-movement.csv),
+[within-sweep overlap](../build/population-movement-20261014/within-sweep-overlap.csv),
+and [costs and diagnostics](../build/population-movement-20261014/summary.csv) retain
 the results. The same directory contains the source patch, instrumented source,
 runner and compact per-model records. Reproduce from LMM with
 `python3 build/population-movement-20261014/instrument.py` followed by
@@ -1693,7 +1693,7 @@ The rule compares fitted-location movement per likelihood row with the net
 movement of local and covariance updates. It retains a block when any of its
 coordinates benefits, smooths the rates and frequency across learning windows,
 and has no model labels, performance thresholds or elimination step.
-[CONTROLLER.md](CONTROLLER.md) gives the calculation and deterministic schedule.
+[CONTROLLER.md](../CONTROLLER.md) gives the calculation and deterministic schedule.
 
 All six benchmarks used four chains, eight cores, 500 warmup, 1,000 adaptation
 and 3,500 retained iterations. Seeds were 20260924, except LBA used 927.
@@ -1738,9 +1738,9 @@ than relying on an adaptive-Gibbs convergence argument; the failure examples in
 continued adaptation, which is absent here. Each scheduled corrected kernel
 and each skipped identity step preserve the same posterior.
 
-[Summary](build/fixed-frequency-20261014/adaptive-summary.csv),
-[family results](build/fixed-frequency-20261014/adaptive-families.csv), and
-[coordinate results](build/fixed-frequency-20261014/adaptive-coordinates.csv)
+[Summary](../build/fixed-frequency-20261014/adaptive-summary.csv),
+[family results](../build/fixed-frequency-20261014/adaptive-families.csv), and
+[coordinate results](../build/fixed-frequency-20261014/adaptive-coordinates.csv)
 retain the comparisons. The summary includes production cost, callbacks,
 callback seconds, same-factor batching and wall time. The six new fits charge
 116,227,767 likelihood rows. A DDM25 replay after generalizing the location
@@ -1787,9 +1787,9 @@ All declared families have minimum bulk ESS above 434 and maximum Rhat below
 the single-seed ESS differences and wall times include changed trajectories.
 The timing comparison does not isolate the removed controller work.
 
-[Summary](build/window-clock-20261014/clock-summary.csv),
-[family results](build/window-clock-20261014/clock-families.csv) and
-[coordinate results](build/window-clock-20261014/clock-coordinates.csv) retain
+[Summary](../build/window-clock-20261014/clock-summary.csv),
+[family results](../build/window-clock-20261014/clock-families.csv) and
+[coordinate results](../build/window-clock-20261014/clock-coordinates.csv) retain
 the measurements. The summary includes production rows, physical callbacks,
 callback seconds, mean rows per callback and the fraction in same-factor batches
 larger than one. These six fits charge 115,315,253 likelihood rows, including
@@ -1819,7 +1819,7 @@ likelihood-row counts exactly. Final shadow fits fall from 525 to 500, 399 to 38
 and 13,440 to 12,800. Wall times are 12.43, 22.32 and 50.08 seconds, compared with
 12.41, 22.17 and 49.96 seconds; this audit establishes no measurable speedup.
 
-[Results](build/cleanup-20261014/cleanup-summary.csv) include callbacks, callback
+[Results](../build/cleanup-20261014/cleanup-summary.csv) include callbacks, callback
 seconds, same-factor batching and preparatory/production costs. The replays charge
 97,418,334 likelihood rows, comprising 39,285,679 preparatory and 58,132,655
 retained-sampling rows. Compact records, source patches and runners are in the
@@ -1903,9 +1903,9 @@ the readiness state and actual phase counters. Retention releases the fitting
 buffers and does not assess readiness. The installed R API reports phase lengths,
 readiness histories and check time in `fit$learning`.
 
-[Summary](build/adaptive-phases-20261015/final-summary.csv),
-[family results](build/adaptive-phases-20261015/final-families.csv) and
-[coordinate results](build/adaptive-phases-20261015/final-coordinates.csv.gz)
+[Summary](../build/adaptive-phases-20261015/final-summary.csv),
+[family results](../build/adaptive-phases-20261015/final-families.csv) and
+[coordinate results](../build/adaptive-phases-20261015/final-coordinates.csv.gz)
 record the comparisons. The summary includes production cost, callbacks,
 callback seconds, mean rows per same-factor callback, grouped-row fraction and
 wall time. Compact records retain the options, library hashes, phase histories
@@ -2009,8 +2009,8 @@ previous draw hashes exactly, using 2,156,256 and 2,306,683 rows respectively.
 The final constructor and removal of unused guide learning also preserve the
 three successful single-subject draw hashes.
 
-[Summary](build/single-subject-20261017/summary.csv) and
-[coordinate diagnostics](build/single-subject-20261017/coordinates.csv) retain
+[Summary](../build/single-subject-20261017/summary.csv) and
+[coordinate diagnostics](../build/single-subject-20261017/coordinates.csv) retain
 cost breakdowns, callback seconds, ESS and Rhat. Compact records include priors,
 seeds, phase histories and library hashes. The source patches and instrumented
 EMC2 installation are in the same directory. From LMM, run
@@ -2043,7 +2043,7 @@ an integration check, not an efficiency or convergence comparison. The existing
 BYOM coefficient-model and EMC2 mapping/posterior checks passed.
 
 Scripts, native reference values and logs are in
-[build/trends-20261017](build/trends-20261017). From LMM, run
+[build/trends-20261017](../build/trends-20261017). From LMM, run
 `Rscript build/trends-20261017/check.R`, `kernels-check.R` or `integration.R`
 with the same directory prefix for the latter two. The integration EMC2 library
 is private to that directory; the default native EMC2 installation is unchanged.
@@ -2091,7 +2091,7 @@ participants across independent processes.
 
 Reproduce from LMM with `Rscript build/sequential-20261017/check.R`, followed by
 `more.R`, `diffusion.R` or `timing.R` in that same directory. Scripts and compact
-logs are in [build/sequential-20261017](build/sequential-20261017). EMC2 is installed
+logs are in [build/sequential-20261017](../build/sequential-20261017). EMC2 is installed
 only in the private integration library under `build/trends-20261017/library`.
 Custom ordered kernels with only a full-history callback still require an
 incremental implementation before they can use generated feedback.
@@ -2179,3 +2179,28 @@ are in `run/population-axis/audit` on R26. The allocation calculation uses one
 background vector and one diagonal gain vector. A 768-coordinate arithmetic
 probe on R26 took 0.45 ms per solve, compared with 28.3 ms for the dense
 calculation, with maximum probability difference below 2e-16.
+
+## Native fixture validation
+
+The first native runs used 24 candidate vectors per factor, spanning ordinary
+parameters and support boundaries. Maximum absolute differences from the
+original Python/native likelihoods were 6.37e-12 (DDM25), 2.82e-11 (LNR), and
+5.68e-14 (crossed DDM). Actual parity values and row counts are in the run's
+separate parity JSON; sampler costs exclude those validation evaluations.
+
+Unary diagnostics include all six original families: native hierarchy coordinates,
+reported means/variances/covariances/correlations, participant-cloud features,
+conditional population means, log densities, and every participant parameter.
+Crossed diagnostics include each fixed block, each effect family, all log scales
+and correlations, and each factor's and total log likelihood. The native runner
+also reports some additional families, identified by name in the JSON.
+
+Likelihood factor rows include discovery, construction, warmup, rejected proposals
+and retained sampling. Observation rows follow the historical contract: DDM trial
+counts and LNR multiplicity-weighted trial counts. The first LNR run originally
+counted compressed trial rows; its total weighted count was recovered exactly
+from per-factor counters and immutable multiplicities, without another sampling
+run. Its per-stage counts remain explicitly labelled `compressed_trial_rows`,
+because a stage-by-factor table was not recorded. Factor rows and all batching
+and callback statistics are unaffected. Future runs use weighted observation
+counts directly. Checkpoints of that first run preserve its original counters.

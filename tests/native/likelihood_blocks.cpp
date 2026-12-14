@@ -55,12 +55,12 @@ void projected_callbacks() {
     state.covariance.resize(rows, 0);
     state.predictors = m.predictors(state.fixed, state.effects);
     Scorer serial(m, {provider}), native(m, {provider}, 8, 0);
-    state.loglik = serial.panel(state.predictors, "projection", "test");
+    state.loglik = serial.panel(state.predictors, "projection", Stage::production);
     for (int f = 0; f < 3; ++f) {
         const Vec oracle = expected(f, state.predictors[f]);
         require((state.loglik.col(f) - oracle).norm() < 1e-12,
                 "serial score reordered selected columns incorrectly");
-        require((native.score(f, state.predictors[f], "projection", "test") - oracle).norm() < 1e-12,
+        require((native.score(f, state.predictors[f], "projection", Stage::production) - oracle).norm() < 1e-12,
                 "parallel score reordered selected columns incorrectly");
     }
     require(native_calls == 24, "parallel score did not split callbacks across eight workers");
@@ -71,7 +71,7 @@ void projected_callbacks() {
     std::vector<int> chains(rows);
     std::iota(chains.begin(), chains.end(), 0);
     const auto panel_before = native.cost.factor_rows;
-    const Mat changed = native.changed_panel({0, 1, 2}, state, proposed, chains, "projection", "test");
+    const Mat changed = native.changed_panel({0, 1, 2}, state, proposed, chains, "projection", Stage::production);
     for (int f = 0; f < 3; ++f)
         require((changed.col(f) - expected(f, proposed[f])).norm() < 1e-12,
                 "native panel projected columns or unchanged rows incorrectly");
@@ -80,7 +80,7 @@ void projected_callbacks() {
             "panel charged for an unchanged likelihood input");
     const auto single_before = serial.cost.factor_rows;
     const Vec direct = serial.changed(1, state.predictors[1], proposed[1], state.loglik.col(1),
-                                      "projection", "test");
+                                      "projection", Stage::production);
     require((direct - changed.col(1)).norm() < 1e-12 && serial.cost.factor_rows - single_before == rows - 1,
             "single-factor cache ignored the provider's selected columns");
     const auto before = serial.cost.factor_rows;
@@ -303,11 +303,11 @@ int main() {
                 const std::vector<int> methods(2, method);
                 if (collapsed)
                     collapsed_update(m, scorer, state, rngs, 0, scales, methods,
-                                     proposal, proposal, "likelihood-block-test");
+                                     proposal, proposal, Stage::production);
                 else {
                     LevelExecutor levels(scorer, chains, 1);
                     levels.update(state, rngs, 0, scales, methods,
-                                  proposal, proposal, "likelihood-block-test");
+                                  proposal, proposal, Stage::production);
                 }
                 const std::string label = std::string(collapsed ? "collapsed " : "conditional ") +
                                           std::vector<std::string>{"qPCN", "slice", "independence"}[method];
@@ -331,7 +331,7 @@ int main() {
             for (int c = 0; c < chains; ++c) rngs.emplace_back(561001 + c);
             LevelExecutor levels(scorer, chains, 1);
             const auto stats = levels.update(state, rngs, 0, Vec::Constant(2, .7),
-                std::vector<int>(2, method), proposal, proposal, "batch-block-test", {}, nullptr, 2);
+                std::vector<int>(2, method), proposal, proposal, Stage::production, {}, nullptr, 2);
             worst = std::max(worst, stationary(m, hierarchical, state, true, "batched symmetric blocks"));
             require(paid == scorer.cost.factor_rows && paid == stats.rows,
                     "batched block rows were miscounted");

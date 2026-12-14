@@ -231,9 +231,9 @@ void directional_stationarity() {
             if (std::log(uniform(rng[0])) > s.loglik.sum()) continue;
             const Vec before = features(s);
             if (method == "local HMC")
-                local_hmc_sweep(m, s, rng, levels, hmc, 1, "audit", stats);
+                local_hmc_sweep(m, s, rng, levels, hmc, 1, Stage::production, stats);
             else
-                directional_update(m, sc, s, rng, r, 0, "production");
+                directional_update(m, sc, s, rng, r, 0, Stage::production);
             const Vec delta = features(s) - before;
             sum += delta;
             ss += delta.cwiseProduct(delta);
@@ -288,7 +288,7 @@ void population_axes_audit() {
     }
     start.predictors = m.predictors(start.fixed, start.effects);
     Scorer scorer(m, {{likelihood, {}}});
-    start.loglik = scorer.panel(start.predictors, "initial", "audit");
+    start.loglik = scorer.panel(start.predictors, "initial", Stage::production);
     auto axes = population_axes(m);
     require(axes.size() == 3 && axes[1].factors.size() == 1, "unexpected scalar proposal support");
     for (int j = 0; j < 3; ++j) {
@@ -339,9 +339,9 @@ void batched_transitions() {
     chart.gradients.assign(G, Vec::Constant(1, -.2));
     chart.precisions.assign(G, Mat::Constant(1, 1, 4.));
     Guide guide{{chart}};
-    std::deque<TransportState> history;
+    TransportHistory history;
     for (int i = 0; i < 64; ++i)
-        history.emplace_back(stationary_starts(m, 4, 99120 + i));
+        history.push_back(std::make_shared<TransportState>(stationary_starts(m, 4, 99120 + i)));
     for (int batch : {2, 4, 8}) {
         LocalTransport transport(m, guide, history, 8, Vec::Ones(1), batch);
         for (int method : {0, 1, 2, 3}) {
@@ -354,7 +354,7 @@ void batched_transitions() {
             std::vector<RNG> rngs;
             for (int c = 0; c < C; ++c) rngs.emplace_back(9012 + c);
             const auto stats = levels.update(next, rngs, 0, Vec::Constant(G, .7),
-                std::vector<int>(G, std::min(method, 2)), guide, guide, "audit", {},
+                std::vector<int>(G, std::min(method, 2)), guide, guide, Stage::production, {},
                 method == 3 ? &transport : nullptr, batch);
             const std::string name = "batch " + std::to_string(batch) + " method " + std::to_string(method);
             stationary_transition(name.c_str(), m, start, next);
@@ -371,7 +371,7 @@ void batched_transitions() {
                 State serial_next = start;
                 for (int c = 0; c < C; ++c) rngs[c].seed(9012 + c);
                 serial_levels.update(serial_next, rngs, 0, Vec::Constant(G, .7),
-                    std::vector<int>(G, 2), guide, guide, "audit", {}, &transport, batch);
+                    std::vector<int>(G, 2), guide, guide, Stage::production, {}, &transport, batch);
                 require((next.effects.array() == serial_next.effects.array()).all() &&
                         (next.covariance.array() == serial_next.covariance.array()).all() &&
                         serial.cost.factor_rows == paid,
@@ -407,7 +407,7 @@ int main() {
         next = start;
         auto before = scorer.cost.factor_rows;
         collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {method, method}, guide, guide,
-                         "audit");
+                         Stage::production);
         stationary_transition(method == 2 ? "collapsed iSIR" :
                               method == 1 ? "collapsed slice" : "collapsed MH", m, start, next);
         if (method == 2)
@@ -418,25 +418,25 @@ int main() {
     for (int method : {0, 1, 2}) {
         next = start;
         auto before = scorer.cost.factor_rows;
-        levels.update(next, rngs, 0, Vec::Constant(2, .7), {method, method}, guide, guide, "audit");
+        levels.update(next, rngs, 0, Vec::Constant(2, .7), {method, method}, guide, guide, Stage::production);
         stationary_transition(method == 2 ? "conditional iSIR" :
                               method == 1 ? "conditional slice" : "conditional MH", m, start, next);
         if (method == 2)
             require(scorer.cost.factor_rows - before == 16 * start.chains(),
                     "conditional iSIR likelihood rows differ");
         collapsed_update(m, scorer, next, rngs, 0, Vec::Constant(2, .7), {method, method},
-                         guide, guide, "audit");
+                         guide, guide, Stage::production);
         gibbs_sweeps(m, next, rngs, 4, false);
         stationary_transition("conditional with collapsed and hierarchy refresh", m, start, next);
     }
     next = start;
-    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Vec::Ones(1), "audit");
+    scalar_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Vec::Ones(1), Stage::production);
     stationary_transition("scalar transport", m, start, next);
     next = start;
-    hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), .1, "audit");
+    hamiltonian_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), .1, Stage::production);
     stationary_transition("surrogate Hamiltonian transport", m, start, next);
     next = start;
-    coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), "audit");
+    coordinate_transport(m, scorer, next, rngs, 0, guide, transport_geometry(m, 0, guide), Mat::Identity(1, 1), Vec::Constant(1, .3), Stage::production);
     stationary_transition("coordinate Hamiltonian transport", m, start, next);
     next = start;
     LocalHMCTuning hmc;
@@ -447,7 +447,7 @@ int main() {
     hmc.charts = {{std::vector<LocalHMCChart>(2,fitted_chart)}};
     std::vector<KernelStats> stats(1);
     const auto rows = scorer.cost.factor_rows;
-    local_hmc_sweep(m,next,rngs,levels,hmc,1,"audit",stats,3);
+    local_hmc_sweep(m,next,rngs,levels,hmc,1,Stage::production,stats,3);
     stationary_transition("local HMC",m,start,next);
     require(scorer.cost.factor_rows-rows == 3*start.chains()*m.factor_count(),
             "local HMC likelihood rows differ");

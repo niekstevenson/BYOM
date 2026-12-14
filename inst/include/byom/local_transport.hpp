@@ -13,6 +13,10 @@ struct TransportState {
     template<class A> void serialize(A& a) { a(fixed, effects, covariance); }
 };
 
+// A snapshot can belong to both the rolling window and the thinned training sample.
+using Snapshot = std::shared_ptr<const TransportState>;
+using TransportHistory = std::deque<Snapshot>;
+
 class LocalTransport {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -23,7 +27,7 @@ public:
         Vec weights;
     };
     LocalTransport();
-    LocalTransport(const Model&, const Guide&, const std::deque<TransportState>&, int cores,
+    LocalTransport(const Model&, const Guide&, const TransportHistory&, int cores,
                    const Vec& collapsed, int collapsed_batch = 1);
     LocalTransport(LocalTransport&&) noexcept;
     LocalTransport& operator=(LocalTransport&&) noexcept;

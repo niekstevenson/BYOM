@@ -1,175 +1,162 @@
-\name{BYOM}
-\alias{BYOM}
+\name{byom_model}
 \alias{byom_model}
 \alias{byom_graph}
 \alias{design_matrix}
-\alias{sample_mcmc}
-\alias{diagnostics}
-\alias{native_likelihood}
-\title{Native sampling for factorized Gaussian mixed models}
-\description{BYOM constructs additive Gaussian hierarchies and samples using
-native, batched, value-only likelihood callbacks with Huang--Wand or LKJ covariance priors.}
+\title{Specify a mixed model}
+\description{
+Use \code{byom_model()} to write one formula for each model parameter.
+For example, \code{drift ~ condition + (1 + condition | participant)}
+lets both the baseline drift rate and the effect of condition vary
+across participants.
+
+Use \code{\link{sample_prior}} to explore what the model predicts about
+its parameters before seeing the data. To estimate the parameters from
+data, supply a likelihood and call \code{\link{sample_mcmc}}.
+}
 \usage{
 byom_model(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
   fixed_prior_scale = 10, huang_wand_df = 2, huang_wand_scale = 1,
   observation_count = 1L, target_id = "", contrasts = list(),
-  links = character(), offset = 0, multiplier = 1, covariance = NULL)
+  links = character(), offset = 0, multiplier = 1, covariance = NULL,
+  observed = NULL)
 byom_graph(response_names, factors, fixed = list(), random = list(),
   likelihoods = list(), target_id = "", associations = list(), shifts = list(),
   data = NULL, grouping = character(), links = character(),
-  offset = 0, multiplier = 1, covariance = NULL)
+  offset = 0, multiplier = 1, covariance = NULL, observed = NULL)
 design_matrix(formula, data, contrasts = list())
-native_likelihood(pointer, observations = NULL)
-sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
-  seed = 20260812,
-  adapt = 4096L, store_predictors = FALSE,
-  checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
-  progress = interactive(), cores = 1L,
-  transport_acceptance = 0.65, coordinate_acceptance = 0.75,
-  collapsed_batch = 1L, rhat = 1.1, ess = NULL, max_iterations = NULL)
-diagnostics(x)
 }
 \arguments{
-\item{observations}{Optional original observation metadata for assessment. Columns \code{.factor} and \code{.observation} give the provider data index and unweighted pointwise column. Compressed duplicates repeat these indices. Additional columns retain grouping labels; \code{.response} columns identify observed outcomes. Set attribute \code{ordered = TRUE} for response-dependent histories contained within each factor.}
-
-\item{transport_acceptance, coordinate_acceptance}{Target acceptance probabilities,
-strictly between zero and one, for surrogate Hamiltonian and joint coordinate
-step sizes, respectively. Higher targets generally lead to smaller steps.
-Geometry, step sizes, collapsed/conditional sweep allocation and coordinate
-frequencies are learned during warmup and adaptation, then frozen before retained
-sampling. Final values are returned in
-\code{transport_diagnostics}.}
-\item{collapsed_batch}{Number of random-effect levels proposed concurrently in a
-collapsed sweep. One gives the sequential update. Larger batches receive an
-exact joint acceptance correction using the collapsed prior, with no additional
-likelihood evaluations. The shared thread pool remains capped by \code{cores}.}
-\item{formulas, formula}{A formula, string, or named collection of parameter formulas.}
-\item{data}{A data frame, one row per likelihood factor. For byom_graph this is
-aligned reporting metadata required for formula queries, optional otherwise;
-numerical designs remain explicit.}
-\item{grouping}{Names of grouping columns in an explicit graph's reporting data.
-Required for formula queries when the graph has random terms, and for mapped
+\item{formulas, formula}{Supply a formula or string to
+\code{design_matrix()}. For \code{byom_model()}, supply one formula
+or a list of formulas, one per model parameter.}
+\item{data}{A data frame with one row per likelihood factor, often
+one trial. For \code{byom_graph()}, supply the corresponding predictor
+and grouping columns to use formulas in \code{\link{draws}}.}
+\item{grouping}{Names of grouping factors in the reporting data for an explicit graph.
+Required for formula queries when the graph has random-effects terms, and for mapped
 population variance/covariance/correlation.}
-\item{links}{Identity by default. Identity, exp, probit or logit, supplied as one
-common value, one per parameter, or a named subset. Declared once for reporting;
-these must match the native likelihood provider's parameter interpretation.}
-\item{offset, multiplier}{Affine constants after linking, with the same naming
-rule as links: natural parameter = offset + multiplier times link(eta).}
-\item{likelihood, likelihoods}{One native provider or a list of providers. May be omitted for prior draws and parameter mapping; posterior sampling requires a provider for every factor.}
-\item{associations, shifts}{Optional certified structural declarations for an explicit graph. Associations contain name, fixed and term indices, and a list of coefficient maps. Shifts contain name, positive and negative term indices, and their direction vectors. Indices are one-based.}
-\item{fixed_prior_mean, fixed_prior_scale}{Mean and standard deviation for independent Gaussian coefficients in the formula constructor.}
-\item{covariance}{A \code{\link{huang_wand}()} or \code{\link{lkj}()} prior,
-or a named list by grouping factor or term.}
-\item{huang_wand_df, huang_wand_scale}{Huang--Wand degrees of freedom and scale.}
+\item{links}{Transformation for reporting each parameter. Choose
+\code{"identity"} (default), \code{"exp"}, \code{"probit"} or
+\code{"logit"}. Supply one value for all parameters, one per parameter
+or a named subset.}
+\item{offset, multiplier}{Constants in
+\code{offset + multiplier * link(value)}. Specify them as for \code{links}.}
+\item{likelihood, likelihoods}{A compiled likelihood for \code{byom_model()}
+or a list of likelihoods for \code{byom_graph()}. For prior draws you
+can omit the likelihood. For fitting, supply one for every factor.}
+\item{associations, shifts}{Optional definitions of joint changes that
+preserve the linear predictors in an explicit graph. Associations specify
+a name, fixed and random term indices and coefficient maps. Shifts specify
+a name, positive and negative term indices and direction vectors.
+Use one-based indices.}
+\item{fixed_prior_mean, fixed_prior_scale}{Mean and standard deviation of
+the independent Gaussian priors for fixed effects in the formula model.}
+\item{covariance}{Prior for variation across levels. Use
+\code{\link{huang_wand}()} (default), \code{\link{lkj}()} or
+\code{\link{covariance_model}()}. Supply a named list to set different
+priors by grouping factor or random-effects term.}
+\item{observed}{Continuous measurements jointly modelled with the random
+coefficients. Supply a named matrix or data frame with one row per level,
+as in \code{\link{coefficient_model}}. With multiple random terms, use a
+list named by term or unambiguous grouping factor, for example
+\code{list(participant = scores)}. Measurements follow the random
+coefficients in each covariance matrix. Their means have the formula
+model's fixed-effect prior or a Gaussian prior with mean zero and
+standard deviation 10 in \code{byom_graph()}.}
+\item{huang_wand_df, huang_wand_scale}{Degrees of freedom and scale of the
+default Huang--Wand prior. Omit both arguments when you supply
+\code{covariance}.}
 \item{observation_count}{Number of elementary observations represented by each factor.}
-\item{target_id}{Stable target identifier, required for checkpointing.}
+\item{target_id}{A unique name for this model, data and priors. Set it to save checkpoints.}
 \item{contrasts}{Named list of factor contrast matrices. For \code{design_matrix},
 contrast functions or their names are also accepted, as in \code{stats::model.matrix}.}
-\item{response_names}{Names of the complete predictor vector consumed by each callback.}
-\item{factors}{List of declarations with name, evaluator, data_index and observation_count. Optional columns selects predictor channels passed to the provider, in declaration order; omitted or empty passes all channels. R indices are one-based.}
-\item{fixed}{List of blocks with name, coefficient_names, design, prior_mean and prior_covariance. Each design is a list of predictor-by-coefficient matrices, one per factor.}
-\item{random}{List of terms with name, coefficient_names, level_names, membership,
-design and optional df and scale. Membership is one-based, with NA for absent incidence.
-When reporting data have multiple grouping columns, each term declares its
-\code{grouping_variables} tuple for mapped population variance/covariance/correlation.
-A single grouping column is inferred.}
-\item{pointer}{Owning external pointer to a compiled byom::Likelihood callback.}
-\item{model}{A compiled byom_model object.}
-\item{iterations}{Minimum retained draws per chain, including existing draws on resume.
-With both diagnostic targets set to \code{NULL}, this is the exact count.}
-\item{rhat}{Require the maximum rank-normalized split Rhat to be strictly below
-this value. Requires at least two chains. Set to \code{NULL} to disable.}
-\item{ess}{Optional minimum rank-normalized bulk ESS for every monitored
-parameter, pooled across chains. For example, \code{ess = 400} requests
-400 effective draws per parameter across all chains combined.}
-\item{max_iterations}{Optional upper bound on retained draws per chain, at least
-\code{iterations}. The default sets no user limit. All draws are returned if the
-limit is reached before the targets are met.}
-\item{chains, warmup}{Chain count and upper bound on discarded warmup sweeps.
-Models with random effects require at least eight warmup sweeps.}
-\item{cores}{Maximum threads in the shared native pool, used across chains,
-candidate batches, affected likelihood factors and guide fitting.
-R preparation stays on the calling thread. The default is one.}
-\item{seed}{Nonnegative integer seed.}
-\item{adapt}{Nonnegative upper bound on discarded adaptation sweeps after warmup.
-BYOM compares proposals trained on different spans against later discarded
-states. Two successive reviews without a measurable gain end adaptation.
-The retained draw count does not affect the reviews or final calibration.
-Actual lengths and refit decisions are returned in \code{learning}. All learning ends before retained sampling.}
-\item{store_predictors}{Retain factor predictor draws.}
-\item{checkpoint, checkpoint_every, resume}{Native checkpoint path, save interval and continuation switch. Recreate providers before resuming in a new R session and use the original phase limits.
-For a checkpoint made with the previous default, supply \code{adapt = 1000L}.}
-\item{progress}{Print periodic progress, at window boundaries during sampling.}
-\item{x}{A fit or numerical array with chain, iteration and feature dimensions.}
+\item{response_names}{Names of the linear predictors supplied to the likelihood,
+one per model parameter.}
+\item{factors}{One list per likelihood factor with \code{name},
+\code{evaluator}, \code{data_index} and \code{observation_count}.
+Optional \code{columns} selects predictors in the order the likelihood
+expects them. The default passes all predictors. Use one-based indices.}
+\item{fixed}{List of fixed-effects blocks with \code{name},
+\code{coefficient_names}, \code{design}, \code{prior_mean} and
+\code{prior_covariance}. Supply one design matrix per likelihood factor
+with one row per linear predictor and one column per coefficient.}
+\item{random}{List of random-effects terms with \code{name},
+\code{coefficient_names}, \code{level_names}, \code{membership},
+\code{design} and optional \code{df} and \code{scale}. For each factor,
+\code{membership} gives the level number starting at one, or \code{NA}
+when the term does not contribute.
+With several grouping factors, identify the grouping columns for each term
+in \code{grouping_variables}. BYOM infers a single grouping factor.
+Use the same coefficient names for terms that contribute to the same
+combined coefficient. The optional \code{parameter} field in fixed and
+random blocks distinguishes identically named coefficients of different
+parameters.}
 }
-\details{Sampling checks cover fixed coefficients, random deviations at every
-level and the distinct entries of each coefficient covariance matrix. BYOM
-checks all retained draws at the requested minimum (at least six draws per
-chain), then after each 25\% increase in length, and at the cap. Every enabled
-target must pass at the same check. Proposals stay frozen throughout.
+\details{
+With condition coded 0 and 1, the intercept is the value in condition 0
+and the slope is the change from 0 to 1 on the linear scale.
+In \code{drift ~ condition + (1 + condition | participant) + (1 | item)},
+each participant has their own intercept and slope. Each item has its
+own intercept. The two grouping factors are crossed when participants
+see multiple items and items appear for multiple participants.
 
-\code{design_matrix} uses \code{stats::model.frame} and
-\code{stats::model.matrix} once during setup, including transformed covariates
-and ordinary R contrast and interaction semantics. The response is a parameter
-label and need not occur in data. Missing or nonfinite design values are rejected.
-It returns a list containing the numerical \code{matrix} and its column \code{names}.
+Use \code{\link{coefficient_model}} when the likelihood takes the
+combined coefficients of one participant and uses them across trials.
+Use \code{byom_graph()} to supply design matrices directly, for example
+to estimate a covariance between random effects for two model parameters.
+}
+\section{Writing a formula}{
+\describe{
+\item{\code{1}, \code{0}, \code{-1}}{Include an intercept with \code{1}.
+Use \code{0} or \code{-1} to omit it.}
+\item{\code{A + B}}{Include both predictors.}
+\item{\code{A:B}}{Include their interaction.}
+\item{\code{A * B}}{Include both predictors and their interaction.}
+\item{\code{(1 + x | participant)}}{Estimate the correlation between
+the participant intercept and slope. With \code{(1 + x || participant)}
+the two deviations are independent.}
+\item{\code{(1 | site/participant)}}{Nest participants within sites.}
+}
+For \code{byom_model()}, create transformed predictors as columns in
+\code{data}. Each parameter formula defines its own random-effects terms.
+BYOM keeps the predictor and grouping columns so that \code{\link{draws}}
+can average over observed conditions.
 
-The native \code{byom_model} formula grammar supports intercepts, additive terms, colon
-interactions, star expansion, correlated random terms with a single bar,
-independent terms with a double bar, and slash nesting. Transform covariates
-before supplying data; arbitrary R expressions are not evaluated. Separate
-response formulas declare separate random terms. Use explicit multichannel
-random designs through byom_graph for covariance across response parameters.
-Formula models retain the columns used by their formulas and grouping keys for
-reporting on existing rows. Reporting formulas do not create new design rows.
-The hierarchy is on the declared Gaussian coordinates; decoding in a likelihood
-adds no Jacobian. Costs include construction, rejected proposals, warmup,
-adaptation and retained evaluations. Map fits at the end of warmup and halfway
-to the first review use up to 512 recent coefficient states per chain.
-Subsequent fits use the discarded adaptation history at each review. Each map combines a learned Student-t reference with
-five degrees of freedom and three guided references with 30. The learned and one
-guided reference use Yeo--Johnson-transformed shear coordinates. The other guides
-use shear and affine coordinates. Cross-validation sets the mixture weights during
-fitting. Each update tries an independent mixture draw, then uses a component
-selected at the incumbent for radial Gaussian elliptical slice if the draw falls
-outside the slice. Both steps use the same height and the true likelihood and
-prior divided by the full mixture density, including the Jacobian in each powered
-component. Reference conditioning uses the held hierarchy and other coefficients; fitted map
-parameters remain fixed during retained sampling. For blocks with separated
-peaks, discarded particle searches train proposals that jump between regions.
-Each jump scores one alternative per affected factor and chain.
-If maximum Rhat exceeds 1.1 at the last adaptation review, each chain also
-exchanges states with heated replicas. Only draws at the original likelihood
-power enter the result. Checkpoints retain the fitted proposals, replica states,
-unfinished adaptation history, tuning and RNG states.
-C++ mapping extensions support ordered premap,
-pretransform and posttransform operations; no EMC2 dependency is required.}
-\value{Model constructors return a byom_model. design_matrix returns a list with
-matrix and names. sample_mcmc returns a byom_fit with joint draw arrays,
-costs and adaptation diagnostics. \code{stopping} gives the retained count per
-chain, the last enabled diagnostics and the reason sampling ended
-(\code{targets}, \code{max_iterations} or \code{iterations}).
-\code{fixed_frequency} gives the learned
-fraction of scheduled opportunities used by each fixed population-mean proposal.
-For hierarchical models, \code{local_hmc_frequency} gives the frozen share of
-sweeps using a local Hamiltonian proposal fitted to discarded likelihood values.
-The pilot groups these steps to match the likelihood cost of an ordinary sweep.
-\code{posterior_mean} contains mean fixed coefficients, random deviations
-(\code{effects}) and covariance matrices by random term. Each retained sweep
-has equal weight. The means include intermediate Gibbs or corrected
-Hamiltonian states at the target temperature (\code{intermediate_per_chain}
-counts them). Draw arrays and stopping diagnostics use only sweep endpoints.
-\code{population_axes} gives the frozen step sizes and
-per-sweep frequencies of single-coefficient mean and scale proposals.
-\code{stage_cost$axis_calibration} records their discarded likelihood evaluations.
-\code{exploration} reports selected blocks, jump attempts and acceptances,
-likelihood powers and adjacent swap counts. A single power of one indicates
-that tempering was inactive. Draw arrays place chain and iteration first.
-Use \code{\link{draws}} for parameter selections and ordinary covariance matrices.
-diagnostics returns rank-normalized split Rhat and bulk effective sample sizes.}
+Use \code{design_matrix()} to inspect the columns and contrasts of a
+fixed-effects formula or to create a matrix for \code{\link{coefficient_model}}.
+It uses R's \code{stats::model.frame} and \code{stats::model.matrix} and
+accepts transformations in the formula. Supply complete, finite predictor
+values. A name on the left identifies the model parameter.
+}
+\section{Priors and transformations}{
+The prior describes the coefficients on the linear scale. The likelihood
+can transform the linear predictor, for example by exponentiating a log
+rate. Specify the same transformation in \code{links} so that
+\code{\link{draws}} reports the rate on its natural scale.
+}
+\value{
+\code{byom_model()} and \code{byom_graph()} return a \code{byom_model}
+for prior simulation or fitting. \code{design_matrix()} returns a list
+with the numeric \code{matrix} and its column \code{names}.
+}
+\seealso{\code{\link{BYOM}} for the glossary,
+\code{\link{huang_wand}} for covariance priors and
+\code{\link{native_likelihood}} for writing a likelihood.}
 \examples{
-d <- data.frame(subject = factor(c("a", "a", "b", "b")), x = c(0, 1, 0, 1))
-design_matrix(~ 1 + x, d)$matrix
-m <- byom_model(location ~ 1 + x + (1 | subject), d)
+d <- expand.grid(condition = 0:1, participant = c("P12", "P13"),
+                 item = c("I5", "I6"))
+design_matrix(~ condition, d)$matrix
+m <- byom_model(drift ~ condition + (1 + condition | participant) +
+                  (1 | item), d)
 print(m)
+
+# Specify the design directly for two parameters.
+graph <- byom_graph(c("a", "b"),
+  factors = list(list(name = "joint", evaluator = 1L,
+    data_index = 1L, observation_count = 1L)),
+  fixed = list(list(name = "mean",
+    coefficient_names = c("a", "b"), design = list(diag(2)),
+    prior_mean = c(0, 0), prior_covariance = diag(2)))
+)
+sample_prior(graph, 100)
 }

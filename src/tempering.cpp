@@ -94,12 +94,12 @@ void ReplicaExchange::calibrate(Scorer& sc, SamplerRun& run, const SamplerOption
     trial.exchange = make_rngs(o.seed + 104729, C + 1);
     trial.attempts = trial.accepted = Vec::Zero(hot);
     const double spacing = std::min(-std::log(.55) / hot, 1.5 / sd);
-    Scorer pilot(sc.model, sc.evaluators, o.cores);
+    Scorer pilot(sc, o.cores);
     for (int j = 1; j <= hot; ++j) {
         auto& r = trial.hot.emplace_back();
         // Start each ladder in regions represented by different discarded chains.
         const int at = (2 * j - 1) * N / (2 * hot);
-        const auto& h = bank.states[at];
+        const auto& h = *bank.states[at];
         State& state = r.state;
         state.fixed.resizeLike(h.fixed);
         state.effects.resizeLike(h.effects);
@@ -120,8 +120,8 @@ void ReplicaExchange::calibrate(Scorer& sc, SamplerRun& run, const SamplerOption
     for (int i = 0; i < n; ++i) step(pilot, run, rng, sweep, i, true);
     tune_spacing(trial, run.state);
     for (auto& move : run.modes) move.attempts = move.accepted = 0;
-    pilot.stage_cost["tempering calibration"] = pilot.stage_cost.at("production");
-    pilot.stage_cost.erase("production");
+    pilot.stage_cost(Stage::tempering_calibration) = pilot.stage_cost(Stage::production);
+    pilot.stage_cost(Stage::production) = {};
     sc.collect(pilot);
 }
 } // namespace byom

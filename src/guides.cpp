@@ -178,8 +178,6 @@ QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
 }
 namespace {
 void archive_pairs(GuideFactorHistory &h) {
-  if (h.window.empty())
-    return;
   const int p = h.window[0].old_value.size();
   if (!h.archive_initialized) {
     Mat endpoints(2 * h.window.size(), p);
@@ -199,65 +197,64 @@ void archive_pairs(GuideFactorHistory &h) {
     }
     h.archive_initialized = true;
   }
-  std::vector<PaidPair> combined = h.archive;
-  combined.insert(combined.end(), h.window.begin(), h.window.end());
-  std::vector<PaidPair> unique;
-  std::vector<Vec> geometry;
-  for (const auto &pair : combined) {
-    Vec mid = ((.5 * pair.old_value + .5 * pair.new_value - h.archive_center).array() /
-               h.archive_scale.array())
-                  .matrix();
-    Vec delta = ((pair.new_value - pair.old_value).array() / h.archive_scale.array()).matrix();
-    Eigen::Index axis;
-    delta.cwiseAbs().maxCoeff(&axis);
-    if (delta[axis] < 0)
-      delta = -delta;
-    Vec g(2 * p);
-    for (int j = 0; j < p; ++j) {
-      g[j] = std::atan(mid[j]);
-      g[j + p] = std::atan(delta[j]);
-    }
-    bool duplicate = false;
-    for (const Vec &x : geometry)
-      if ((x.array() == g.array()).all()) {
-        duplicate = true;
-        break;
-      }
-    if (!duplicate) {
-      geometry.push_back(g);
-      unique.push_back(pair);
-    }
-  }
-  if (unique.size() <= GuideController::capacity) {
-    h.archive = std::move(unique);
-    return;
-  }
-  const int n = unique.size();
-  Vec norm(n);
-  for (int i = 0; i < n; ++i)
-    norm[i] = geometry[i].squaredNorm();
-  auto distance_from = [&](int i) {
-    Vec distance(n);
-    for (int j = 0; j < n; ++j)
-      distance[j] = std::max(0.0, norm[i] + norm[j] - 2 * geometry[i].dot(geometry[j]));
-    return distance;
+  const int previous = h.archive.size(), total = previous + h.window.size();
+  auto pair_at = [&](int i) -> PaidPair & {
+    return i < previous ? h.archive[i] : h.window[i - previous];
   };
-  Eigen::Index first;
-  norm.minCoeff(&first);
-  std::vector<int> selected{int(first)};
-  Vec nearest = distance_from(first);
-  nearest[first] = neg_inf;
-  while (selected.size() < GuideController::capacity) {
-    Eigen::Index j;
-    nearest.maxCoeff(&j);
-    selected.push_back(j);
-    nearest = nearest.cwiseMin(distance_from(j));
-    for (int s : selected)
-      nearest[s] = neg_inf;
+  // Keep the first occurrence of each undirected pair, in arrival order.
+  Mat geometry(2 * p, total);
+  std::vector<int> source, slots(2 * total, -1);
+  source.reserve(total);
+  for (int i = 0; i < total; ++i) {
+    const auto &pair = pair_at(i);
+    auto g = geometry.col(source.size());
+    g.head(p).array() = (.5 * pair.old_value + .5 * pair.new_value - h.archive_center).array() /
+                        h.archive_scale.array();
+    g.tail(p).array() = (pair.new_value - pair.old_value).array() / h.archive_scale.array();
+    Eigen::Index axis;
+    g.tail(p).cwiseAbs().maxCoeff(&axis);
+    if (g[p + axis] < 0)
+      g.tail(p) = -g.tail(p);
+    size_t hash = 0;
+    for (int j = 0; j < 2 * p; ++j) {
+      g[j] = std::atan(g[j]);
+      hash ^= std::hash<double>{}(g[j]) + (hash << 6) + (hash >> 2);
+    }
+    size_t slot = hash % slots.size();
+    while (slots[slot] >= 0 && !(geometry.col(slots[slot]).array() == g.array()).all())
+      slot = (slot + 1) % slots.size();
+    if (slots[slot] < 0) {
+      slots[slot] = source.size();
+      source.push_back(i);
+    }
   }
-  h.archive.clear();
-  for (int j : selected)
-    h.archive.push_back(unique[j]);
+  const int n = source.size(), keep = std::min(n, GuideController::capacity);
+  std::vector<PaidPair> archive;
+  archive.reserve(keep);
+  if (n == keep) {
+    for (int i : source)
+      archive.push_back(std::move(pair_at(i)));
+  } else {
+    // Farthest-first selection only needs the nearest distance for each remaining pair.
+    Vec norm = geometry.leftCols(n).colwise().squaredNorm().transpose();
+    Vec nearest = Vec::Constant(n, std::numeric_limits<double>::infinity());
+    Eigen::Index i;
+    norm.minCoeff(&i);
+    for (int k = 0; k < keep; ++k) {
+      archive.push_back(std::move(pair_at(source[i])));
+      if (k + 1 == keep)
+        break;
+      nearest[i] = neg_inf;
+      for (int j = 0; j < n; ++j) {
+        if (nearest[j] == neg_inf)
+          continue;
+        const double d = norm[i] + norm[j] - 2 * geometry.col(i).dot(geometry.col(j));
+        nearest[j] = std::min(nearest[j], std::max(0., d));
+      }
+      nearest.maxCoeff(&i);
+    }
+  }
+  h.archive = std::move(archive);
 }
 Vec losses(const QuadraticGuide &chart, int f, const std::vector<PaidPair> &pairs) {
   Vec result(pairs.size());
@@ -267,10 +264,10 @@ Vec losses(const QuadraticGuide &chart, int f, const std::vector<PaidPair> &pair
   }
   return result;
 }
-void copy_factor(QuadraticGuide &to, int target, const QuadraticGuide &from, int source) {
-  to.anchors[target] = from.anchors[source];
-  to.gradients[target] = from.gradients[source];
-  to.precisions[target] = from.precisions[source];
+void swap_factor(QuadraticGuide &a, int i, QuadraticGuide &b, int j) {
+  std::swap(a.anchors[i], b.anchors[j]);
+  std::swap(a.gradients[i], b.gradients[j]);
+  std::swap(a.precisions[i], b.precisions[j]);
 }
 } // namespace
 
@@ -389,7 +386,7 @@ void quadratic_derivatives(const Vec& values_c, double baseline, const Vec& step
 }
 
 Guide fit_quadratic(Scorer &scorer, const State &state, int components,
-                    const std::string &stage, const std::vector<int> &selected) {
+                    Stage stage, const std::vector<int> &selected) {
   const int factors = state.predictors.size(), p = state.predictors[0].cols();
   std::vector<int> all(p);
   std::iota(all.begin(), all.end(), 0);
@@ -405,6 +402,7 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
     active.resize(factors);
     std::iota(active.begin(), active.end(), 0);
   }
+  const auto counters = scorer.account("quadratic:" + stage_name(stage), stage);
   for (int f : active) {
     const auto& selected_columns = scorer.model.factors[f].columns;
     const auto& columns = selected_columns.empty() ? all : selected_columns;
@@ -424,7 +422,7 @@ Guide fit_quadratic(Scorer &scorer, const State &state, int components,
       baseline[c] = state.loglik(order[c], f);
       quadratic_stencil(rows, c * probes, anchor, step, columns);
     }
-    const Vec values = scorer.score(f, rows, "quadratic:" + stage, stage);
+    const Vec values = scorer.score(f, rows, counters);
     for (int c = 0; c < components; ++c) {
       Vec gradient;
       Mat precision;
@@ -478,7 +476,6 @@ void GuideController::observe(int factor, const Mat &old_values, const Mat &new_
 }
 void GuideController::update(bool final, int cores) {
   ++updates;
-  Guide next = guide;
   const int charts = guide.components.size();
   std::vector<Vec> bootstrap(history.size());
   for (size_t f = 0; f < history.size(); ++f) {
@@ -495,36 +492,31 @@ void GuideController::update(bool final, int cores) {
     if (h.recent.size() < 4 || h.seen == h.checked)
       return;
     h.checked = h.seen;
-    archive_pairs(h);
-    h.archived_pairs = h.archive.size();
     const int n = h.window.size();
     if (!n)
       return;
-    Mat loss(charts, n);
+    Mat loss(charts + h.pending_ready, n);
     for (int j = 0; j < charts; ++j)
       loss.row(j) = losses(guide.components[j], f, h.window).transpose();
     if (h.pending_ready) {
-      loss.conservativeResize(charts + 1, n);
       loss.row(charts) = losses(h.pending, 0, h.window).transpose();
       h.prospective_rows += n;
     }
+    archive_pairs(h);
+    h.archived_pairs = h.archive.size();
     Vec average = loss * bootstrap[f];
     Eigen::Index selected;
     average.minCoeff(&selected);
-    const QuadraticGuide *base = &guide.components[0];
-    int base_factor = f;
     if (selected > 0 && selected < charts) {
-      copy_factor(next.components[0], f, guide.components[selected], f);
-      copy_factor(next.components[selected], f, guide.components[0], f);
+      swap_factor(guide.components[0], f, guide.components[selected], f);
       ++h.promoted;
-      base = &guide.components[selected];
     } else if (selected == charts) {
-      copy_factor(next.components[0], f, h.pending, 0);
-      base = &h.pending;
-      base_factor = 0;
+      QuadraticGuide prior{std::vector<Vec>(charts), std::vector<Vec>(charts), std::vector<Mat>(charts)};
       Mat archived(charts, h.archive.size());
-      for (int j = 0; j < charts; ++j)
+      for (int j = 0; j < charts; ++j) {
         archived.row(j) = losses(guide.components[j], f, h.archive).transpose();
+        swap_factor(guide.components[j], f, prior, j);
+      }
       Vec covered = losses(h.pending, 0, h.archive);
       std::vector<bool> available(charts, true);
       for (int slot = 1; slot < charts; ++slot) {
@@ -538,21 +530,22 @@ void GuideController::update(bool final, int cores) {
               chosen = j;
             }
           }
-        copy_factor(next.components[slot], f, guide.components[chosen], f);
+        swap_factor(guide.components[slot], f, prior, chosen);
         available[chosen] = false;
         covered = covered.cwiseMin(archived.row(chosen).transpose());
       }
+      swap_factor(guide.components[0], f, h.pending, 0);
+      h.pending_ready = false;
       ++h.accepted;
     }
     if (!final) {
-      h.pending = fit_quadratic_pairs(*base, base_factor, h.recent);
+      h.pending = fit_quadratic_pairs(guide.components[0], f, h.recent);
       h.pending_ready = true;
       ++h.attempts;
     }
     h.window.clear();
     h.window_seen = 0;
   });
-  guide = std::move(next);
 }
 void GuideController::finish() {
   for (auto& h : history) {

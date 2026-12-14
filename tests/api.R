@@ -71,10 +71,10 @@ for (f in seq_along(y)) {
 }
 stopifnot(length(diagnostics(b)$fixed$rhat) == dim(b$draws$fixed)[3])
 # Reporting uses the same engine for prior and posterior containers, and its
-# individual linear output agrees with the sampler's retained predictor cache.
-stopifnot(max(abs(draws(b, "individual", "linear") - b$draws$predictors)) < 1e-12)
+# combined linear output agrees with the sampler's retained predictor cache.
+stopifnot(max(abs(draws(b, "combined", "linear") - b$draws$predictors)) < 1e-12)
 as_prior <- structure(list(model = b$model, draws = b$draws), class = "byom_prior")
-for (selection in c("individual", "mean", "variance", "covariance", "correlation")) {
+for (selection in c("combined", "mean", "variance", "covariance", "correlation")) {
   query <- if (selection == "mean") ~ x else ~ x | group
   stopifnot(identical(draws(b, selection, formula = query),
                       draws(as_prior, selection, formula = query)))

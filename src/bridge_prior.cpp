@@ -159,7 +159,7 @@ Vec PreparedPrior::evaluate(const Mat &packed, int cores) const {
                         scratch.white.col(g) = packed.row(row).segment(
                             effect_offset + term.effect_offset + g * d, d).transpose();
                     lower.triangularView<Eigen::Lower>().solveInPlace(scratch.white);
-                    value += term.covariance.log_density(x) - term.levels() * lower.diagonal().array().log().sum()
+                    value += term.covariance.log_density(x, lower) - term.levels() * lower.diagonal().array().log().sum()
                              - .5 * scratch.white.squaredNorm();
                     continue;
                 }

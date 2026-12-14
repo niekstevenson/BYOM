@@ -2,10 +2,7 @@
   a <- draws(x, "mean", scale, formula)
   if (is.list(a)) a <- a$all
   shape <- dim(a)
-  labels <- dimnames(a)
-  columns <- if (length(shape) == 3L) labels[[3L]] else if (shape[3L] == 1L)
-    labels[[4L]] else as.vector(outer(labels[[3L]], labels[[4L]],
-                                    function(row, parameter) paste0(parameter, "[", row, "]")))
+  columns <- .draw_labels(dimnames(a)[-(1:2)])
   dim(a) <- c(prod(shape[1:2]), prod(shape[-(1:2)]))
   dimnames(a) <- list(NULL, columns)
   a

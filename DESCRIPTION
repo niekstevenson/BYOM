@@ -1,19 +1,21 @@
 Package: BYOM
 Type: Package
-Title: Bring Your Own Model to Factorized Hierarchical Sampling
+Title: Bayesian Mixed Models with User-Supplied Likelihoods
 Version: 0.1.0
 Authors@R: person("Niek", "Stevenson", role = c("aut", "cre"), email = "niek.stevenson@gmail.com")
-Description: Native likelihood-corrected Monte Carlo sampling for additive Gaussian
-    mixed models with Huang-Wand or LKJ covariance priors and value-only likelihoods.
-    Provides native design construction, factorized model compilation, adaptive
-    proposal guides and staged parameter mapping for custom compiled models.
-    Maps joint prior and posterior draws and computes analytic population
-    parameter moments under Gaussian identity, exponential and probit links.
-    Estimates marginal likelihoods with native parallel Warp-III bridge sampling.
-    Tests scalar population-mean hypotheses using Savage-Dickey density ratios.
+Description: Fit Bayesian mixed models with a user-supplied likelihood.
+    Specify how experimental conditions and other predictors affect model
+    parameters, allowing effects to vary across participants, items or other
+    grouping factors. Estimate population means, variances and correlations
+    on the scale of interest. Plot chains and compare posterior densities
+    with priors. Test hypotheses about population means, compare
+    models using predictive accuracy or model evidence, and average across
+    models. Sampling uses compiled likelihoods and requires only their values.
 License: GPL-3
 Encoding: UTF-8
-Imports: Rcpp, RcppParallel, stats, utils, graphics, logspline, loo
+Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo
+Suggests: knitr, jsonlite
+VignetteBuilder: knitr
 LinkingTo: Rcpp, RcppEigen, BH, RcppParallel
 SystemRequirements: C++17
 NeedsCompilation: yes

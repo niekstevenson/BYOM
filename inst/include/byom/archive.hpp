@@ -2,6 +2,7 @@
 #include "core.hpp"
 #include <deque>
 #include <istream>
+#include <memory>
 #include <ostream>
 #include <sstream>
 #include <string_view>
@@ -51,6 +52,7 @@ class Writer {
         for (const auto &x : v)
             one(x);
     }
+    template <class T> void one(const std::shared_ptr<const T>& value) { one(*value); }
     template <class T> void one(const std::deque<T> &v) {
         one(uint64_t(v.size()));
         for (const auto &x : v)
@@ -121,6 +123,11 @@ class Reader {
         v.resize(n);
         for (auto &x : v)
             one(x);
+    }
+    template <class T> void one(std::shared_ptr<const T>& value) {
+        auto item = std::make_shared<T>();
+        one(*item);
+        value = std::move(item);
     }
     template <class T> void one(std::deque<T> &v) {
         auto n = length();

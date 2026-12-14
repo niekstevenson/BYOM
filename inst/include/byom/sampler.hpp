@@ -7,18 +7,31 @@
 
 namespace byom {
 struct SamplerOptions {
-    int iterations=1000,chains=4,warmup=500,checkpoint_every=1000,cores=1;
-    int adapt=4096,collapsed_batch=1;
-    double transport_acceptance=0.65,coordinate_acceptance=0.75;
-    uint64_t seed=20260812;
-    bool store_predictors=false,resume=false;
+    int iterations = 1000, chains = 4, warmup = 500, checkpoint_every = 1000, cores = 1;
+    int adapt = 4096, collapsed_batch = 1;
+    double transport_acceptance = 0.65, coordinate_acceptance = 0.75;
+    uint64_t seed = 20260812;
+    bool store_predictors = false, resume = false;
     std::string checkpoint;
-    std::optional<double> rhat=1.1, ess;
-    int max_iterations=std::numeric_limits<int>::max();
+    std::optional<double> rhat = 1.1, ess;
+    int max_iterations = std::numeric_limits<int>::max();
 };
 struct Movement {
     Vec accepted,attempted,squared_jump;
-    template<class A> void serialize(A& a){a(accepted,attempted,squared_jump);}
+    template<class A> void serialize(A& a) { a(accepted, attempted, squared_jump); }
+};
+struct TransportCounts {
+    double updates = 0, attempted = 0, accepted = 0, density_evaluations = 0;
+    double likelihood_rows = 0, squared_jump = 0, invalid = 0;
+    void add(const KernelStats& stats);
+};
+struct TransportDiagnostics {
+    struct Phase { TransportCounts hamiltonian, coordinate, scalar; };
+    Phase warmup, adaptation, production;
+    using Named = std::map<std::string, double>;
+    Named named() const;
+    void serialize(Writer& a) { a(named()); }
+    void serialize(Reader&);
 };
 struct TransportTuning {
     Mat root;
@@ -29,13 +42,19 @@ struct TransportTuning {
     double frequency=.125, disagreement=0, coordinate_rows=0, other_rows=0;
     Vec coordinate_jump, other_jump, coordinate_rate, other_rate;
     int allocation_windows=0, coordinate_sweeps=0, allocation_sweeps=0;
-    std::map<std::string,double> diagnostics;
-    template<class A> void serialize(A& a){a(root,steps,accepted,attempts,windows,step_size,hmc_accepted,hmc_attempts,hmc_updates,frequency,disagreement,coordinate_rows,other_rows,coordinate_jump,other_jump,coordinate_rate,other_rate,allocation_windows,coordinate_sweeps,allocation_sweeps,diagnostics);}
+    TransportDiagnostics diagnostics;
+    template<class A> void serialize(A& a) {
+        a(root, steps, accepted, attempts, windows);
+        a(step_size, hmc_accepted, hmc_attempts, hmc_updates);
+        a(frequency, disagreement, coordinate_rows, other_rows);
+        a(coordinate_jump, other_jump, coordinate_rate, other_rate);
+        a(allocation_windows, coordinate_sweeps, allocation_sweeps, diagnostics);
+    }
 };
 struct AxisTuning {
     std::vector<std::string> names;
     Vec width, cumulative;
-    template<class A> void serialize(A& a){a(names,width,cumulative);}
+    template<class A> void serialize(A& a) { a(names, width, cumulative); }
 };
 struct DirectionalMove {
     int association=-1, pivot=0, start=-1, pairs=0;
@@ -46,8 +65,8 @@ struct DirectionalMove {
     Mat to, from, mean_design, row_design;
     Vec precision;
     template<class A> void serialize(A& a) {
-        a(association,pivot,start,pairs,effects,mean,width,mean_frequency,row_frequency,
-          coherence,reference,log_gain,window_rows);
+        a(association, pivot, start, pairs, effects, mean);
+        a(width, mean_frequency, row_frequency, coherence, reference, log_gain, window_rows);
     }
 };
 struct LearningWindows {
@@ -61,13 +80,16 @@ struct LearningWindows {
             length=base+std::uniform_int_distribution<int>(0,int(std::sqrt(base)))(rng);
         }
     }
-    template<class A> void serialize(A& a){a(rng,completed,sweeps,length);}
+    template<class A> void serialize(A& a) { a(rng, completed, sweeps, length); }
 };
 struct FixedAllocation {
     Vec probability, fixed_jump, other_jump, fixed_rows, fixed_rate, other_rate;
     double other_rows=0;
     int windows=0;
-    template<class A> void serialize(A& a){a(probability,fixed_jump,other_jump,fixed_rows,fixed_rate,other_rate,other_rows,windows);}
+    template<class A> void serialize(A& a) {
+        a(probability, fixed_jump, other_jump, fixed_rows, fixed_rate);
+        a(other_rate, other_rows, windows);
+    }
 };
 inline bool sweep_due(int index, double frequency) {
     return std::floor((index + 1) * frequency) > std::floor(index * frequency);
@@ -81,12 +103,15 @@ struct SweepAllocation {
     bool collapse(int index) const {
         return sweep_due(index, collapsed);
     }
-    template<class A> void serialize(A& a){a(collapsed,windows,jump,rate,rows,sweeps,production,batch_attempted,batch_accepted);}
+    template<class A> void serialize(A& a) {
+        a(collapsed, windows, jump, rate, rows);
+        a(sweeps, production, batch_attempted, batch_accepted);
+    }
 };
 struct Draws {
     std::vector<Mat> fixed,effects,covariance,loglik;
     std::vector<std::vector<Mat>> predictors;
-    template<class A> void serialize(A& a){a(fixed,effects,covariance,loglik,predictors);}
+    template<class A> void serialize(A& a) { a(fixed, effects, covariance, loglik, predictors); }
 };
 struct PosteriorMeans {
     Vec fixed, effects;
@@ -108,19 +133,21 @@ struct PhaseLearning {
     double seconds=0;
     Vec tuning;
     std::vector<Vec> history;
-    template<class A> void serialize(A& a){a(stopped,stable_windows,seconds,tuning,history);}
+    template<class A> void serialize(A& a) { a(stopped, stable_windows, seconds, tuning, history); }
 };
 struct MapTraining {
     int stride = 1;
-    std::deque<TransportState> states;
+    TransportHistory recent, states;
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
     bool disagreement() const { return reviews.back()[1] > 1.1; }
-    void record(const State&, int sweep, int capacity);
+    void record(const State& state, int adapt_sweep = 0);
+    void append(const State& state, int sweep, int capacity, Snapshot snapshot = {});
     bool review(Scorer&, Guide&, int completed, double rhat, int cores, bool &refitted);
     Mat refit(const Model&, QuadraticGuide&, int cores) const;
     Vec population_gain() const;
-    template<class A> void serialize(A& a){a(stride,states,logs,reviews);}
+    void serialize(Writer&);
+    void serialize(Reader&);
 };
 struct LocalHMCTuning {
     std::vector<LocalHMCTerm> charts;
@@ -177,7 +204,6 @@ struct SamplerRun {
     std::vector<ModeMove> modes;
     Tempering tempering;
     Mat fixed_tuning;
-    std::deque<TransportState> transport_history;
     LocalTransport local_transport;
     Draws draws;
     PosteriorMeans sums;
@@ -187,9 +213,20 @@ struct SamplerRun {
     Cost cost;
     CostMap factor_cost,kernel_cost,stage_cost,evaluator_cost;
     double wall_seconds=0;
-    template<class A> void serialize(A& a){a(fingerprint,state,rngs,population_completed,guides_ready,production_started,population_sweeps,warmup_completed,adapt_completed,population_reference_fits,population_brackets,stability,guidance,independent_guide,local,windows,warmup_learning,adapt_learning,fixed_scales,fixed_allocation,sweep_allocation,term_scales,scale_probabilities,transport,axes,fixed_tuning,transport_history,local_transport,draws,fixed_movement,term_movement,cost,factor_cost,kernel_cost,stage_cost,evaluator_cost,wall_seconds);}
+    template<class A> void serialize(A& a) {
+        a(fingerprint, state, rngs);
+        a(population_completed, guides_ready, production_started);
+        a(population_sweeps, warmup_completed, adapt_completed);
+        a(population_reference_fits, population_brackets, stability);
+        a(guidance, independent_guide, local, windows, warmup_learning, adapt_learning);
+        a(fixed_scales, fixed_allocation, sweep_allocation, term_scales, scale_probabilities);
+        a(transport, axes, fixed_tuning, training.recent, local_transport);
+        a(draws, fixed_movement, term_movement);
+        a(cost, factor_cost, kernel_cost, stage_cost, evaluator_cost, wall_seconds);
+        a(directional, training, local_hmc, modes, tempering, sums, scan_widths);
+    }
 };
-using Progress = std::function<void(const std::string&,int)>;
+using Progress = std::function<void(Stage, int)>;
 SamplerRun sample_mcmc(const Model&,Scorer&,const SamplerOptions&,const Progress& progress={});
 void save_checkpoint(const std::string&,const SamplerRun&);
 SamplerRun load_checkpoint(const std::string&);

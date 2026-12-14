@@ -58,7 +58,7 @@ Vec redraw(const RandomTerm &t, const DirectionalMove &r, RNG &rng, const Mat &L
 
 // In calibration return the expected squared jump. In sampling, commit accepted chains only.
 double propose(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, const DirectionalMove &r,
-               bool row, double width, const std::string &stage, bool pilot = false) {
+               bool row, double width, Stage stage, bool pilot = false) {
     const auto &a = m.associations[r.association];
     const auto &t = m.terms[a.term];
     const auto &b = m.fixed[a.fixed];
@@ -148,7 +148,7 @@ Vec excess_separation(const std::vector<Mat> &means, int batches) {
 }
 
 std::vector<Pair> candidates(const Model &m, const SamplerRun &run) {
-    const auto &h = run.transport_history;
+    const auto &h = run.training.recent;
     const int n = h.size(), C = run.state.chains(), lag = std::max(1, int(std::sqrt(n)));
     std::vector<Pair> pairs;
     for (int i = 0; i < int(m.associations.size()); ++i) {
@@ -164,11 +164,11 @@ std::vector<Pair> candidates(const Model &m, const SamplerRun &run) {
         for (int c = 0; c < C; ++c) {
             Mat x(n, d), sd(n, d);
             for (int j = 0; j < n; ++j) {
-                x.row(j) = h[j].fixed.row(c).segment(b.offset, d) * a.map(0).transpose();
+                x.row(j) = h[j]->fixed.row(c).segment(b.offset, d) * a.map(0).transpose();
                 for (int g = 0; g < t.levels(); ++g)
-                    x.row(j) += h[j].effects.row(c).segment(t.effect_offset + g * d, d) / t.levels();
+                    x.row(j) += h[j]->effects.row(c).segment(t.effect_offset + g * d, d) / t.levels();
                 const Mat L = t.covariance.factor(
-                    h[j].covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
+                    h[j]->covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
                 sd.row(j) = L.rowwise().norm().array().log().transpose();
             }
             Mat blocks(2 * batches, 2 * d);
@@ -222,7 +222,7 @@ std::vector<Pair> candidates(const Model &m, const SamplerRun &run) {
 void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
     auto &fit = run.directional;
     fit.start = run.adapt_completed;
-    const int n = run.transport_history.size(), C = run.state.chains();
+    const int n = run.training.recent.size(), C = run.state.chains();
     if (n < 8 || m.associations.empty()) return;
     const auto pairs = candidates(m, run);
     if (pairs.empty()) return;
@@ -232,17 +232,17 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
     pilot.effects.resize(samples, m.effect_dimension);
     pilot.covariance.resize(samples, m.covariance_dimension);
     for (int j = 0; j < samples; ++j) {
-        const auto &h = run.transport_history[int((j + .5) * n / samples)];
+        const auto &h = *run.training.recent[int((j + .5) * n / samples)];
         const int c = j % C;
         pilot.fixed.row(j) = h.fixed.row(c);
         pilot.effects.row(j) = h.effects.row(c);
         pilot.covariance.row(j) = h.covariance.row(c);
     }
     pilot.predictors = m.predictors(pilot.fixed, pilot.effects);
-    pilot.loglik = sc.panel(pilot.predictors, "directional_reference", "direction_calibration");
+    pilot.loglik = sc.panel(pilot.predictors, "directional_reference", Stage::direction_calibration);
     auto pilot_rng = run.windows.rng;
     const auto seed = pilot_rng();
-    const double sweep_cost = sc.stage_cost.at("adaptation").factor_rows / double(C * run.adapt_completed);
+    const double sweep_cost = sc.stage_cost(Stage::adaptation).factor_rows / double(C * run.adapt_completed);
     double best = 0;
     for (int i = 0; i < std::min(2, int(pairs.size())); ++i) {
         const auto &pair = pairs[i];
@@ -263,7 +263,7 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
             for (double multiplier : {.125, .5, 1.5, 3.}) {
                 auto rng = make_rngs(seed, samples);
                 double width = multiplier * pair.sd;
-                double trial = propose(m, sc, pilot, rng, p, false, width, "direction_calibration", true);
+                double trial = propose(m, sc, pilot, rng, p, false, width, Stage::direction_calibration, true);
                 if (trial > gain) {
                     gain = trial;
                     p.width = width;
@@ -271,7 +271,7 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
             }
             auto rng = make_rngs(seed + 1, samples);
             const double row_gain = t.covariance.conjugate()
-                ? propose(m, sc, pilot, rng, p, true, 0, "direction_calibration", true) : 0.;
+                ? propose(m, sc, pilot, rng, p, true, 0, Stage::direction_calibration, true) : 0.;
             // Added jump relative to ordinary movement, net of the added likelihood rows.
             auto evidence = [&](double jump, double base, int factors) {
                 return std::max(0., std::log1p(jump / base) - std::log1p(factors / sweep_cost));
@@ -291,7 +291,7 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
 }
 
 void directional_update(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, const DirectionalMove &r,
-                        int index, const std::string &stage) {
+                        int index, Stage stage) {
     if (sweep_due(index, r.mean_frequency)) propose(m, sc, s, rng, r, false, r.width, stage);
     if (sweep_due(index, r.row_frequency)) propose(m, sc, s, rng, r, true, 0, stage);
 }
@@ -304,14 +304,15 @@ void score_direction(const Model &m, SamplerRun &run, double rows, int cores) {
     const auto &t = m.terms[m.associations[r.association].term];
     const int d = t.dimension(), q = t.covariance_entries(), C = run.state.chains();
     std::vector<Mat> trace;
-    for (auto it = run.transport_history.end() - direction_window; it != run.transport_history.end(); ++it) {
+    for (auto it = run.training.recent.end() - direction_window; it != run.training.recent.end(); ++it) {
+        const auto& state = **it;
         Mat x(C, m.fixed_dimension + t.levels() * d + q);
-        x.leftCols(m.fixed_dimension) = it->fixed;
+        x.leftCols(m.fixed_dimension) = state.fixed;
         x.middleCols(m.fixed_dimension, t.levels() * d) =
-            it->effects.middleCols(t.effect_offset, t.levels() * d);
+            state.effects.middleCols(t.effect_offset, t.levels() * d);
         for (int c = 0; c < C; ++c) {
             const Mat L =
-                t.covariance.factor(it->covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
+                t.covariance.factor(state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
             const Mat V = L * L.transpose();
             int col = x.cols() - q;
             for (int j = 0; j < d; ++j)

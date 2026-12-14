@@ -1,0 +1,177 @@
+# Navigation and source symbols only. The reference text lives in man/.
+branches <- list(
+  Models = "byom_model coefficient_model byom_graph design_matrix parameter_designs native_likelihood",
+  Priors = "huang_wand lkj covariance_model normal half_normal half_t",
+  Sampling = "sample_mcmc sample_prior diagnostics plot_chains",
+  Parameters = "draws coefficient_draws covariance_draws plot_posterior",
+  Evidence = "bridge_sampling hypothesis",
+  Comparison = "assess compare model_average")
+
+stages <- list(
+  design_matrix = c(
+    "R formula processing" = "design_matrix"),
+  parameter_designs = c(
+    "Design composition" = "cpp_parameter_designs compose_parameter_designs"),
+  native_likelihood = c(
+    "Provider interface" = "byom::Likelihood normal_likelihood_pointer",
+    "Factor scoring" = "Scorer::prepare Scorer::score Scorer::changed_panel",
+    "Observation mapping" = "mapping_api MappingPlan::compile MappingPlan::evaluate_into MappingPlan::evaluate_row MappingPlan::advance_row"),
+  byom_model = c(
+    "Compile formulas" = ".check_provider cpp_compile_formula compile_formula build_design",
+    "Compile the graph" = "Model::compile Model::predictors",
+    "Inspect the model" = "print.byom_model"),
+  coefficient_model = c(
+    "Compile both graphs" = "cpp_parameter_designs compose_parameter_designs cpp_coefficient_model compile_coefficient_model",
+    "Native observation mapping" = "coefficient_mapping mapping_api MappingPlan::compile MappingPlan::evaluate_into",
+    "Sequential mapping" = "MappingPlan::evaluate_row MappingPlan::advance_row",
+    "Inspect the model" = "print.byom_model"),
+  byom_graph = c(
+    "Explicit graph" = ".check_provider cpp_compile_graph Model::compile Model::predictors",
+    "Inspect the model" = "print.byom_model"),
+  huang_wand = c(
+    "Scale prior" = "half_t .set_covariance",
+    "Covariance draws" = "hw_prior_factor hw_conditional_factor"),
+  lkj = c(
+    "Scale and correlation priors" = "half_normal half_t .set_covariance",
+    "Covariance update" = "Covariance::lkj_update"),
+  covariance_model = c(
+    "Define the matrix" = ".covariance_spec CovarianceModel::compile",
+    "Evaluate and update" = "CovarianceModel::evaluate CovarianceModel::factor CovarianceModel::update"),
+  normal = c(
+    "Parameter prior" = ".covariance_spec"),
+  half_normal = c(
+    "Standard deviation prior" = "lkj .covariance_spec"),
+  half_t = c(
+    "Standard deviation prior" = "half_normal lkj .covariance_spec"),
+  sample_mcmc = c(
+    "Construction" = "cpp_sample byom::sample_mcmc initialize population_sweep PopulationStability::observe fit_quadratic reduce_population",
+    "Warmup" = "GuideController::update LocalController::update learning_stable update_epoch_tuning",
+    "Adaptation" = "MapTraining::review MapTraining::refit LocalTransport::LocalTransport learn_direction calibrate_population_axes",
+    "Retained transitions" = "transition LevelExecutor::update collapsed_update gibbs_sweeps hamiltonian_transport coordinate_transport",
+    "Difficult posteriors" = "discover_modes move_modes calibrate_local_hmc local_hmc_sweep ReplicaExchange::calibrate ReplicaExchange::step",
+    "Stopping and continuation" = "PosteriorMeans::add check_sampling Checkpoint::save Checkpoint::load print.byom_fit"),
+  sample_prior = c(
+    "Prior simulation" = ".model_graph cpp_prior byom::sample_prior hw_prior_factor",
+    "Inspect prior draws" = "print.byom_prior"),
+  diagnostics = c(
+    "Split-chain diagnostics" = "cpp_diagnostics rank_rhat ess",
+    "Automatic stopping" = "check_sampling"),
+  plot_chains = c(
+    "Traces by chain" = "plot_chains.byom_fit .plot_draws .plot_index .draw_labels"),
+  plot_posterior = c(
+    "Select draws" = "plot_posterior.byom_fit .plot_draws .plot_index .draw_labels",
+    "Estimate densities" = ".density_bounds .density_panel .plot_density"),
+  draws = c(
+    "Regenerate random effects" = ".regenerated_draws cpp_new_effects",
+    "Parameter mapping" = "cpp_draws combined_layout grouping_profiles coefficient_values summary_plan DrawQuery::evaluate",
+    "Population moments" = "gaussian_mean gaussian_covariance",
+    "Model averages" = ".average_draws"),
+  coefficient_draws = c(
+    "Combined coefficients" = ".regenerated_draws cpp_new_effects cpp_coefficient_draws cpp_draws"),
+  covariance_draws = c(
+    "Custom covariance parameters" = "cpp_covariance_draws CovarianceModel::evaluate"),
+  bridge_sampling = c(
+    "Fit a bridge" = "bridge_sampling.byom_fit cpp_bridge warp_bridge select_representation CollapsedPrior::evaluate fit_warp",
+    "Estimate the integral" = "BatchLikelihood::evaluate solve",
+    "Inspect or reuse" = "print.byom_bridge .bridge_check"),
+  hypothesis = c(
+    "Define a contrast" = ".hypothesis_means .hypothesis_values .hypothesis_mean_design cpp_hypothesis_design",
+    "Calculate densities" = ".hypothesis_coordinate .hypothesis_affine cpp_hypothesis_normal .hypothesis_log_density",
+    "Read the result" = "print.byom_hypothesis"),
+  assess = c(
+    "Holdout units" = "assess.byom_fit .assessment_observations .assessment_target .assessment_key .assessment_units .assessment_plan",
+    "Likelihood scoring" = ".assessment_draws .assessment_call cpp_assessment_scores score_group integration",
+    "PSIS-LOO and WAIC" = "cpp_loo .assessment_loo cpp_assessment_moments .assessment_waic .assessment_estimates",
+    "K-fold, LFO and reloo" = ".assessment_splits .assessment_refit_settings .assessment_refit_model cpp_assessment_mask .assessment_refits cpp_sample_refits .assessment_refit_diagnostics .log_mean_exp",
+    "Whole-dataset evidence" = "bridge_sampling.byom_fit .bridge_check",
+    "Inspect the result" = "summary.byom_assessment print.byom_assessment plot.byom_assessment"),
+  compare = c(
+    "Align assessments" = ".assessment_target assess.byom_fit",
+    "Scores and uncertainty" = "summary.byom_comparison .comparison_se",
+    "Display differences" = "print.byom_comparison plot.byom_comparison"),
+  model_average = c(
+    "Averaging weights" = "print.byom_average",
+    "Bayesian model averaging" = ".bridge_check bridge_sampling.byom_fit",
+    "Common quantities and predictions" = ".average_draws predict.byom_average"))
+
+# Parse definitions without loading BYOM or evaluating the argument defaults.
+r_sources <- function() {
+  result <- list()
+  for (path in setdiff(list.files("R", "\\.R$", full.names = TRUE), "R/RcppExports.R")) {
+    expr <- parse(path, keep.source = TRUE)
+    for (i in seq_along(expr)) {
+      x <- expr[[i]]
+      if (!is.call(x) || !identical(x[[1]], as.name("<-")) ||
+          !is.call(x[[3]]) || !identical(x[[3]][[1]], as.name("function"))) next
+      values <- vapply(as.list(x[[3]][[2]]), deparse1, "")
+      result[[as.character(x[[2]])]] <- list(
+        file = path, line = attr(expr, "srcref")[[i]][1],
+        args = as.list(values))
+    }
+  }
+  result
+}
+
+# Index top-level definitions, skipping forward declarations and generated wrappers.
+native_sources <- function(r_names) {
+  result <- list()
+  files <- c(list.files("src", "\\.cpp$", full.names = TRUE),
+             "inst/examples/normal_likelihood.cpp", "inst/include/byom/mapping_api.hpp",
+             "inst/include/byom/core.hpp")
+  for (path in setdiff(files, "src/RcppExports.cpp")) {
+    lines <- readLines(path, warn = FALSE)
+    pattern <- "^([[:alnum:]_:<>*& ,]+ +)?[&*]?([[:alnum:]_:]+)\\s*\\("
+    for (i in grep(pattern, lines)) {
+      if (grepl("^\\s|;\\s*$|::[[:alnum:]_]+\\(\\) *:", lines[i])) next
+      key <- sub(paste0(pattern, ".*"), "\\2", lines[i])
+      if (key %in% r_names) key <- paste0("byom::", key)
+      if (is.null(result[[key]])) result[[key]] <- list(file = path, line = i)
+    }
+    if (any(type <- grepl("^struct Likelihood \\{", lines)))
+      result[["byom::Likelihood"]] <- list(file = path, line = which(type)[1])
+  }
+  result
+}
+
+build_map <- function() {
+  cwd <- setwd("..")
+  on.exit(setwd(cwd))
+  pkg <- read.dcf("DESCRIPTION")[1, ]
+  ns <- parseNamespaceFile(basename(getwd()), dirname(getwd()))
+  methods <- paste(ns$S3methods[, 1], ns$S3methods[, 2], sep = ".")
+  functions <- r_sources()
+  native <- native_sources(names(functions))
+  definitions <- c(functions, native)
+  groups <- lapply(stages, function(x) lapply(strsplit(x, " "), I))
+  symbols <- unique(c(ns$exports, methods, unlist(groups, use.names = FALSE)))
+  missing <- setdiff(symbols, names(definitions))
+  if (length(missing)) stop("Missing source definitions: ", paste(missing, collapse = ", "))
+
+  # Use R's renderer for the same equations, macros, cross-references and examples as ?topic.
+  pages <- tools::Rd_db(dir = ".", stages = c("build", "install", "render"))
+  aliases <- lapply(pages, function(rd) {
+    items <- Filter(function(x) attr(x, "Rd_tag") == "\\alias", rd)
+    vapply(items, as.character, "")
+  })
+  topics <- unlist(aliases, use.names = FALSE)
+  undocumented <- setdiff(ns$exports, topics)
+  if (length(undocumented)) stop("Missing R help for ", paste(undocumented, collapse = ", "))
+  links <- stats::setNames(paste0("../../", pkg["Package"], "/html/", topics, ".html"), topics)
+  tmp <- tempfile()
+  on.exit(unlink(tmp), add = TRUE)
+  for (i in seq_along(pages)) {
+    tools::Rd2HTML(pages[[i]], out = tmp, package = pkg["Package"], Links = links,
+                   Links2 = character(), standalone = FALSE, texmath = "html", toc = FALSE)
+    cat('<template class="help" data-topics="', paste(aliases[[i]], collapse = " "),
+        '">\n', sep = "")
+    cat(readLines(tmp, encoding = "UTF-8"), sep = "\n")
+    cat('</template>\n')
+  }
+  data <- list(version = unname(pkg["Version"]), exports = I(ns$exports),
+               methods = I(methods),
+               branches = branches, groups = groups, refs = definitions[symbols])
+  cat('<script id="index" type="application/json">',
+      jsonlite::toJSON(data, auto_unbox = TRUE), '</script>\n', sep = "")
+}
+
+build_map()

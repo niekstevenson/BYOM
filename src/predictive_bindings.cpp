@@ -10,8 +10,7 @@ Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covari
     if (shape.size() != 3 || shape[0] < 1 || shape[1] < 1 ||
         shape[2] != model.covariance_dimension)
         Rcpp::stop("covariance draws must match the compiled model");
-    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.)
-        Rcpp::stop("seed must be a nonnegative exactly represented integer");
+    const auto random_seed = byom_r::checked_seed(seed);
     const int chains = shape[0], iterations = shape[1];
     const R_xlen_t stride = R_xlen_t(chains) * iterations;
     std::vector<bool> regenerate(model.terms.size(), false);
@@ -31,7 +30,6 @@ Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covari
             Rcpp::stop("Retaining groups requires their fitted effect draws");
         out = Rcpp::clone(original);
     }
-    const auto random_seed = static_cast<std::uint64_t>(seed);
     for (int t = 0; t < int(model.terms.size()); ++t) if (regenerate[t]) {
         const auto& term = model.terms[t];
         // A term's stream does not depend on which other groups are selected.

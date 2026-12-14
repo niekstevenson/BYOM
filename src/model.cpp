@@ -49,14 +49,14 @@ void compile_local_blocks(RandomTerm& term) {
             }
     }
     int inactive = -1;
-    for (int j = 0; j < d; ++j)
+    for (int j = 0; j < term.latent_dimension(); ++j)
         if (!active[j]) {
             if (inactive < 0) inactive = j;
             else parent[j] = inactive;
         }
     term.local_blocks.clear();
     std::vector<int> block_index(d, -1);
-    for (int j = 0; j < d; ++j) {
+    for (int j = 0; j < term.latent_dimension(); ++j) {
         const int component = root(j);
         if (block_index[component] < 0) {
             block_index[component] = term.local_blocks.size();
@@ -164,6 +164,7 @@ Mat solve_map(const std::vector<Mat> &fixed, const RandomTerm &term, int level) 
         result.col(j) *= targets[j];
     for (int j = 0; j < d; ++j)
         result.row(j) /= scales[j];
+    if (term.observed.size()) result.bottomRows(term.observed.cols()).setZero();
     return result;
 }
 } // namespace
@@ -186,6 +187,39 @@ std::vector<Mat> absorption_maps(const std::vector<Mat> &fixed, const RandomTerm
     for (int g = 0; g < term.levels(); ++g)
         maps.push_back(solve_map(fixed, term, g));
     return certify(fixed, term, maps) ? maps : std::vector<Mat>{};
+}
+
+void Model::observe(int index, std::vector<std::string> labels, Mat measurements,
+                    Vec mean, Mat prior, Vec scales) {
+    auto& term = terms[index];
+    const int k = term.dimension(), r = labels.size();
+    term.observed_fixed = fixed.size();
+    term.observed = std::move(measurements);
+    term.coefficient_names.insert(term.coefficient_names.end(), labels.begin(), labels.end());
+    term.covariance.scale.conservativeResize(k + r);
+    term.covariance.scale.tail(r) = scales;
+    for (auto& x : term.design) {
+        x.conservativeResize(Eigen::NoChange, x.cols() + r);
+        x.rightCols(r).setZero();
+    }
+    for (auto& a : associations) {
+        if (a.term != index) continue;
+        for (auto& map : a.maps) {
+            map.conservativeResize(k + r, Eigen::NoChange);
+            map.bottomRows(r).setZero();
+        }
+    }
+    for (auto& shift : shifts) {
+        if (shift.positive == index) shift.positive_direction.conservativeResizeLike(Vec::Zero(k + r));
+        if (shift.negative == index) shift.negative_direction.conservativeResizeLike(Vec::Zero(k + r));
+    }
+    auto& block = fixed.emplace_back();
+    block.name = "observed:" + term.name;
+    block.parameter = term.parameter;
+    block.coefficient_names = std::move(labels);
+    block.design.assign(factor_count(), Mat::Zero(response_count(), r));
+    block.prior_mean = std::move(mean);
+    block.prior_covariance = std::move(prior);
 }
 
 void Model::compile() {
@@ -245,7 +279,9 @@ void Model::compile() {
             if (!block.design[f].isZero(0.0))
                 block.affected.push_back(f);
     }
-    for (auto &term : terms) {
+    std::vector<int> measured_term(fixed.size(), -1);
+    for (int t = 0; t < int(terms.size()); ++t) {
+        auto &term = terms[t];
         block_names.push_back(term.name);
         names(term.coefficient_names, "random coefficients");
         names(term.level_names, "random levels");
@@ -257,6 +293,14 @@ void Model::compile() {
                 throw std::invalid_argument("random grouping variable is absent from model grouping: " + name);
         const int d = term.dimension(), G = term.levels();
         design_shape(term.design, F, P, d, term.name);
+        if (term.observed.size()) {
+            const int b = term.observed_fixed, r = term.observed.cols();
+            if (term.observed.rows() != G || !term.observed.allFinite() || term.latent_dimension() < 1 ||
+                b < 0 || b >= int(fixed.size()) || measured_term[b] >= 0 ||
+                fixed[b].dimension() != r || !fixed[b].affected.empty())
+                throw std::invalid_argument("invalid observed block in " + term.name);
+            measured_term[b] = t;
+        }
         if (G < 1 || term.membership.size() != F)
             throw std::invalid_argument("invalid random-effect term " + term.name);
         term.covariance.compile(d);
@@ -268,6 +312,8 @@ void Model::compile() {
         term.level_factors.assign(G, {});
         for (int f = 0; f < F; ++f) {
             const int g = term.membership[f];
+            if (!term.design[f].rightCols(term.observed.cols()).isZero(0))
+                throw std::invalid_argument("observed coordinates must have zero predictor weights");
             if (g < -1 || g >= G || (g < 0 && !term.design[f].isZero(0.0)))
                 throw std::invalid_argument("invalid incidence in " + term.name);
             if (g >= 0 && !term.design[f].isZero(0.0)) {
@@ -300,7 +346,26 @@ void Model::compile() {
             !pairs.emplace(association.fixed, association.term).second ||
             !certify(fixed[association.fixed].design, terms[association.term], association.maps))
             throw std::invalid_argument("centered association fails predictor identity");
+        const auto &term = terms[association.term];
+        const int owner = measured_term[association.fixed];
+        if (owner >= 0 && owner != association.term)
+            throw std::invalid_argument("observed mean associated with the wrong random term");
+        for (const auto &map : association.maps) {
+            const auto rows = map.bottomRows(term.observed.cols());
+            if (owner >= 0 ? !rows.isIdentity(0) : !rows.isZero(0))
+                throw std::invalid_argument("centered association changes observed values");
+        }
         association_names.push_back(association.name);
+    }
+    // Keep measurement = mean + deviation fixed, including for hand-built graphs.
+    for (int b = 0; b < int(fixed.size()); ++b) {
+        const int t = measured_term[b];
+        if (t < 0 || !pairs.emplace(b, t).second) continue;
+        const int r = fixed[b].dimension();
+        Mat map = Mat::Zero(terms[t].dimension(), r);
+        map.bottomRows(r).setIdentity();
+        associations.push_back({fixed[b].name, b, t, {map}});
+        association_names.push_back(fixed[b].name);
     }
     for (int b = 0; b < static_cast<int>(fixed.size()); ++b)
         for (int t = 0; t < static_cast<int>(terms.size()); ++t) {
@@ -325,6 +390,8 @@ void Model::compile() {
         if (shift.positive_direction.size() != a.dimension() ||
             shift.negative_direction.size() != b.dimension() ||
             !shift.positive_direction.allFinite() || !shift.negative_direction.allFinite() ||
+            !shift.positive_direction.tail(a.observed.cols()).isZero(0) ||
+            !shift.negative_direction.tail(b.observed.cols()).isZero(0) ||
             shift.positive_direction.isZero(0.0) || shift.negative_direction.isZero(0.0))
             throw std::invalid_argument("invalid invariant-shift directions");
         std::vector<Mat> left, right;

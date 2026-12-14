@@ -14,8 +14,7 @@ Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws,
     };
     if (!positive_integer(cores) || !positive_integer(repetitions))
         stop("cores and repetitions must be positive integers");
-    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.)
-        stop("seed must be a nonnegative exactly represented integer");
+    const auto random_seed = byom_r::checked_seed(seed);
     NumericVector fixed = draws["fixed"];
     IntegerVector dim = fixed.attr("dim");
     if (dim.size() != 3 || dim[0] < 1 || dim[1] < 8)
@@ -46,7 +45,7 @@ Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws,
             for (int t = 0; t < iterations; ++t)
                 cached(c * iterations + t, f) = logs[c + R_xlen_t(chains) * (t + R_xlen_t(iterations) * f)];
     auto result = byom::warp_bridge(model, byom_r::likelihood_values(model, providers), packed, cached,
-        chains, iterations, {int(cores), int(repetitions), uint64_t(seed)}, [] { checkUserInterrupt(); });
+        chains, iterations, {int(cores), int(repetitions), random_seed}, [] { checkUserInterrupt(); });
     NumericVector logml(repetitions), mcse(repetitions), ess(repetitions), proposal_ess(repetitions), overlap(repetitions);
     IntegerVector niter(repetitions);
     LogicalVector converged(repetitions);

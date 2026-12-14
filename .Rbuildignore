@@ -1,4 +1,4 @@
-^build$
+^build/(?!vignette\.rds$)
 ^\.git.*$
 ^.*\.py$
 ^__pycache__$
@@ -8,3 +8,7 @@
 ^tests/native$
 ^native-build$
 ^.*\.byom$
+^vignettes/BYOM\.html$
+^dev$
+^DESIGN\.md$
+^CONTROLLER\.md$

@@ -182,6 +182,52 @@ void parameter_options(Model& model, const List& options) {
                         [&](int p, double x) { model.parameter_links[p].scale = x; });
     for (const auto& link : model.parameter_links) link.validate();
 }
+namespace {
+using Node = CovarianceModel::Node;
+const std::vector<std::string> operations = {
+    "constant", "+", "-", "*", "%*%", "t", "diag", "square", "exp", "tanh", "solve",
+    "rbind", "cbind", "subset", "replace"
+};
+CovarianceModel read_covariance_model(const List& spec) {
+    CovarianceModel out;
+    List parameters = spec["parameters"];
+    const auto names = as<std::vector<std::string>>(parameters.names());
+    for (int i = 0; i < parameters.size(); ++i) {
+        List p = parameters[i];
+        IntegerVector dim = p["dim"];
+        out.parameters.push_back({names.at(i), dim.at(0), dim.at(1), vector(p["mean"]),
+                                  vector(p["scale"]), as<double>(p["df"]), as<int>(p["output"])});
+    }
+    for (SEXP entry : List(spec["nodes"])) {
+        List node(entry);
+        const auto op = as<std::string>(node["op"]);
+        auto it = std::find(operations.begin(), operations.end(), op);
+        if (it == operations.end()) stop("unknown covariance operation '%s'", op);
+        out.nodes.push_back({Node::Op(it - operations.begin()), as<int>(node["left"]),
+                             as<int>(node["right"]), op == "constant" ? matrix(node["value"]) : Mat{}});
+        if (op == "subset" || op == "replace")
+            out.nodes.back().index = as<std::vector<int>>(node["index"]);
+    }
+    return out;
+}
+
+List covariance_spec(const CovarianceModel& model) {
+    List parameters, nodes(model.nodes.size());
+    for (const auto& p : model.parameters)
+        parameters[p.name] = List::create(_["dim"] = IntegerVector::create(p.rows, p.cols),
+            _["mean"] = wrap_vector(p.mean), _["scale"] = wrap_vector(p.scale), _["df"] = p.df,
+            _["output"] = p.output);
+    for (int i = 0; i < nodes.size(); ++i) {
+        const auto& n = model.nodes[i];
+        List entry = List::create(_["op"] = operations[n.op], _["left"] = n.left, _["right"] = n.right);
+        if (n.op == Node::Constant) entry["value"] = wrap_matrix(n.value);
+        if (!n.index.empty()) entry["index"] = n.index;
+        nodes[i] = entry;
+    }
+    return List::create(_["parameters"] = parameters, _["nodes"] = nodes);
+}
+} // namespace
+
 List model_list(const Model &m) {
     List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
     for (size_t i = 0; i < m.factors.size(); ++i) {
@@ -195,7 +241,8 @@ List model_list(const Model &m) {
     }
     for (size_t i = 0; i < m.fixed.size(); ++i) {
         const auto &b = m.fixed[i];
-        fixed[i] = List::create(_["name"] = b.name, _["coefficient_names"] = b.coefficient_names,
+        fixed[i] = List::create(_["name"] = b.name, _["parameter"] = b.parameter,
+                                _["coefficient_names"] = b.coefficient_names,
                                 _["design"] = matrices(b.design),
                                 _["prior_mean"] = wrap_vector(b.prior_mean),
                                 _["prior_covariance"] = wrap_matrix(b.prior_covariance));
@@ -205,12 +252,21 @@ List model_list(const Model &m) {
         IntegerVector levels(t.membership.size());
         for (int j = 0; j < levels.size(); ++j)
             levels[j] = t.membership[j] < 0 ? NA_INTEGER : t.membership[j] + 1;
-        List entry = List::create(_["name"] = t.name, _["coefficient_names"] = t.coefficient_names,
+        List entry = List::create(_["name"] = t.name, _["parameter"] = t.parameter,
+                                 _["coefficient_names"] = t.coefficient_names,
                                  _["grouping_variables"] = t.grouping_variables,
                                  _["level_names"] = t.level_names, _["membership"] = levels,
-                                 _["design"] = matrices(t.design), _["df"] = t.covariance.df,
-                                 _["scale"] = wrap_vector(t.covariance.scale));
-        if (!t.covariance.conjugate()) entry["eta"] = t.covariance.eta;
+                                 _["design"] = matrices(t.design));
+        if (t.observed.size()) {
+            entry["observed"] = wrap_matrix(t.observed);
+            entry["observed_fixed"] = t.observed_fixed + 1;
+        }
+        if (t.covariance.custom()) entry["covariance_model"] = covariance_spec(t.covariance.model);
+        else {
+            entry["df"] = t.covariance.df;
+            entry["scale"] = wrap_vector(t.covariance.scale);
+            if (!t.covariance.conjugate()) entry["eta"] = t.covariance.eta;
+        }
         random[i] = entry;
     }
     List associations(m.associations.size()), shifts(m.shifts.size());
@@ -255,6 +311,7 @@ Model model_value(const List &x) {
         List x(item);
         FixedBlock b;
         b.name = as<std::string>(x["name"]);
+        b.parameter = option<std::string>(x, "parameter", "");
         b.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
         b.design = read_matrices(x["design"]);
         b.prior_mean = vector(x["prior_mean"]);
@@ -265,18 +322,28 @@ Model model_value(const List &x) {
         List x(item);
         RandomTerm t;
         t.name = as<std::string>(x["name"]);
+        t.parameter = option<std::string>(x, "parameter", "");
         t.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
         t.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
         t.level_names = as<std::vector<std::string>>(x["level_names"]);
         t.design = read_matrices(x["design"]);
-        if (x.containsElementNamed("eta")) {
-            t.covariance.family = Covariance::LKJ;
-            t.covariance.eta = as<double>(x["eta"]);
+        if (x.containsElementNamed("observed")) {
+            t.observed = matrix(x["observed"]);
+            t.observed_fixed = as<int>(x["observed_fixed"]) - 1;
         }
-        t.covariance.df = option<double>(x, "df", 2);
-        t.covariance.scale = x.containsElementNamed("scale") ? vector(x["scale"]) : Vec::Ones(t.dimension());
-        if (t.covariance.scale.size() == 1)
-            t.covariance.scale = Vec::Constant(t.dimension(), t.covariance.scale[0]);
+        if (x.containsElementNamed("covariance_model")) {
+            t.covariance.family = Covariance::Custom;
+            t.covariance.model = read_covariance_model(x["covariance_model"]);
+        } else {
+            if (x.containsElementNamed("eta")) {
+                t.covariance.family = Covariance::LKJ;
+                t.covariance.eta = as<double>(x["eta"]);
+            }
+            t.covariance.df = option<double>(x, "df", 2);
+            t.covariance.scale = x.containsElementNamed("scale") ? vector(x["scale"]) : Vec::Ones(t.dimension());
+            if (t.covariance.scale.size() == 1)
+                t.covariance.scale = Vec::Constant(t.dimension(), t.covariance.scale[0]);
+        }
         IntegerVector levels(x["membership"]);
         t.membership.resize(levels.size());
         for (int i = 0; i < levels.size(); ++i)
@@ -372,6 +439,13 @@ std::vector<std::string> effect_names(const Model &m) {
 std::vector<std::string> covariance_names(const Model &m) {
     std::vector<std::string> out;
     for (const auto &t : m.terms) {
+        if (t.covariance.custom()) {
+            for (const auto& p : t.covariance.model.parameters)
+                for (int index : p.active)
+                    out.push_back(t.name + ":" + p.name + "[" + std::to_string(index % p.rows + 1) +
+                        (p.cols == 1 ? "" : "," + std::to_string(index / p.rows + 1)) + "]");
+            continue;
+        }
         for (const auto &n : t.coefficient_names)
             out.push_back(t.name + ":log_scale:" + n);
         for (int i = 1; i < t.dimension(); ++i)
@@ -453,6 +527,22 @@ Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
 // [[Rcpp::export]]
 Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) {
     auto model = model_value(graph);
+    if (options.containsElementNamed("observed")) {
+        List observed = options["observed"];
+        const double mean = as<double>(options["mean"]), scale = as<double>(options["scale"]);
+        for (int i = 0; i < int(model.terms.size()); ++i) {
+            if (Rf_isNull(observed[i])) continue;
+            NumericMatrix values(observed[i]);
+            const int r = values.ncol();
+            const auto& term = model.terms[i];
+            if (term.covariance.custom() || term.observed.size())
+                stop("specify the joint covariance through the covariance argument");
+            model.observe(i, as<std::vector<std::string>>(colnames(values)), matrix(values),
+                          byom::Vec::Constant(r, mean), byom::Mat::Identity(r, r) * (scale * scale),
+                          byom::Vec::Constant(r, term.covariance.scale[0]));
+        }
+        model.compile();
+    }
     parameter_options(model, options);
     return model_list(model);
 }
@@ -471,16 +561,11 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
         for (int t = 0; t < n; ++t)
             std::copy_n(values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j), c,
                         trace[t].col(j).data());
-    byom::Vec ess;
-    const auto rhat = byom::rank_rhat(trace, 1, &ess);
+    byom::Vec rhat, ess;
+    byom::sampling_diagnostics(trace, 1, &rhat, &ess);
     return List::create(_["rhat"] = wrap_vector(rhat), _["bulk_ess"] = wrap_vector(ess));
 }
 namespace {
-uint64_t sampler_seed(double seed) {
-    if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.0)
-        stop("seed must be a nonnegative exactly represented integer");
-    return uint64_t(seed);
-}
 byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     byom::SamplerOptions o;
     auto integer_option = [&](const char *name, int fallback) {
@@ -490,27 +575,28 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
             stop(std::string(name) + " must be an integer");
         return int(x);
     };
-    o.iterations = integer_option("iterations", 1000);
-    auto target = [&](const char* name) -> std::optional<double> {
-        if (!options.containsElementNamed(name) || Rf_isNull(options[name])) return std::nullopt;
-        return as<double>(options[name]);
+    auto target = [&](const char* name, std::optional<double>& value) {
+        if (!options.containsElementNamed(name)) return;
+        if (Rf_isNull(options[name])) value.reset();
+        else value = as<double>(options[name]);
     };
-    o.rhat = target("rhat");
-    o.ess = target("ess");
+    target("rhat", o.rhat);
+    target("ess", o.ess);
     if (options.containsElementNamed("max_iterations") && !Rf_isNull(options["max_iterations"]))
         o.max_iterations = integer_option("max_iterations", o.max_iterations);
-    o.chains = integer_option("chains", 4);
-    o.cores = integer_option("cores", 1);
+    o.iterations = integer_option("iterations", o.iterations);
+    o.chains = integer_option("chains", o.chains);
+    o.cores = integer_option("cores", o.cores);
     o.warmup = integer_option("warmup", o.warmup);
-    o.checkpoint_every = integer_option("checkpoint_every", 1000);
-    o.seed = sampler_seed(option<double>(options, "seed", 20260812));
+    o.checkpoint_every = integer_option("checkpoint_every", o.checkpoint_every);
+    o.seed = checked_seed(option<double>(options, "seed", o.seed));
     o.adapt = integer_option("adapt", o.adapt);
     o.collapsed_batch = integer_option("collapsed_batch", o.collapsed_batch);
     o.transport_acceptance = option<double>(options, "transport_acceptance", o.transport_acceptance);
     o.coordinate_acceptance = option<double>(options, "coordinate_acceptance", o.coordinate_acceptance);
-    o.store_predictors = option<bool>(options, "store_predictors", false);
-    o.resume = option<bool>(options, "resume", false);
-    o.checkpoint = option<std::string>(options, "checkpoint", "");
+    o.store_predictors = option<bool>(options, "store_predictors", o.store_predictors);
+    o.resume = option<bool>(options, "resume", o.resume);
+    o.checkpoint = option<std::string>(options, "checkpoint", o.checkpoint);
     return o;
 }
 Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& o,
@@ -546,7 +632,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                          _["collapsed_sweeps"] = run.sweep_allocation[i].production[1],
                          _["batch_attempted"] = double(run.sweep_allocation[i].batch_attempted),
                          _["batch_accepted"] = double(run.sweep_allocation[i].batch_accepted),
-                         _["counts"] = wrap(run.transport[i].diagnostics));
+                         _["counts"] = wrap(run.transport[i].diagnostics.named()));
     NumericVector axis_probability(run.axes.cumulative.size());
     for (int j = 0; j < axis_probability.size(); ++j)
         axis_probability[j] = run.axes.cumulative[j] - (j ? run.axes.cumulative[j-1] : 0.);
@@ -574,13 +660,11 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                             _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
     };
     List adaptation = learning(run.adapt_learning, run.adapt_completed, o.adapt);
-    const bool previous = !run.training.reviews.empty() && run.training.reviews.front().size() == 6;
-    NumericMatrix reviews(run.training.reviews.size(), previous ? 6 : 7);
+    NumericMatrix reviews(run.training.reviews.size(), 7);
     for (size_t i = 0; i < run.training.reviews.size(); ++i)
         for (int j = 0; j < reviews.ncol(); ++j) reviews(i,j) = run.training.reviews[i][j];
-    colnames(reviews) = previous
-        ? CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain", "log_cost", "refitted")
-        : CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain", "hmc_gain", "improving", "refitted");
+    colnames(reviews) = CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain",
+                                                "hmc_gain", "improving", "refitted");
     adaptation["reviews"] = reviews;
     List directional;
     const auto& dir = run.directional;
@@ -662,17 +746,28 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
 } // namespace
 
 // [[Rcpp::export]]
+Rcpp::List cpp_sampler_defaults() {
+    const byom::SamplerOptions o;
+    return List::create(_["chains"] = o.chains, _["warmup"] = o.warmup, _["seed"] = double(o.seed),
+        _["adapt"] = o.adapt, _["store_predictors"] = o.store_predictors,
+        _["checkpoint_every"] = o.checkpoint_every, _["resume"] = o.resume, _["cores"] = o.cores,
+        _["transport_acceptance"] = o.transport_acceptance, _["coordinate_acceptance"] = o.coordinate_acceptance,
+        _["collapsed_batch"] = o.collapsed_batch, _["rhat"] = o.rhat ? wrap(*o.rhat) : R_NilValue,
+        _["ess"] = o.ess ? wrap(*o.ess) : R_NilValue);
+}
+
+// [[Rcpp::export]]
 Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
     auto model = model_value(graph);
     byom::Scorer scorer(model, likelihood_values(model, likelihoods));
     auto o = sampler_options(options);
     bool progress = option<bool>(options, "progress", false);
     int report = 0;
-    auto run = byom::sample_mcmc(model, scorer, o, [&](const std::string& stage, int iteration) {
+    auto run = byom::sample_mcmc(model, scorer, o, [&](byom::Stage stage, int iteration) {
         Rcpp::checkUserInterrupt();
-        if (progress && (stage == "production" ? iteration >= report : iteration % 100 == 0)) {
-            Rcpp::Rcout << stage << ": " << iteration << "\n";
-            if (stage == "production") report = iteration + 100;
+        if (progress && (stage == byom::Stage::production ? iteration >= report : iteration % 100 == 0)) {
+            Rcpp::Rcout << stage_name(stage) << ": " << iteration << "\n";
+            if (stage == byom::Stage::production) report = iteration + 100;
         }
     });
     return sampler_result(model, o, run);
@@ -686,7 +781,7 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
     if (o.cores < 1 || o.chains < 1 || likelihoods.size() != count || seeds.size() != count)
         stop("invalid refit counts");
     std::vector<uint64_t> seed_values;
-    for (double seed : seeds) seed_values.push_back(sampler_seed(seed));
+    for (double seed : seeds) seed_values.push_back(checked_seed(seed));
     std::vector<byom::Model> models;
     std::vector<std::vector<byom::Likelihood>> providers;
     bool native = true;
@@ -727,7 +822,7 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
         auto settings = o;
         settings.seed = seed_values[i];
         byom::Scorer scorer(models[i], providers[i]);
-        runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](const std::string&, int) {
+        runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](byom::Stage, int) {
             if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
         });
     });

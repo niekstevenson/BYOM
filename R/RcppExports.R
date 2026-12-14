@@ -29,6 +29,10 @@ cpp_diagnostics <- function(values) {
     .Call(`_BYOM_cpp_diagnostics`, values)
 }
 
+cpp_sampler_defaults <- function() {
+    .Call(`_BYOM_cpp_sampler_defaults`)
+}
+
 cpp_sample <- function(graph, likelihoods, options) {
     .Call(`_BYOM_cpp_sample`, graph, likelihoods, options)
 }
@@ -63,6 +67,10 @@ cpp_hypothesis_normal <- function(graph, draws, weights, offset, H0) {
 
 cpp_prior <- function(graph, iterations, seed, effects) {
     .Call(`_BYOM_cpp_prior`, graph, iterations, seed, effects)
+}
+
+cpp_covariance_draws <- function(graph, coordinates) {
+    .Call(`_BYOM_cpp_covariance_draws`, graph, coordinates)
 }
 
 cpp_draws <- function(graph, draws, selection, scale, formula, mapping = NULL, coefficients = NULL) {

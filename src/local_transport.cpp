@@ -241,10 +241,10 @@ struct LocalTransport::Impl {
 
 LocalTransport::LocalTransport() : impl(new Impl) {}
 LocalTransport::LocalTransport(const Model& model, const Guide& guide,
-                               const std::deque<TransportState>& history, int cores, const Vec& collapsed,
+                               const TransportHistory& history, int cores, const Vec& collapsed,
                                int collapsed_batch)
     : impl(new Impl) {
-    const int C = history.front().fixed.rows(), N = history.size(), P = model.response_count();
+    const int C = history.front()->fixed.rows(), N = history.size(), P = model.response_count();
     if (model.terms.empty()) {
         impl->diagnostics.resize(0, 13);
         impl->fixed.resize(model.fixed.size());
@@ -253,7 +253,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
             Mat rows(C * N, block.dimension());
             for (int c = 0; c < C; ++c)
                 for (int i = 0; i < N; ++i)
-                    rows.row(c * N + i) = history[i].fixed.row(c).segment(block.offset, block.dimension());
+                    rows.row(c * N + i) = history[i]->fixed.row(c).segment(block.offset, block.dimension());
             auto& map = impl->fixed[b];
             map.shear = bridge_detail::TriangularShear(rows, C, 1);
             map.shear.transform(rows, true, 1);
@@ -280,14 +280,14 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
         }
         for (int c = 0; c < C; ++c)
             for (int i = 0; i < N; ++i) {
-                const Mat factor = term.covariance.factor(history[i].covariance.row(c)
+                const Mat factor = term.covariance.factor(history[i]->covariance.row(c)
                     .segment(term.covariance_offset, term.covariance_dimension()).transpose());
                 if (std::floor((i + 1) * collapsed[t]) > std::floor(i * collapsed[t])) {
                     // Re-augment each saved posterior state before discarding its covariance.
                     const Vec auxiliary = hw_auxiliary(fitting_rng, factor, term.covariance.df, term.covariance.scale);
                     Mat values(term.levels(), term.dimension());
                     for (int g = 0; g < term.levels(); ++g)
-                        values.row(g) = history[i].effects.row(c).segment(
+                        values.row(g) = history[i]->effects.row(c).segment(
                             term.effect_offset + g * term.dimension(), term.dimension());
                     detail::ScatterScan scan(values, auxiliary, term.covariance.df);
                     auto& outside = complements[t][c * N + i];
@@ -347,7 +347,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
         std::vector<Mat> precision_factors(C * N);
         for (int c = 0; c < C; ++c)
             for (int i = 0; i < N; ++i) {
-                const auto& state = history[i];
+                const auto& state = *history[i];
                 const auto& outside = complements[term][c * N + i];
                 TrainingPrior collapsed;
                 const TrainingPrior* prior = &priors[term][block_index][c * N + i];
