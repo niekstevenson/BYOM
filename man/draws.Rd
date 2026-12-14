@@ -1,139 +1,196 @@
 \name{draws}
 \alias{draws}
 \alias{sample_prior}
-\title{Extract parameters and population moments from joint draws}
-\description{One interface for prior and posterior draws, on coefficient,
-linear predictor or natural parameter scales. Every result retains joint
-chain and iteration alignment.}
+\title{Extract coefficients, model parameters and population summaries}
+\description{
+Use \code{draws()} with a posterior fit or with draws from \code{sample_prior()}.
+Choose what to extract with \code{selection} and how to express it with
+\code{scale}. By default, \code{draws(fit)} returns the model parameters for
+each original design row, including all fixed and random effects.
+
+BYOM computes each quantity separately for each draw. Population summaries
+average over new levels of the grouping factors. Averaging a quantity across
+posterior draws gives its posterior mean.
+
+\tabular{llll}{
+\strong{Selection} \tab \strong{Coefficient} \tab \strong{Linear} \tab \strong{Natural}\cr
+\code{fixed} \tab Fixed coefficients \tab Fixed contribution \tab Parameter at zero deviations\cr
+\code{random} \tab Deviations \tab Random contribution \tab Use the linear scale\cr
+\code{combined} \tab Coefficients by level \tab Full linear predictor \tab Full model parameter\cr
+\code{mean} \tab Fixed coefficients \tab Population mean \tab Population mean\cr
+\code{variance} \tab Random-effect variances \tab Predictor variances \tab Parameter variances\cr
+\code{covariance} \tab Random-effect covariances \tab Predictor covariances \tab Parameter covariances\cr
+\code{correlation} \tab Random-effect correlations \tab Predictor correlations \tab Parameter correlations
+}
+}
 \usage{
-draws(x, selection = c("individual", "mean", "variance", "covariance", "correlation"),
+draws(x, selection = c("combined", "fixed", "random", "mean",
+  "variance", "covariance", "correlation"),
   scale = c("natural", "linear", "coefficient"), formula = NULL,
   regenerate = NULL, seed = 20260812)
 sample_prior(model, iterations = 1000L, seed = 20260812, effects = TRUE)
 }
 \arguments{
-\item{x}{Posterior draws from sample_mcmc or prior draws from sample_prior.}
-\item{selection}{Individual parameters, or a population mean, variance, covariance
-or correlation conditional on each joint population draw.}
-\item{scale}{Natural applies the links, offsets and multipliers declared in the
-model; linear returns parameters before the final link; coefficient returns the model's
-fixed coefficients or separate random-term quantities.}
-\item{formula}{Optional one-sided reporting formula on existing model rows.
-For example, \code{~ A} retains A, \code{~ A * B} retains A and B, and \code{~ 1}
-averages all nongroup design conditions. For means, integrate all random-effect
-populations and average row means across grouping identities; a bar is rejected.
-For individuals, a bar such as \code{~ A | participant} selects a focal grouping
-key; without a bar all grouping identities remain separate. Population variance,
-covariance and correlation return results for every random grouping structure;
-a bar optionally selects one. Addition and colon also specify retained variables.
-Not available on the coefficient scale. Explicit graphs need aligned reporting
-data for formulas and declared grouping tuples for population dispersion.}
-\item{regenerate}{Grouping names whose effects should be generated from each
-joint population draw, such as \code{"participant"} or
-\code{c("participant", "item")}. NULL or an empty character vector retains
-existing effects. Composite names use colons, such as \code{"site:participant"}.
-Explicit graphs without grouping metadata use random term names.
-Available only for \code{selection = "individual"}.}
-\item{model}{A BYOM model or fitted object declaring the prior. A likelihood
-provider is unnecessary for prior draws.}
+\item{x}{A posterior fit from \code{\link{sample_mcmc}}, prior draws from
+\code{sample_prior}, or a \code{\link{model_average}} with quantity functions.
+For a model average, specify extraction options inside those functions.}
+\item{selection}{Choose fixed effects, random effects, their combination or a
+population summary. See the table above.}
+\item{scale}{\code{"coefficient"} returns the numbers that multiply the design columns.
+\code{"linear"} applies the design. \code{"natural"} also applies the
+parameter transformation specified in the model.}
+\item{formula}{Optional one-sided formula for averaging existing design rows.
+For example, \code{~ condition} keeps one result per condition. Available on
+the linear and natural scales.}
+\item{regenerate}{Grouping factors for which to generate new random effects,
+such as \code{"participant"} or \code{c("participant", "item")}. The default
+keeps the original draws. Available for \code{"combined"} and \code{"random"}.}
+\item{model}{A BYOM model or fit specifying the prior. A likelihood is optional.}
 \item{iterations}{Number of independent prior draws, returned as one chain.}
-\item{seed}{Nonnegative integer seed.}
-\item{effects}{Generate random-level effects as well as population draws.
-FALSE saves storage; the same seed gives identical fixed and covariance draws.
-Individual selections require the level effects.}
+\item{seed}{Nonnegative integer seed for prior draws or regeneration.}
+\item{effects}{Include random effects in prior draws. Use \code{FALSE} to save
+memory when only fixed effects or population summaries are needed. For a given
+seed, both settings give the same fixed effects and covariance matrices.}
 }
 \details{
-On the coefficient scale, mean returns fixed coefficients beta, individual
-returns random deviations by term and level, and variance/covariance/correlation
-return each random term's population covariance quantities as ordinary Sigma,
-not packed sampler coordinates. Without random effects, individual returns the
-fixed coefficients directly and there are no population covariance matrices.
-On linear and natural
-scales, individual parameters include fixed and all present random effects.
-When a native mapping factory is supplied, individual extraction executes its
-operations on the original observation rows before formula averaging. Natural
-outputs include posttransform operations; linear outputs stop before the link.
-Population selections instead integrate all present Gaussian random terms;
-they measure population heterogeneity, not posterior uncertainty in the means.
+For a model with linear predictor \eqn{X\beta + Zb}, the fixed contribution
+is \eqn{X\beta} and the random contribution is \eqn{Zb}. Known linear offsets
+belong to the fixed contribution. Use \code{"random"} for the deviations
+or their contribution on the linear scale. To get a natural-scale parameter,
+use \code{"combined"} so BYOM adds the fixed and random contributions
+before applying the transformation.
 
-Regeneration replaces every level of the selected grouping structures before
-mapping and condition averaging. All terms sharing a selected grouping are
-regenerated together. Existing design rows determine which observations share
-each effect; unselected effects, population coefficients and covariances retain
-their joint draw alignment. A term's generated values for a given seed do not
-depend on which other groups are selected. No MCMC or likelihood evaluation is
-performed, and the original draws are unchanged. Prior draws without stored
-effects require regenerating all groups for individual extraction.
+\strong{Fixed or mean?} On the linear scale, the random effects average to
+zero. On the natural scale, the order of operations matters. If a log rate has
+mean 1 and variance 0.25, \code{"fixed"} gives \code{exp(1)}, about 2.72.
+\code{"mean"} averages rates across the population and gives
+\code{exp(1 + 0.25/2)}, about 3.08.
+}
+\section{Crossed random effects}{
+Consider \code{drift ~ condition + (1 + condition | participant) + (1 | item)}
+with condition coded 0 or 1. Suppose the fixed intercept is 2.0 and the fixed
+slope is 0.5. Participant 12 has deviations of +0.3 and -0.1. Item 5 has an
+intercept deviation of -0.2.
 
-Reporting formulas give distinct combinations of omitted nongroup design
-variables equal weight; a combination's weight is divided across its present
-rows. Missing cells are not created. Population means average the already
-integrated row means into one profile, without conditioning on fitted effects.
+\code{draws(fit, "combined", "coefficient")} gives one array per grouping
+factor. Each includes the fixed coefficients and only that factor's deviations.
 
-Population variance, covariance and correlation are computed separately for each
-random grouping structure. For grouping g, they describe variation across a new
-unit's conditional mean after integrating all other random-effect populations:
-\deqn{C_g = \mathrm{Cov}_g\{E_{-g}[h(\eta)\mid g]\}.}
-For example, participant covariance describes covariance across new participants
-in their item-marginal parameters. It does not average a finite set of fitted
-items. On nonlinear scales the group covariances need not add up to the total
-covariance of a new participant--item pair.
+\tabular{lrr}{
+\strong{Level} \tab \strong{Intercept} \tab \strong{Slope}\cr
+Participant 12 \tab 2.3 \tab 0.4\cr
+Item 5 \tab 1.8 \tab 0.5
+}
 
-All grouping structures are returned automatically; \code{~ A | participant}
-selects just the participant result. Repeated terms with the same grouping tuple
-contribute to one result. A composite grouping tuple can be selected with
-\code{~ A | site + participant}. For fitted individual summaries, such enclosing
-keys are needed if participant labels are reused across sites.
+The item keeps the fixed slope because only participants have random slopes.
+On the linear scale both random effects enter the same row. For participant
+12 with item 5 in condition 0, the predictor is \eqn{2.0 + 0.3 - 0.2 = 2.1}.
+In condition 1 it is \eqn{2.1 + 0.4 = 2.5}.
 
-For natural parameters, transformation and integration precede condition
-averaging. If W contains condition weights, M the cell means and C_g a group's
-covariance of conditional cell means, the results are W M and W C_g W-transpose.
-Correlations are recomputed afterward. These are moments of condition averages,
-not a mixture over a randomly selected cell.
+On the linear and natural scales, \code{"variance"}, \code{"covariance"} and
+\code{"correlation"} give separate population summaries for each grouping
+factor. The participant variance describes how much new participants differ
+after averaging over the item population. The item variance reverses those
+roles. These quantities describe variation across levels. The posterior
+variance of a mean describes uncertainty about that mean.
+}
+\section{Averaging conditions}{
+\describe{
+\item{\code{~ condition}}{Keep conditions separate. For \code{"combined"} and
+\code{"random"}, also keep each observed participant and item pair separate.}
+\item{\code{~ condition | participant}}{For \code{"combined"} and \code{"random"},
+average over the items observed for each participant in each condition.
+For population variances, covariances or correlations, select only the
+participant result. Omit the bar for \code{"fixed"} and \code{"mean"}.}
+\item{\code{~ 1}}{Average over all conditions. The same rules for grouping
+factors apply.}
+}
+Use \code{~ A * B} to retain both A and B. Addition and colon also retain
+the named variables. When participant identifiers repeat across sites, use
+\code{~ condition | site + participant} to identify a participant within a site.
 
-Identity, exponential and probit links support Gaussian population moment
-identities; probit covariance uses deterministic numerical special functions.
-Logit supports individual parameters only. Population moments use no inner
-participant simulation, model likelihood evaluations or delta-method approximations.
-Trend trajectories, arbitrary provider operations and likelihood bounds are
-not integrated. The model's links must match the provider's interpretation.
+Distinct combinations of omitted predictors receive equal weight. Rows within
+a combination share its weight equally. Only observed combinations contribute.
+BYOM applies the transformation and any population integration before averaging
+conditions. For a condition average, BYOM uses the covariances between its
+components to compute its variance and then recomputes correlations.
+}
+\section{New levels}{
+\code{draws(fit, regenerate = "participant")} generates new participant
+effects at every draw and keeps the original item effects. Each new participant
+keeps the same effect across their rows. Terms sharing a grouping factor are
+regenerated together. Nested factors use names such as \code{"site:participant"}.
+For a numerical graph without grouping labels, use the random-effects term names.
 
-Means-only selections avoid joint covariance computation. Huang--Wand scales
-have heavy tails: exponential moments may overflow, and their averages over
-the prior or posterior need not exist. Retain the per-draw distribution rather
-than assuming a finite posterior average. Correlation is undefined at zero variance.
+Regeneration uses the covariance matrix from each draw. It leaves the original
+draws unchanged and requires no likelihood evaluations. With \code{effects = FALSE},
+regenerate all grouping factors to obtain draws that need random effects.
+}
+\section{Designs and transformations}{
+BYOM matches coefficients by model parameter and design column. A fixed
+coefficient with no matching deviation is repeated unchanged. A random
+coefficient with no matching fixed effect has baseline zero. Terms for the
+same grouping factor contribute to one combined array. In a
+\code{\link{coefficient_model}}, BYOM first applies any \code{mean_designs}
+to obtain the fixed contribution for each level.
+
+For \code{\link{byom_graph}}, use aligned reporting data for formulas.
+Combined coefficients require grouping labels and matching names for
+corresponding fixed and random coefficients. Include the parameter in the
+name if several parameters have an intercept. For population variation on
+the linear or natural scale, specify each term's \code{grouping_variables}
+when there are multiple grouping factors.
+
+Identity, exponential and probit transformations support population moments.
+Probit covariances use deterministic numerical integration. Logit supports
+fixed and combined natural parameters. With a custom observation mapping,
+fixed and combined draws follow its operations on the original rows. Linear
+outputs stop before the final transformation. For a custom mapping,
+extract random effects on the coefficient scale.
+
+Population moments use the declared Gaussian design and links. They
+describe the parameters before any trend trajectories, custom likelihood
+operations or bounds are applied. With a nonlinear transformation, the
+sum of the separate variances for each grouping factor can differ from
+the total variance.
+
+Correlation is undefined at zero variance.
+Heavy-tailed Huang--Wand scales can produce overflowing exponential moments
+or a distribution with no finite mean across draws.
 }
 \value{
-Mapped arrays have dimensions chain, iteration, row, parameter. Covariance and
-correlation append a second row and parameter dimension. Without a formula,
-individual queries retain original rows, while population queries retain only
-distinct numerical design rows (fixed designs, random designs and term presence),
-independent of the number of fitted levels. With a formula, rows are retained
-condition cells. Covariance storage is quadratic in the requested design rows
-and parameters.
-
-Population variance/covariance/correlation always return a named list by grouping
-structure, even when there is only one. Means return an array without a formula
-and a single-element list named \code{all} with a formula. Individual queries
-return an array without a formula and a named list by fitted grouping key with
-a formula.
-
-Coefficient means return an array ordered chain, iteration, coefficient.
-Other coefficient selections return a named list by random term: individual
-arrays add level and coefficient dimensions; variance adds one coefficient
-dimension; covariance/correlation add two coefficient dimensions.
-
-sample_prior returns a byom_prior with model, joint draw arrays and zero
-likelihood cost. The same draws interface accepts it and a posterior fit.
+\code{sample_prior()} returns a \code{byom_prior}. For prior and posterior
+draws, the first two array dimensions are chain and iteration.
+\describe{
+\item{Coefficient scale}{Fixed effects and means add a coefficient dimension.
+Combined coefficients return a list by grouping factor, with level and
+coefficient dimensions. Without random effects, combined returns the fixed
+array. Random effects and population variation return lists by random-effects
+term. Random effects add level and coefficient dimensions, variances add one
+coefficient dimension, and covariance and correlation add two.}
+\item{Linear and natural scales}{Arrays add row and parameter dimensions.
+Covariance and correlation repeat that pair of dimensions. With no formula,
+combined and random draws keep original rows. Fixed and population summaries
+keep distinct design rows. A custom observation mapping keeps original rows
+for fixed and combined draws. With a formula, rows are the retained conditions.}
+\item{Lists on the linear and natural scales}{Variance, covariance and correlation
+always return a list by grouping factor. Other selections return arrays without
+a formula. With a formula, combined and random results are lists by retained
+levels, and fixed effects and means have one list element named \code{all}.}
 }
+}
+\seealso{\code{\link{BYOM}} for the glossary, \code{\link{coefficient_draws}}
+for complete coefficient vectors from a coefficient model.}
 \examples{
-d <- expand.grid(A = c("low", "high"), B = c("left", "right"),
-                 participant = c("a", "b"))
-m <- byom_model(rate ~ A * B + (1 | participant), d,
-                fixed_prior_scale = .5, huang_wand_scale = .3, links = "exp")
-p <- sample_prior(m, 20, seed = 7)
-draws(p, "mean", "natural", ~ A)
-draws(p, "covariance", "linear", ~ A)
-draws(p, "individual", "coefficient")
-draws(p, "individual", "natural", ~ A, regenerate = "participant", seed = 8)
+d <- expand.grid(condition = 0:1, participant = c("P12", "P13"),
+                 item = c("I5", "I6"))
+m <- byom_model(drift ~ condition + (1 + condition | participant) +
+                  (1 | item), d, fixed_prior_scale = 0.5, huang_wand_scale = 0.3)
+p <- sample_prior(m, 4, seed = 7)
+coefs <- draws(p, "combined", "coefficient")
+coefs$participant[1, 1, "P12", ]
+coefs$item[1, 1, "I5", ]
+draws(p, "random", "linear")[1, 1, , "drift"]
+draws(p, formula = ~ condition | participant)[[1]][1, 1, , "drift"]
+draws(p, "mean", formula = ~ condition)$all[1, 1, , "drift"]
+draws(p, "covariance", formula = ~ condition)$participant[1, 1, , 1, , 1]
 }

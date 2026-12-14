@@ -128,7 +128,8 @@ CoefficientModels compile_coefficient_model(
     const CoefficientConstants &constants,
     const std::vector<std::pair<std::string, std::vector<std::string>>> &covariance_blocks,
     const std::vector<int> &observation_count, const std::string &target_id,
-    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks) {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks,
+    const Observed &observed) {
     if (data.rows < 1)
         throw std::invalid_argument("coefficient models require observation data");
     if (group.empty() && (!mean_designs.empty() || !covariance_blocks.empty()))
@@ -152,6 +153,14 @@ CoefficientModels compile_coefficient_model(
     if ((groups.values.array() < 0).any())
         throw std::invalid_argument("every observation must have a grouping identifier");
     const int K = names.size(), G = groups.names.size(), P = designs.size();
+    auto joint = names;
+    if (!observed.names.empty()) {
+        if (group.empty() || observed.values.rows() != G ||
+            observed.values.cols() != int(observed.names.size()) || !observed.values.allFinite())
+            throw std::invalid_argument("observed needs finite measurements for each group");
+        joint.insert(joint.end(), observed.names.begin(), observed.names.end());
+        positions(joint, joint, "joint coefficients");
+    }
     if (!observation_count.empty() && observation_count.size() != 1 &&
         int(observation_count.size()) != G &&
         int(observation_count.size()) != G * int(likelihood_blocks.size()))
@@ -222,53 +231,88 @@ CoefficientModels compile_coefficient_model(
         }
     }
     fixed.design = mean_rows;
+    const int latent_means = fixed.dimension();
+    fixed.coefficient_names.insert(fixed.coefficient_names.end(), observed.names.begin(), observed.names.end());
+    if (!observed.names.empty())
+        positions(fixed.coefficient_names, fixed.coefficient_names, "population means");
     fixed.prior_mean =
         aligned(prior.mean, prior.mean_names, fixed.coefficient_names, 0, "prior mean");
     const int B = fixed.dimension();
     fixed.prior_covariance = prior.covariance.size() ? prior.covariance : 100 * Mat::Identity(B, B);
+    if (fixed.prior_covariance.rows() != B || fixed.prior_covariance.cols() != B ||
+        (!prior.covariance_names.empty() && int(prior.covariance_names.size()) != B))
+        throw std::invalid_argument("prior covariance must cover all population means");
     if (!prior.covariance_names.empty()) {
-        if (int(prior.covariance_names.size()) != B || prior.covariance.rows() != B ||
-            prior.covariance.cols() != B)
-            throw std::invalid_argument("prior covariance must cover all population coefficients");
         auto order = positions(prior.covariance_names, fixed.coefficient_names, "prior covariance");
         for (int j = 0; j < B; ++j)
             for (int k = 0; k < B; ++k)
                 fixed.prior_covariance(order[j], order[k]) = prior.covariance(j, k);
     }
-    model.fixed.push_back(std::move(fixed));
+    model.fixed.emplace_back();
     auto partition = covariance_blocks;
     if (partition.empty() && !group.empty())
-        partition.push_back({group, names});
-    Vec scales = aligned(prior.scale, prior.scale_names, names, 1, "prior scale");
-    std::vector<bool> assigned(K, false);
+        partition.push_back({group, joint});
+    Vec scales = aligned(prior.scale, prior.scale_names, joint, 1, "prior scale");
+    std::vector<bool> assigned(joint.size(), false);
     std::set<std::string> block_names;
     for (const auto &block : partition) {
         if (block.first.empty() || !block_names.insert(block.first).second || block.second.empty())
             throw std::invalid_argument(
                 "covariance blocks need distinct names and nonempty coefficient sets");
-        auto columns = positions(block.second, names, "covariance blocks");
+        auto columns = positions(block.second, joint, "covariance blocks");
         RandomTerm term;
         term.name = block.first;
-        term.coefficient_names = block.second;
+        const int k = std::find_if(columns.begin(), columns.end(), [K](int j) { return j >= K; }) - columns.begin();
+        const int r = columns.size() - k;
+        if (!k || std::any_of(columns.begin() + k, columns.end(), [K](int j) { return j < K; }))
+            throw std::invalid_argument("put observed variables after latent coefficients in each covariance block");
+        term.coefficient_names.assign(block.second.begin(), block.second.begin() + k);
         term.level_names = groups.names;
         term.grouping_variables = {group};
         term.covariance.df = prior.df;
-        term.covariance.scale.resize(columns.size());
+        term.covariance.scale.resize(k);
         term.membership = IVec::LinSpaced(G, 0, G - 1);
-        Mat incidence = Mat::Zero(K, columns.size());
-        for (int j = 0; j < int(columns.size()); ++j) {
-            int k = columns[j];
-            if (assigned[k])
+        Mat incidence = Mat::Zero(K, k);
+        for (int j : columns) {
+            if (assigned[j])
                 throw std::invalid_argument("covariance blocks must partition coefficients");
-            assigned[k] = true;
-            incidence(k, j) = 1;
-            term.covariance.scale[j] = scales[k];
+            assigned[j] = true;
+        }
+        for (int j = 0; j < k; ++j) {
+            incidence(columns[j], j) = 1;
+            term.covariance.scale[j] = scales[columns[j]];
         }
         term.design.assign(G, incidence);
         model.terms.push_back(std::move(term));
+        if (r) {
+            Mat values(G, r), covariance(r, r);
+            Vec mean(r), scale(r);
+            for (int j = 0; j < r; ++j) {
+                const int col = columns[k + j], m = latent_means + col - K;
+                values.col(j) = observed.values.col(col - K);
+                scale[j] = scales[col];
+                mean[j] = fixed.prior_mean[m];
+                for (int h = 0; h < r; ++h) {
+                    auto& entry = fixed.prior_covariance(m, latent_means + columns[k + h] - K);
+                    covariance(j, h) = entry;
+                    entry = 0;
+                }
+            }
+            model.observe(model.terms.size() - 1, {block.second.begin() + k, block.second.end()},
+                          std::move(values), std::move(mean), std::move(covariance), scale);
+        }
     }
     if (!group.empty() && std::find(assigned.begin(), assigned.end(), false) != assigned.end())
         throw std::invalid_argument("covariance blocks must partition all coefficients");
+    if (latent_means < B) {
+        if (!fixed.prior_covariance.bottomRows(B - latent_means).isZero(0) ||
+            !fixed.prior_covariance.rightCols(B - latent_means).isZero(0))
+            throw std::invalid_argument("observed mean priors must be independent of other blocks");
+        fixed.coefficient_names.resize(latent_means);
+        fixed.prior_mean.conservativeResize(latent_means);
+        fixed.prior_covariance.conservativeResize(latent_means, latent_means);
+    }
+    model.fixed.front() = std::move(fixed);
     model.compile();
     auto &report = out.reporting;
     report = model;
@@ -283,6 +327,8 @@ CoefficientModels compile_coefficient_model(
         item.second.contrast_names.clear();
     }
     report.fixed[0].design.clear();
+    for (size_t i = 1; i < report.fixed.size(); ++i)
+        report.fixed[i].design.assign(data.rows, Mat::Zero(P, report.fixed[i].dimension()));
     for (auto &term : report.terms) {
         term.design.clear();
         term.membership = groups.values;
@@ -331,6 +377,8 @@ CoefficientModels compile_coefficient_model(
         const auto original = model;
         model.factors.clear();
         model.fixed[0].design.clear();
+        for (size_t i = 1; i < model.fixed.size(); ++i)
+            model.fixed[i].design.resize(G * L, Mat::Zero(K, model.fixed[i].dimension()));
         for (auto& term : model.terms) {
             term.design.clear();
             term.membership.resize(G * L);

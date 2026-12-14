@@ -7,7 +7,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                        fixed_prior_scale = 10, huang_wand_df = 2,
                        huang_wand_scale = 1, observation_count = 1L,
                        target_id = "", contrasts = list(), links = character(),
-                       offset = 0, multiplier = 1, covariance = NULL) {
+                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL) {
   if (!is.null(covariance) && (!missing(huang_wand_df) || !missing(huang_wand_scale)))
     stop("specify the random-effect prior only in covariance")
   if (inherits(formulas, "formula")) formulas <- paste(deparse(formulas), collapse = " ")
@@ -30,6 +30,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                                        huang_wand_df = huang_wand_df,
                                        huang_wand_scale = huang_wand_scale,
                                        links = links, offset = offset, multiplier = multiplier), target_id)
+  compiled$graph <- .observe_terms(compiled$graph, observed, fixed_prior_mean, fixed_prior_scale)
   .set_covariance(structure(c(compiled, list(likelihoods = providers)), class = "byom_model"), covariance)
 }
 
@@ -38,7 +39,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
 byom_graph <- function(response_names, factors, fixed = list(), random = list(),
                        likelihoods = list(), target_id = "", associations = list(), shifts = list(),
                        data = NULL, grouping = character(), links = character(),
-                       offset = 0, multiplier = 1, covariance = NULL) {
+                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL) {
   if (inherits(likelihoods, "byom_likelihood")) likelihoods <- list(likelihoods)
   invisible(lapply(likelihoods, .check_provider))
   graph <- cpp_compile_graph(list(response_names = response_names, factors = factors,
@@ -47,12 +48,13 @@ byom_graph <- function(response_names, factors, fixed = list(), random = list(),
                                  design_data = if (is.null(data)) NULL else as.data.frame(data),
                                  grouping_variables = grouping),
                               list(links = links, offset = offset, multiplier = multiplier))
+  graph <- .observe_terms(graph, observed)
   .set_covariance(structure(list(graph = graph, likelihoods = likelihoods), class = "byom_model"), covariance)
 }
 
 #' Construct an observation design using standard R formula semantics
 #'
-#' Formulas are evaluated once during setup. The response is a parameter label
+#' Formulas are evaluated once during setup. The left side names a model parameter
 #' and need not occur in data; all observation rows must have complete covariates.
 #' @export
 design_matrix <- function(formula, data, contrasts = list()) {
@@ -130,7 +132,7 @@ diagnostics <- function(x) {
 
 print.byom_model <- function(x, ...) {
   cat("BYOM model:", length(x$graph$factors), "factors,",
-      length(x$graph$fixed), "fixed blocks,", length(x$graph$random), "random terms\n")
+      length(x$graph$fixed), "fixed blocks,", length(x$graph$random), "random-effects terms\n")
   invisible(x)
 }
 

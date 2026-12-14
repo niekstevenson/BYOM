@@ -29,10 +29,10 @@ natural <- draws(p, "mean")
 stopifnot(identical(dim(linear), c(1L, 3L, 4L, 1L)))
 near(linear, array(rep(mu[1:4], each = 3), dim(linear)))
 near(natural, array(rep(.1 + 2 * exp(mu[1:4] + v[1:4] / 2), each = 3), dim(natural)))
-individual <- draws(p, "individual", "linear")
-stopifnot(identical(dim(individual), c(1L, 3L, 8L, 1L)))
-near(individual, array(rep(mu, each = 3), dim(individual)))
-near(draws(p), .1 + 2 * exp(individual))
+combined <- draws(p, "combined", "linear")
+stopifnot(identical(dim(combined), c(1L, 3L, 8L, 1L)))
+near(combined, array(rep(mu, each = 3), dim(combined)))
+near(draws(p), .1 + 2 * exp(combined))
 full_covariance <- draws(p, "covariance", "linear")
 stopifnot(identical(names(full_covariance), c("participant", "item")),
           identical(dim(full_covariance$participant), c(1L, 3L, 4L, 1L, 4L, 1L)))
@@ -45,8 +45,8 @@ covariance_A <- draws(p, "covariance", "linear", ~ A | participant)
 stopifnot(length(mean_A) == 1L,
           identical(dim(mean_A[[1]]), c(1L, 3L, 2L, 1L)),
           identical(dim(covariance_A[[1]]), c(1L, 3L, 2L, 1L, 2L, 1L)),
-          length(draws(p, "individual", "linear", ~ A | participant)) == 2L,
-          length(draws(p, "individual", "linear", ~ A)) == 4L)
+          length(draws(p, "combined", "linear", ~ A | participant)) == 2L,
+          length(draws(p, "combined", "linear", ~ A)) == 4L)
 near(mean_A[[1]][1, , 1, 1], .2)
 near(mean_A[[1]][1, , 2, 1], .6)
 near(variance_A[[1]][1, , 1, 1], .25)
@@ -81,23 +81,23 @@ changed_effects$draws$effects[] <- 100
 stopifnot(identical(draws(p, "mean"), draws(changed_effects, "mean")))
 
 coefficient_mean <- draws(p, "mean", "coefficient")
-coefficient_individual <- draws(p, "individual", "coefficient")
+coefficient_random <- draws(p, "random", "coefficient")
 coefficient_variance <- draws(p, "variance", "coefficient")
 coefficient_covariance <- draws(p, "covariance", "coefficient")
 coefficient_correlation <- draws(p, "correlation", "coefficient")
 stopifnot(identical(dim(coefficient_mean), dim(p$draws$fixed)),
-          identical(dim(coefficient_individual[[1]]), c(1L, 3L, 2L, 2L)),
+          identical(dim(coefficient_random[[1]]), c(1L, 3L, 2L, 2L)),
           identical(dim(coefficient_variance[[1]]), c(1L, 3L, 2L)),
           identical(dim(coefficient_covariance[[1]]), c(1L, 3L, 2L, 2L)))
 near(coefficient_mean, p$draws$fixed)
-near(coefficient_individual[[1]], 0)
+near(coefficient_random[[1]], 0)
 near(coefficient_variance[[1]][1, , 1], .25)
 near(coefficient_variance[[1]][1, , 2], .04)
 near(coefficient_covariance[[1]][1, , 1, 2], .03)
 near(coefficient_covariance[[2]], .16)
 near(coefficient_correlation[[1]][1, , 1, 2], .3)
 stopifnot(inherits(try(draws(p, "mean", "coefficient", ~ A), silent = TRUE), "try-error"),
-          inherits(try(draws(population_only, "individual"), silent = TRUE), "try-error"))
+          inherits(try(draws(population_only, "combined"), silent = TRUE), "try-error"))
 
 # Cell and parameter axes stay distinct, including mixed-link covariance.
 two <- byom_model(list(first ~ A + (1 | participant), second ~ 1 + (1 | participant)),
@@ -122,7 +122,7 @@ near(draws(joint, "covariance", "natural", ~ A)[[1]][1, 1, , 1, , 2],
      .06 * exp(.3 + .16 / 2))
 bounded <- sample_prior(byom_model(rate ~ 1 + (1 | participant),
                                     data.frame(participant = "a"), links = "logit"), 1)
-near(draws(bounded), plogis(draws(bounded, "individual", "linear")))
+near(draws(bounded), plogis(draws(bounded, "combined", "linear")))
 stopifnot(inherits(try(draws(bounded, "variance"), silent = TRUE), "try-error"))
 
 cat("R draw selection, transformations and zero-likelihood prior reporting passed\n")

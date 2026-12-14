@@ -2,7 +2,7 @@
 \alias{bridge_sampling}
 \alias{bridge_sampling.byom_fit}
 \alias{print.byom_bridge}
-\title{Warp-III Marginal Likelihood Estimation}
+\title{Estimate model evidence with Warp-III bridge sampling}
 \usage{
 bridge_sampling(x, ...)
 \method{bridge_sampling}{byom_fit}(x, cores = 1L, repetitions = 1L, seed = 20261006,
@@ -10,109 +10,91 @@ bridge_sampling(x, ...)
 \method{print}{byom_bridge}(x, ...)
 }
 \arguments{
-  \item{x}{A complete posterior \code{byom_fit} returned by
-  \code{sample_mcmc()}; for printing, a \code{byom_bridge}.}
-  \item{cores}{Maximum number of native worker threads. Providers without a
-  native worker entry point are evaluated on the calling thread.}
-  \item{repetitions}{Number of independent Gaussian proposal repetitions.
-  The fitted warp and posterior evaluations are reused.}
-  \item{seed}{Nonnegative integer seed for auxiliary and proposal generation.}
-  \item{model}{The original \code{byom_model}, needed when \code{x} does not
-  retain live likelihood providers, including older fits or fits restored from
-  disk. Reconstruct its native providers after restarting R. The model and its
-  likelihood must describe exactly the fitted target.}
-  \item{...}{Unused print arguments.}
+\item{x}{A posterior fit from \code{\link{sample_mcmc}}, or a bridge
+result for printing.}
+\item{cores}{Maximum number of threads. Parallel likelihood evaluation
+requires a provider that supports it.}
+\item{repetitions}{Number of independent sets of Gaussian proposals.
+All repetitions share the posterior draws and fitted transformation.}
+\item{seed}{Nonnegative integer seed for the auxiliary draws and proposals.}
+\item{model}{When reopening a saved fit in a new session, recreate its
+model with the same data, priors and likelihood and supply it here.}
+\item{...}{Additional arguments passed to the fitting method.}
 }
 \description{
-Estimates the marginal likelihood using complete joint posterior draws,
-the declared priors, and the original likelihood.
-Target evaluation, warping and bridge solving run in C++.
+Model evidence, also called the marginal likelihood, is the probability
+or density of the data under a model, averaged over its prior.
+\code{bridge_sampling()} estimates its logarithm from posterior draws.
+Higher log evidence favors the model. For two models fitted to the same
+data, subtracting the second log evidence from the first gives the log
+Bayes factor in favor of the first model.
 }
 \details{
-\code{assess(x, method = "evidence")} uses this estimator and reports
-\eqn{-2\log p(y\mid M)} alongside the log evidence and bridge diagnostics.
-Evidence assessments passed through \code{compare()} to
-\code{model_average(..., method = "bma")} reuse the stored estimates.
-An existing result can also be supplied as \code{assess(x, method = "evidence", bridge = result)}
-or in the named \code{bridge} list of \code{model_average()}.
-Model evidence evaluates the full prior specification. It can favor different
-models from LOO even when both calculations are correct; see the
-\href{https://mc-stan.org/loo/articles/online-only/faq.html}{loo cross-validation FAQ}.
+Model evidence depends on the full prior specification. It can favor
+a different model from leave-one-out cross-validation even when both
+calculations are correct. Use a likelihood that includes all normalizing
+constants. If you supplied \code{observed}, the evidence covers both the
+task outcomes and those measurements.
 
-Models with any \code{\link{lkj}()} term use the conditional representation.
-When all terms use Huang--Wand priors, the first quarter of each chain fits
-two representations and the second
-quarter selects the one with lower mean log-target minus normalized Gaussian
-log-proposal density. Both targets have the same evidence, so this compares
-posterior-to-proposal Kullback--Leibler divergence. The selected representation
-is refitted on the entire first half; the remaining half estimates the bridge.
-This is a density-fit criterion, not a guarantee of optimal bridge variance.
+Use \code{\link{compare}} with \code{method = "evidence"} to compare
+models on the \code{-2 * log_evidence} scale, where lower values are
+better. Pass that comparison to \code{\link{model_average}} with
+\code{method = "bma"} to reuse the estimates for Bayesian model averaging.
+}
+\section{Interpreting the diagnostics}{
+Check that the posterior chains have mixed well with
+\code{\link{diagnostics}}. Then check whether the bridge equation
+converged, how well the proposal overlaps the posterior and how many
+effective draws contributed to the estimate. Small overlap or low
+effective sample sizes indicate that a few draws may dominate the result.
 
-The conditional representation fits likelihood quadratics to cached factor
-values and combines them with the Gaussian coefficient priors. Sparse Cholesky
-coordinates standardize fixed and random coefficients conditional on covariance.
+The Monte Carlo standard error (MCSE) measures uncertainty in log evidence
+conditional on the fitted transformation. It accounts for autocorrelation
+in the posterior contributions and assumes adequate overlap. Repeating
+the calculation varies the Gaussian proposals. The spread across
+repetitions captures only that part of the uncertainty.
+}
+\section{How the estimate is calculated}{
+BYOM fits a transformation to the first half of each chain. It estimates
+the evidence with the second half. Warp-III reflects the transformed
+posterior around zero and solves the bridge equation against a standard
+normal distribution on the log scale.
 
-In the collapsed representation, conditional Huang--Wand auxiliary scales are drawn for each saved covariance
-matrix, then the covariance matrices are integrated out analytically. This
-reduces the bridge dimension without changing the evidence or likelihood cache.
+For models with Huang--Wand priors throughout, BYOM fits two representations
+on the first quarter of each chain. The conditional representation
+standardizes the fixed and random effects given the covariance matrices.
+The collapsed representation introduces auxiliary scales and integrates
+out the covariance matrices analytically. BYOM selects the representation
+with greater estimated overlap on the second quarter and refits it on
+the full first half. Models with LKJ or custom covariance priors use
+the conditional representation.
 
-A sparse change of basis exposes independent likelihood predictors and retains
-all remaining coefficient directions. Those remaining directions are whitened
-conditionally using the fixed Gaussian prior and the expected covariance
-precision at a reference determined by the predictors and fitting draws.
-Triangular polynomial shifts
-straighten predictor relationships within factors. Polynomial degree and order
-are selected by blocked cross-validation within the fitting half of each chain.
-Both representations use coordinatewise Yeo--Johnson powers to reduce skewness. Their powers are
-restricted to [0, 2], preserving a bijection of the real line. All transformation
-Jacobians and prior normalization constants are included. Fitting these maps
-requires no additional likelihood evaluations.
-
-The final affine covariance is regularized using oracle-approximating shrinkage
-on standardized coordinates. Warp-III symmetrizes the transformed target and
-bridges it against a standard normal distribution. The optimal bridge equation
-is solved in log space.
-
-Cached posterior likelihoods are reused. New likelihood evaluations score
-reflected posterior draws and both signs of each Gaussian proposal. Native
-providers share a thread pool capped by \code{cores}; candidates are batched
-within likelihood factors.
-
-The likelihood must include every normalization constant required for model
-evidence. Constants that can be omitted for MCMC cannot be omitted here.
-The original likelihood, data, priors and cached draws must remain consistent;
-passing \code{model} does not permit changing the fitted target.
-
-The reported MCSE is conditional on the fitted warp and assumes adequate
-posterior sampling and overlap. It uses the autocorrelation of the actual
-posterior bridge contributions. Bridge-equation convergence does not establish
-posterior convergence or reliable evidence. Repetitions vary only the Gaussian
-proposals, sharing the auxiliary draws and fitted map: their spread does not
-measure all posterior Monte Carlo uncertainty.
-The dense affine fit requires quadratic storage in the joint parameter
-dimension; shrinkage does not guarantee adequate overlap in large models.
+BYOM uses stored likelihoods to fit the transformation. It evaluates
+the likelihood for reflected posterior draws and for both signs of each
+Gaussian proposal. The final covariance fit needs memory proportional
+to the square of the number of joint parameters.
 }
 \value{
-A \code{byom_bridge} list containing:
-\itemize{
-  \item \code{logml}, \code{mcse}: per-repetition log marginal likelihood
-  estimates and conditional log-scale Monte Carlo standard errors.
-  \item \code{posterior_ess}: effective draws for the posterior bridge
-  contributions; \code{proposal_ess}: effective draws from the concentration
-  of the independent proposal contributions.
-  \item \code{overlap}: estimated bridge overlap, with one representing
-  perfectly matched distributions and small values indicating poor overlap.
-  \item \code{converged}, \code{iterations}: bridge-equation convergence and
-  solver iteration counts for each repetition.
-  \item \code{dimension}, \code{shrinkage}, \code{fitting_draws},
-  \code{evaluation_draws}: warp dimension, fitted shrinkage, and draw counts.
-  \item \code{representation}: the selected \code{"conditional"} or
-  \code{"collapsed"} representation; \code{selection_scores}: their validation
-  mean log-target minus log-proposal densities (lower is better).
-  \item \code{cost}: added likelihood rows, callbacks, observations and batching.
-  \item \code{seconds}, \code{wall_seconds}: component and total elapsed times.
-  \item \code{model}, \code{observations}: the model specification and likelihood
-  metadata used to match cached results to subsequent assessments.
+A \code{byom_bridge} object with the following components.
+\describe{
+\item{\code{logml}, \code{mcse}}{Log evidence and its conditional
+Monte Carlo standard error for each repetition.}
+\item{\code{converged}, \code{iterations}}{Whether the bridge equation
+converged and how many iterations the solver took.}
+\item{\code{overlap}}{Estimated overlap between the transformed posterior
+and the proposal. A value of one means the distributions match.}
+\item{\code{posterior_ess}, \code{proposal_ess}}{Effective sample sizes
+for the posterior and proposal contributions to the bridge.}
+\item{\code{dimension}, \code{shrinkage}, \code{fitting_draws},
+\code{evaluation_draws}}{Dimension, covariance shrinkage and draw counts
+for fitting and estimation.}
+\item{\code{representation}, \code{selection_scores}}{The selected
+representation and its comparison scores. Lower scores indicate greater
+overlap. Both scores are \code{NaN} when only one representation applies.}
+\item{\code{cost}, \code{seconds}, \code{wall_seconds}}{Additional
+likelihood evaluations, time by component and total elapsed time.}
+\item{\code{model}, \code{observations}}{Model and observation information
+used to match the result to a fit.}
 }
 }
 \references{
@@ -127,12 +109,14 @@ Yeo, I.-K. and Johnson, R. A. (2000). A new family of power transformations
 to improve normality or symmetry. \emph{Biometrika}, 87, 954--959.
 \doi{10.1093/biomet/87.4.954}.
 }
-\seealso{\code{\link{sample_mcmc}}, \code{\link{diagnostics}}}
+\seealso{\code{\link{assess}} for scoring a model and
+\code{\link{hypothesis}} for testing a population mean.}
 \examples{
 \dontrun{
+# Use the fit from the worked example in ?BYOM.
 evidence <- bridge_sampling(fit, cores = 8, repetitions = 2)
 print(evidence)
-# With a reconstructed model supplying live native likelihoods:
-evidence <- bridge_sampling(saved_fit, model = model, cores = 8)
+# Reuse the estimate to report evidence on the information criterion scale.
+assess(fit, method = "evidence", bridge = evidence)
 }
 }

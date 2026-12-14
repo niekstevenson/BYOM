@@ -40,17 +40,63 @@ double correlation(const SignedLogValue& covariance, const SignedLogValue& first
     if (covariance.sign == 0) return 0;
     return covariance.sign * std::exp(covariance.log_abs - 0.5 * first.log_abs - 0.5 * second.log_abs);
 }
+// Match coefficients within a parameter. Split terms for the same grouping
+// factor share the fixed contribution, even when their levels are reordered.
+std::vector<DrawQuery::Coefficients> combined_layout(const Model& model) {
+    std::vector<DrawQuery::Coefficients> result;
+    for (const auto& profile : grouping_profiles(model)) {
+        auto& layout = result.emplace_back();
+        layout.name = profile.name;
+        std::map<std::string, int> columns, levels;
+        auto column = [&](const std::string& parameter, const std::string& name) {
+            auto label = parameter.empty() ? name : parameter + ":" + name;
+            auto [it, fresh] = columns.emplace(label, columns.size());
+            if (fresh) layout.columns.push_back(label);
+            return it->second;
+        };
+        for (const auto& block : model.fixed)
+            for (const auto& name : block.coefficient_names) column(block.parameter, name);
+        if (int(columns.size()) != model.fixed_dimension)
+            throw std::invalid_argument("combined coefficients need unique fixed coefficient names");
+        for (int t : profile.terms) {
+            const auto& term = model.terms[t];
+            for (const auto& name : term.level_names)
+                if (levels.emplace(name, levels.size()).second) layout.levels.push_back(name);
+        }
+        for (int t : profile.terms) {
+            const auto& term = model.terms[t];
+            for (int j = 0; j < term.dimension(); ++j) {
+                const int start = int(levels.size()) * column(term.parameter, term.coefficient_names[j]);
+                for (int i = 0; i < term.levels(); ++i)
+                    layout.effects.emplace_back(term.effect_offset + i * term.dimension() + j,
+                                                start + levels.at(term.level_names[i]));
+            }
+        }
+    }
+    return result;
+}
+
 std::vector<Mat> coefficient_values(const Model& model, DrawSelection selection,
-                                    const Vec& fixed, const Vec& other) {
+                                    const Vec& fixed, const Vec& other,
+                                    const std::vector<DrawQuery::Coefficients>& layouts) {
     std::vector<Mat> out;
-    if (selection == DrawSelection::Mean ||
-        (selection == DrawSelection::Individual && model.terms.empty())) {
+    if (selection == DrawSelection::Mean || selection == DrawSelection::Fixed ||
+        (selection == DrawSelection::Combined && model.terms.empty())) {
         out.push_back(fixed.transpose());
+        return out;
+    }
+    if (selection == DrawSelection::Combined) {
+        for (const auto& layout : layouts) {
+            Mat values = Mat::Zero(layout.levels.size(), layout.columns.size());
+            values.leftCols(fixed.size()).rowwise() = fixed.transpose();
+            for (auto [source, target] : layout.effects) values.data()[target] += other[source];
+            out.push_back(std::move(values));
+        }
         return out;
     }
     for (const auto& term : model.terms) {
         const int d = term.dimension();
-        if (selection == DrawSelection::Individual) {
+        if (selection == DrawSelection::Random) {
             Mat values(term.levels(), d);
             for (int level = 0; level < term.levels(); ++level)
                 values.row(level) = other.segment(term.effect_offset + level * d, d).transpose();
@@ -78,9 +124,13 @@ DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scal
       affine_(std::all_of(links_.begin(), links_.end(), [](const auto& link) { return link.link == Link::Identity; })) {
     if (scale == DrawScale::Coefficient) {
         if (plan_.marginal) throw std::invalid_argument("a marginalization formula cannot be used on the coefficient scale");
+        if (selection == DrawSelection::Combined) coefficients_ = combined_layout(model);
         return;
     }
-    if (selection != DrawSelection::Individual && std::any_of(links_.begin(), links_.end(),
+    if (selection == DrawSelection::Random && scale == DrawScale::Natural)
+        throw std::invalid_argument("random effects require the coefficient or linear scale");
+    if (selection != DrawSelection::Combined && selection != DrawSelection::Fixed &&
+        std::any_of(links_.begin(), links_.end(),
             [](const auto& link) { return link.link == Link::Logit; }))
         throw std::invalid_argument("population moments support identity, exp and probit links");
     // Profiles share a compact cache. Cell indices address this cache; rows_
@@ -100,13 +150,13 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
     const auto& plan = plan_;
     const auto& links = links_;
     const auto selection = selection_;
-    const bool individual = selection == DrawSelection::Individual;
+    const bool contribution = uses_effects(selection) || selection == DrawSelection::Fixed;
     const bool means = selection == DrawSelection::Mean;
     if (scale_ == DrawScale::Coefficient)
-        return coefficient_values(model, selection, fixed, other);
+        return coefficient_values(model, selection, fixed, other, coefficients_);
     const int P = model.response_count();
     const bool affine = affine_;
-    const bool need_covariance = !individual && !(means && affine);
+    const bool need_covariance = !contribution && !(means && affine);
     std::vector<Mat> factors;
     if (need_covariance)
         for (const auto& term : model.terms)
@@ -116,13 +166,13 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
         int index = rows_[slot];
         auto& row = rows[slot];
         row.mean = Vec::Zero(P); row.variance = Vec::Zero(P);
-        if (individual || means || !affine)
+        if (selection != DrawSelection::Random && (contribution || means || !affine))
             for (const auto& block : model.fixed)
                 row.mean.noalias() += block.design[index] * fixed.segment(block.offset, block.dimension());
         for (size_t t = 0; t < model.terms.size(); ++t) {
             const auto& term = model.terms[t];
             int level = term.membership[index];
-            if (individual) {
+            if (uses_effects(selection)) {
                 if (level >= 0) row.mean.noalias() += term.design[index] * other.segment(
                     term.effect_offset + level * term.dimension(), term.dimension());
             } else if (need_covariance) {
@@ -133,7 +183,7 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
         // Finite coefficients can overflow when projected or squared. Check
         // each needed marginal once; pair covariances inherit PSD from ZL.
         if (!row.mean.allFinite()) throw std::overflow_error("mapped Gaussian mean overflowed");
-        if (model.linear_offset.size()) {
+        if (selection != DrawSelection::Random && model.linear_offset.size()) {
             row.mean += model.linear_offset.row(index).transpose();
             for (int p = 0; p < P; ++p)
                 if (!std::isfinite(row.mean[p]) && std::isfinite(model.linear_offset(index, p)))
@@ -142,9 +192,9 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
         for (int p = 0; p < P; ++p)
             if (!affine && (!means || links[p].link != Link::Identity) && !std::isfinite(row.variance[p]))
                 throw std::overflow_error("mapped Gaussian variance overflowed");
-        if (individual || means)
+        if (contribution || means)
             for (int p = 0; p < P; ++p) {
-                if (!std::isfinite(row.mean[p]) || (individual && links[p].link == Link::Logit))
+                if (!std::isfinite(row.mean[p]) || links[p].link == Link::Logit)
                     row.moments.push_back(signed_value(links[p].apply(row.mean[p])));
                 else row.moments.push_back(gaussian_mean(row.mean[p],
                     links[p].link == Link::Identity ? 0 : row.variance[p], links[p]));
@@ -153,7 +203,7 @@ std::vector<Mat> DrawQuery::evaluate(const Vec& fixed, const Vec& other) const {
     std::vector<Mat> result;
     for (const auto& profile : plan.profiles) {
         const int Q = profile.cells.size(), K = Q * P;
-        if (individual || means) {
+        if (contribution || means) {
             Mat values(Q, P);
             for (int q = 0; q < Q; ++q)
                 for (int p = 0; p < P; ++p) {

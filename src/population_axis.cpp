@@ -155,6 +155,8 @@ std::vector<PopulationAxis> population_axes(const Model &m) {
     }
     for (int i = 0; i < int(m.terms.size()); ++i) {
         const auto &t = m.terms[i];
+        // The joint rescaling requires an independent log SD at fixed correlation.
+        if (t.covariance.custom()) continue;
         for (int j = 0; j < t.dimension(); ++j) {
             auto factors = affected(t.affected, t.design, j);
             if (!factors.empty())

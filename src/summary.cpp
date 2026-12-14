@@ -50,23 +50,25 @@ std::string join(const Key& values, const std::string& separator) {
 
 // A new unit's distribution depends on design and term presence, not fitted IDs.
 // Exact signatures avoid pooling different numerical designs.
-std::string signature(const Model& model, int row, bool individual) {
+std::string signature(const Model& model, int row, bool by_level) {
     std::ostringstream bytes;
     Writer write(bytes);
     if (model.linear_offset.size()) write(Vec(model.linear_offset.row(row).transpose()));
     for (const auto& block : model.fixed) write(block.design[row]);
-    for (const auto& term : model.terms) write(term.design[row], individual ? term.membership[row] : int(term.membership[row] >= 0));
+    for (const auto& term : model.terms) write(term.design[row], by_level ? term.membership[row] : int(term.membership[row] >= 0));
     return bytes.str();
 }
 
-std::vector<SummaryProfile> populations(const Model& model, Key selected) {
+} // namespace
+
+std::vector<SummaryProfile> grouping_profiles(const Model& model, std::vector<std::string> selected) {
     std::sort(selected.begin(), selected.end());
     std::map<Key, int> index;
     std::vector<SummaryProfile> result;
     for (int t = 0; t < int(model.terms.size()); ++t) {
         const auto& variables = model.terms[t].grouping_variables;
         if (variables.empty())
-            throw std::invalid_argument("population dispersion requires grouping_variables on each random term");
+            throw std::invalid_argument("specify grouping_variables for each random-effects term");
         auto id = variables;
         std::sort(id.begin(), id.end());
         auto inserted = index.emplace(id, result.size());
@@ -83,6 +85,7 @@ std::vector<SummaryProfile> populations(const Model& model, Key selected) {
     return {std::move(result[found->second])};
 }
 
+namespace {
 std::vector<SummaryCell> average_cells(const Model& model, const std::vector<int>& indices,
                                      const Key& retained, const Key& nongroup,
                                      const std::vector<int>& representative) {
@@ -124,7 +127,8 @@ std::vector<SummaryCell> average_cells(const Model& model, const std::vector<int
 
 SummaryPlan summary_plan(const Model& model, const std::optional<std::string>& formula,
                          DrawSelection selection, bool observation_mapping) {
-    const bool mean = selection == DrawSelection::Mean, individual = selection == DrawSelection::Individual;
+    const bool mean = selection == DrawSelection::Mean || selection == DrawSelection::Fixed;
+    const bool by_level = uses_effects(selection);
     SummaryPlan plan;
     plan.marginal = formula.has_value();
     Key retained, focal, nongroup;
@@ -140,12 +144,12 @@ SummaryPlan summary_plan(const Model& model, const std::optional<std::string>& f
             throw std::invalid_argument("a summary formula has at most one grouping separator");
         retained = parse_query_variables(formula->substr(0, bar), data);
         if (bar != std::string::npos) {
-            if (mean) throw std::invalid_argument("population means integrate all random groups; omit the grouping clause");
+            if (mean) throw std::invalid_argument("omit | for fixed effects and population means");
             focal = parse_query_variables(formula->substr(bar + 1), data);
             if (focal.empty()) throw std::invalid_argument("a summary grouping clause needs a model grouping variable");
             for (const auto& name : focal)
                 if (!grouping.count(name)) throw std::invalid_argument("unknown model grouping variable: " + name);
-        } else if (individual) focal = model.grouping_variables;
+        } else if (by_level) focal = model.grouping_variables;
     }
 
     // An observation mapping can depend on trial history even at identical design rows.
@@ -154,10 +158,10 @@ SummaryPlan summary_plan(const Model& model, const std::optional<std::string>& f
         std::map<std::string, int> unique;
         representative.reserve(model.factor_count());
         for (int row = 0; row < model.factor_count(); ++row)
-            representative.push_back(unique.emplace(signature(model, row, individual), row).first->second);
+            representative.push_back(unique.emplace(signature(model, row, by_level), row).first->second);
     }
 
-    if (!individual) {
+    if (!by_level) {
         std::vector<SummaryCell> cells;
         if (formula) {
             std::vector<int> rows(model.factor_count());
@@ -175,7 +179,7 @@ SummaryPlan summary_plan(const Model& model, const std::optional<std::string>& f
         }
         if (mean) plan.profiles.push_back({"all", std::move(cells), {}});
         else {
-            plan.profiles = populations(model, focal);
+            plan.profiles = grouping_profiles(model, focal);
             for (auto& profile : plan.profiles) profile.cells = cells;
         }
         return plan;

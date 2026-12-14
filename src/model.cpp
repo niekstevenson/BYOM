@@ -49,14 +49,14 @@ void compile_local_blocks(RandomTerm& term) {
             }
     }
     int inactive = -1;
-    for (int j = 0; j < d; ++j)
+    for (int j = 0; j < term.latent_dimension(); ++j)
         if (!active[j]) {
             if (inactive < 0) inactive = j;
             else parent[j] = inactive;
         }
     term.local_blocks.clear();
     std::vector<int> block_index(d, -1);
-    for (int j = 0; j < d; ++j) {
+    for (int j = 0; j < term.latent_dimension(); ++j) {
         const int component = root(j);
         if (block_index[component] < 0) {
             block_index[component] = term.local_blocks.size();
@@ -164,6 +164,7 @@ Mat solve_map(const std::vector<Mat> &fixed, const RandomTerm &term, int level) 
         result.col(j) *= targets[j];
     for (int j = 0; j < d; ++j)
         result.row(j) /= scales[j];
+    if (term.observed.size()) result.bottomRows(term.observed.cols()).setZero();
     return result;
 }
 } // namespace
@@ -186,6 +187,43 @@ std::vector<Mat> absorption_maps(const std::vector<Mat> &fixed, const RandomTerm
     for (int g = 0; g < term.levels(); ++g)
         maps.push_back(solve_map(fixed, term, g));
     return certify(fixed, term, maps) ? maps : std::vector<Mat>{};
+}
+
+void Model::observe(int index, std::vector<std::string> labels, Mat measurements,
+                    Vec mean, Mat prior, Vec scales) {
+    auto& term = terms[index];
+    const int k = term.dimension(), r = labels.size();
+    term.observed_fixed = fixed.size();
+    term.observed = std::move(measurements);
+    term.coefficient_names.insert(term.coefficient_names.end(), labels.begin(), labels.end());
+    term.covariance.scale.conservativeResize(k + r);
+    term.covariance.scale.tail(r) = scales;
+    for (auto& x : term.design) {
+        x.conservativeResize(Eigen::NoChange, x.cols() + r);
+        x.rightCols(r).setZero();
+    }
+    for (auto& a : associations) {
+        if (a.term != index) continue;
+        for (auto& map : a.maps) {
+            map.conservativeResize(k + r, Eigen::NoChange);
+            map.bottomRows(r).setZero();
+        }
+    }
+    for (auto& shift : shifts) {
+        if (shift.positive == index) shift.positive_direction.conservativeResizeLike(Vec::Zero(k + r));
+        if (shift.negative == index) shift.negative_direction.conservativeResizeLike(Vec::Zero(k + r));
+    }
+    auto& block = fixed.emplace_back();
+    block.name = "observed:" + term.name;
+    block.parameter = term.parameter;
+    block.coefficient_names = std::move(labels);
+    block.design.assign(factor_count(), Mat::Zero(response_count(), r));
+    block.prior_mean = std::move(mean);
+    block.prior_covariance = std::move(prior);
+    // The existing centered Gaussian update holds these measurements fixed.
+    Mat map = Mat::Zero(k + r, r);
+    map.bottomRows(r).setIdentity();
+    associations.push_back({block.name, term.observed_fixed, index, {map}});
 }
 
 void Model::compile() {
@@ -256,6 +294,11 @@ void Model::compile() {
             if (std::find(grouping_variables.begin(), grouping_variables.end(), name) == grouping_variables.end())
                 throw std::invalid_argument("random grouping variable is absent from model grouping: " + name);
         const int d = term.dimension(), G = term.levels();
+        if (term.observed.size() && (term.observed.rows() != G || term.latent_dimension() < 1 ||
+            term.observed_fixed < 0 || term.observed_fixed >= int(fixed.size()) ||
+            fixed[term.observed_fixed].dimension() != term.observed.cols() ||
+            !fixed[term.observed_fixed].affected.empty()))
+            throw std::invalid_argument("invalid observed block in " + term.name);
         design_shape(term.design, F, P, d, term.name);
         if (G < 1 || term.membership.size() != F)
             throw std::invalid_argument("invalid random-effect term " + term.name);

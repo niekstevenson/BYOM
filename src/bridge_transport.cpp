@@ -17,12 +17,35 @@ Vec guide_offset(const Model& model, int factor) {
     for (double& value : offset) if (!std::isfinite(value)) value = 0;
     return offset;
 }
+
+struct FreeLayout {
+    int dimension;
+    std::vector<int> offsets;
+    explicit FreeLayout(const Model& model) : dimension(model.fixed_dimension) {
+        for (const auto& t : model.terms) {
+            offsets.push_back(dimension);
+            dimension += t.levels() * t.latent_dimension();
+        }
+    }
+
+    template<class F>
+    void designs(const Model& model, int factor, F append) const {
+        for (const auto& b : model.fixed) append(b.design[factor], b.offset);
+        for (int k = 0; k < int(model.terms.size()); ++k) {
+            const auto& t = model.terms[k];
+            const int g = t.membership[factor], p = t.latent_dimension();
+            if (g >= 0) append(t.design[factor].leftCols(p), offsets[k] + g * p);
+        }
+    }
+};
 }
+
 QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
-                                        const Mat& factor_loglik, int chains,
-                                        int iterations, int cores) {
+                                  const Mat& factor_loglik, int chains,
+                                  int iterations, int cores) {
     const int half = iterations / 2, n = chains * half,
               factors = model.factor_count(), p = model.response_count();
+    const FreeLayout layout(model);
     QuadraticGuide result;
     result.anchors.resize(factors);
     result.gradients.resize(factors);
@@ -32,16 +55,9 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
         if (model.linear_offset.size()) predictors.rowwise() += guide_offset(model, f).transpose();
         for (int c = 0; c < chains; ++c) {
             auto target = predictors.middleRows(c * half, half);
-            for (const auto& block : model.fixed)
-                target.noalias() += samples.block(c * iterations, block.offset, half, block.dimension()) *
-                                    block.design[f].transpose();
-            for (const auto& term : model.terms) {
-                const int level = term.membership[f];
-                if (level >= 0)
-                    target.noalias() += samples.block(c * iterations,
-                        model.fixed_dimension + term.effect_offset + level * term.dimension(),
-                        half, term.dimension()) * term.design[f].transpose();
-            }
+            layout.designs(model, f, [&](const auto& design, int offset) {
+                target.noalias() += samples.block(c * iterations, offset, half, design.cols()) * design.transpose();
+            });
         }
         Vec center = predictors.colwise().mean(),
             variance = (predictors.rowwise() - center.transpose()).array().square().colwise().mean();
@@ -71,32 +87,33 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
     return result;
 }
 
-struct ConditionalTransport::Impl {
+struct ConditionalTransport::Impl : FreeLayout {
     using Sparse = Eigen::SparseMatrix<double>;
     using Solver = Eigen::SimplicialLLT<Sparse, Eigen::Upper, Eigen::NaturalOrdering<int>>;
     using Permutation = Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic, int>;
     struct CovarianceScratch {
         Vec coordinates;
-        Mat inverse_factor, precision;
+        Mat inverse_factor, precision, shift;
         explicit CovarianceScratch(const RandomTerm& term)
             : coordinates(term.covariance_dimension()), inverse_factor(term.dimension(), term.dimension()),
-              precision(term.dimension(), term.dimension()) {}
+              precision(term.dimension(), term.dimension()),
+              shift(term.latent_dimension(), term.observed.rows()) {}
     };
     struct Worker {
         Sparse matrix;
         Solver solver;
-        Vec mean, coefficient, residual;
+        Vec mean, coefficient, residual, rhs;
         std::vector<CovarianceScratch> covariance;
         double inverse_jacobian = 0;
-        Worker(const Sparse& pattern, const Model& model)
-            : matrix(pattern), mean(pattern.rows()), coefficient(pattern.rows()), residual(pattern.rows()) {
+        Worker(const Sparse& pattern, const Model& model, const Vec& natural)
+            : matrix(pattern), mean(pattern.rows()), coefficient(pattern.rows()), residual(pattern.rows()), rhs(natural) {
             solver.analyzePattern(matrix);
             for (const auto& term : model.terms) covariance.emplace_back(term);
         }
-        bool factorize(const Vec& natural) {
+        bool factorize() {
             solver.factorize(matrix);
             if (solver.info() != Eigen::Success) return false;
-            mean = solver.solve(natural);
+            mean = solver.solve(rhs);
             inverse_jacobian = 0;
             const auto& lower = solver.matrixL().nestedExpression();
             // The diagonal starts each compressed lower-triangular column.
@@ -106,16 +123,25 @@ struct ConditionalTransport::Impl {
         }
     };
     const Model& model;
-    int dimension;
     Sparse base;
     Permutation permutation;
     Vec natural;
-    std::vector<std::vector<int>> slots;
+    struct Term {
+        int mean;
+        Vec sum;
+        std::vector<int> slots;
+    };
+    std::vector<Term> terms;
     std::vector<std::unique_ptr<Worker>> workers;
 
     Impl(const Model& model_, const QuadraticGuide& chart, int cores)
-        : model(model_), dimension(model.fixed_dimension + model.effect_dimension),
-          base(dimension, dimension), natural(Vec::Zero(dimension)), slots(model.terms.size()) {
+        : FreeLayout(model_), model(model_) {
+        for (const auto& t : model.terms) {
+            const int mean = t.observed.size() ? model.fixed[t.observed_fixed].offset : -1;
+            terms.push_back({mean, t.observed.colwise().sum().transpose(), {}});
+        }
+        base.resize(dimension, dimension);
+        natural.setZero(dimension);
         std::vector<Eigen::Triplet<double>> entries;
         for (const auto& block : model.fixed) {
             Mat prior = precision(block.prior_cholesky);
@@ -124,28 +150,35 @@ struct ConditionalTransport::Impl {
                 for (int i = j; i < block.dimension(); ++i)
                     entries.emplace_back(block.offset + i, block.offset + j, prior(i, j));
         }
-        for (const auto& term : model.terms)
-            for (int level = 0; level < term.levels(); ++level) {
-                const int offset = model.fixed_dimension + term.effect_offset + level * term.dimension();
-                for (int j = 0; j < term.dimension(); ++j)
-                    for (int i = j; i < term.dimension(); ++i)
-                        entries.emplace_back(offset + i, offset + j, 0.);
+        // Each level shares the measured coordinates' population mean.
+        // Its precision block occurs once, with the sum over all levels.
+        auto prior_entries = [&](auto emit) {
+            for (int k = 0; k < int(terms.size()); ++k) {
+                const auto& t = model.terms[k];
+                const int p = t.latent_dimension();
+                for (int g = 0; g < t.levels(); ++g) {
+                    auto column = [&](int i) {
+                        return i < p ? offsets[k] + g * p + i : terms[k].mean + i - p;
+                    };
+                    for (int j = 0; j < (g ? p : t.dimension()); ++j)
+                        for (int i = j; i < t.dimension(); ++i)
+                            emit(k, column(i), column(j));
+                }
             }
+        };
+        prior_entries([&](int, int a, int b) {
+            entries.emplace_back(std::max(a, b), std::min(a, b), 0.);
+        });
         for (int f = 0; f < model.factor_count(); ++f) {
             std::vector<int> columns;
             std::vector<Vec> values;
-            auto append = [&](const Mat& design, int offset) {
+            designs(model, f, [&](const auto& design, int offset) {
                 for (int j = 0; j < design.cols(); ++j)
                     if (!design.col(j).isZero(0.)) {
                         columns.push_back(offset + j);
                         values.push_back(design.col(j));
                     }
-            };
-            for (const auto& block : model.fixed) append(block.design[f], block.offset);
-            for (const auto& term : model.terms)
-                if (term.membership[f] >= 0)
-                    append(term.design[f], model.fixed_dimension + term.effect_offset +
-                                           term.membership[f] * term.dimension());
+            });
             Mat design(model.response_count(), columns.size());
             for (int j = 0; j < int(columns.size()); ++j) design.col(j) = values[j];
             Vec reference = chart.anchors[f];
@@ -173,26 +206,16 @@ struct ConditionalTransport::Impl {
             base.swap(ordered);
         }
         natural = (permutation * natural).eval();
-        for (int k = 0; k < int(model.terms.size()); ++k) {
-            const auto& term = model.terms[k];
-            slots[k].reserve(term.levels() * term.covariance_entries());
-            for (int level = 0; level < term.levels(); ++level) {
-                const int offset = model.fixed_dimension + term.effect_offset + level * term.dimension();
-                for (int j = 0; j < term.dimension(); ++j)
-                    for (int i = j; i < term.dimension(); ++i) {
-                        const int a = permutation.indices()[offset + i], b = permutation.indices()[offset + j],
-                                  row = std::min(a, b), column = std::max(a, b);
-                        for (int index = base.outerIndexPtr()[column]; index < base.outerIndexPtr()[column + 1]; ++index)
-                            if (base.innerIndexPtr()[index] == row) {
-                                slots[k].push_back(index);
-                                break;
-                            }
-                    }
-            }
-        }
+        prior_entries([&](int k, int i, int j) {
+            const int a = permutation.indices()[i], b = permutation.indices()[j], col = std::max(a, b);
+            const auto* rows = base.innerIndexPtr();
+            const auto* it = std::find(rows + base.outerIndexPtr()[col],
+                                       rows + base.outerIndexPtr()[col + 1], std::min(a, b));
+            terms[k].slots.push_back(it - rows);
+        });
         for (int worker = 0; worker < cores; ++worker) {
-            workers.emplace_back(new Worker(base, model));
-            if (model.terms.empty() && !workers.back()->factorize(natural))
+            workers.emplace_back(new Worker(base, model, natural));
+            if (model.terms.empty() && !workers.back()->factorize())
                 throw std::runtime_error("bridge conditional precision could not be factored");
         }
     }
@@ -208,15 +231,32 @@ struct ConditionalTransport::Impl {
             factor.triangularView<Eigen::Lower>().solveInPlace(scratch.inverse_factor);
             scratch.precision.noalias() = scratch.inverse_factor.transpose() * scratch.inverse_factor;
             if (!scratch.precision.allFinite()) return false;
+            const auto& layout = terms[k];
+            const int p = term.latent_dimension(), r = term.observed.cols();
+            if (r) {
+                // Expand [u_g, y_g - m]' Q [u_g, y_g - m] in the free variables (u_g, m).
+                auto& Q = scratch.precision;
+                Q.bottomLeftCorner(r, p) *= -1;
+                scratch.shift.noalias() = Q.bottomLeftCorner(r, p).transpose() * term.observed.transpose();
+                for (int i = 0; i < scratch.shift.size(); ++i) {
+                    const int j = permutation.indices()[offsets[k] + i];
+                    worker.rhs[j] = natural[j] + scratch.shift.data()[i];
+                }
+                for (int i = 0; i < r; ++i) {
+                    const int j = permutation.indices()[layout.mean + i];
+                    worker.rhs[j] = natural[j] + Q.row(p + i).tail(r).dot(layout.sum);
+                }
+                Q.bottomRightCorner(r, r) *= term.levels();
+            }
             int entry = 0;
             for (int level = 0; level < term.levels(); ++level)
-                for (int j = 0; j < term.dimension(); ++j)
+                for (int j = 0; j < (level ? p : term.dimension()); ++j)
                     for (int i = j; i < term.dimension(); ++i) {
-                        const int slot = slots[k][entry++];
+                        const int slot = layout.slots[entry++];
                         worker.matrix.valuePtr()[slot] = base.valuePtr()[slot] + scratch.precision(i, j);
                     }
         }
-        return worker.factorize(natural);
+        return worker.factorize();
     }
 };
 
@@ -253,10 +293,10 @@ void ConditionalTransport::transform(Mat& rows, bool encode, int cores, Vec* inv
     });
 }
 
-struct PredictorBasis::Impl {
+struct PredictorBasis::Impl : FreeLayout {
     using Sparse = Eigen::SparseMatrix<double>;
     using QR = Eigen::SparseQR<Sparse, Eigen::COLAMDOrdering<int>>;
-    int dimension, channels, rank = 0;
+    int channels, rank = 0;
     std::vector<int> active, unused, selected_rows;
     Vec scales;
     Sparse predictors, upper;
@@ -264,26 +304,21 @@ struct PredictorBasis::Impl {
     double inverse_jacobian = 0;
 
     explicit Impl(const Model& model)
-        : dimension(model.fixed_dimension + model.effect_dimension), channels(model.response_count()) {
+        : FreeLayout(model), channels(model.response_count()) {
         const int columns = model.factor_count() * channels;
         std::vector<Eigen::Triplet<double>> entries;
         Vec norm = Vec::Zero(columns);
         std::vector<int> row_index(dimension, -1), column_index(columns, -1), labels;
-        auto append = [&](const Mat& design, int offset, int factor) {
-            for (int j = 0; j < design.cols(); ++j)
-                for (int i = 0; i < design.rows(); ++i) if (design(i, j) != 0) {
-                    const int column = factor * channels + i;
-                    entries.emplace_back(offset + j, column, design(i, j));
-                    norm[column] = std::hypot(norm[column], design(i, j));
-                    row_index[offset + j] = 0;
-                }
-        };
-        for (int f = 0; f < model.factor_count(); ++f) {
-            for (const auto& block : model.fixed) append(block.design[f], block.offset, f);
-            for (const auto& term : model.terms) if (term.membership[f] >= 0)
-                append(term.design[f], model.fixed_dimension + term.effect_offset +
-                       term.membership[f] * term.dimension(), f);
-        }
+        for (int f = 0; f < model.factor_count(); ++f)
+            designs(model, f, [&](const auto& design, int offset) {
+                for (int j = 0; j < design.cols(); ++j)
+                    for (int i = 0; i < design.rows(); ++i) if (design(i, j) != 0) {
+                        const int column = f * channels + i;
+                        entries.emplace_back(offset + j, column, design(i, j));
+                        norm[column] = std::hypot(norm[column], design(i, j));
+                        row_index[offset + j] = 0;
+                    }
+            });
         for (int i = 0; i < dimension; ++i) {
             if (row_index[i] >= 0) {
                 row_index[i] = active.size();
@@ -399,13 +434,14 @@ const std::vector<int>& PredictorBasis::selected_rows() const { return impl_->se
 double PredictorBasis::inverse_jacobian() const { return impl_->inverse_jacobian; }
 void PredictorBasis::transform(Mat& samples, bool encode, int cores) const { impl_->transform(samples, encode, cores); }
 
-struct PredictorTransport::Impl {
+struct PredictorTransport::Impl : FreeLayout {
     struct TermScratch {
-        Mat effects, gram, inverse, precision, weighted_null;
+        Mat effects, anchored, gram, inverse, precision, weighted_null;
         Vec scale;
         Eigen::LLT<Mat> factor;
         TermScratch(const RandomTerm& term, int nullity)
-            : effects(term.levels(), term.dimension()), gram(term.dimension(), term.dimension()),
+            : effects(term.levels(), term.dimension()), anchored(term.levels(), term.dimension()),
+              gram(term.dimension(), term.dimension()),
               inverse(term.dimension(), term.dimension()), precision(term.dimension(), term.dimension()),
               weighted_null(term.dimension(), nullity), scale(term.dimension()) {}
     };
@@ -421,16 +457,36 @@ struct PredictorTransport::Impl {
     };
     const Model& model;
     const PredictorBasis& basis;
-    int dimension, rank, nullity;
-    Mat null, fixed_precision;
+    int rank, nullity;
+    Mat null, effect_null, fixed_precision;
     Vec anchor, fixed_natural;
     std::vector<Mat> fixed_left;
     std::vector<int> auxiliary_offsets;
     std::vector<std::unique_ptr<Worker>> workers;
 
+    void lift_directions() {
+        // Lift the free null directions to the full random effects. For a measured
+        // value y, a change in y - m is the negative change in the mean m.
+        if (dimension == model.fixed_dimension + model.effect_dimension) return;
+        effect_null.resize(model.effect_dimension, nullity);
+        for (int k = 0; k < int(model.terms.size()); ++k) {
+            const auto& t = model.terms[k];
+            const int p = t.latent_dimension(), r = t.observed.cols();
+            for (int g = 0; g < t.levels(); ++g) {
+                auto block = effect_null.middleRows(t.effect_offset + g * t.dimension(), t.dimension());
+                block.topRows(p) = null.middleRows(offsets[k] + g * p, p);
+                if (r) block.bottomRows(r) = -null.middleRows(model.fixed[t.observed_fixed].offset, r);
+            }
+        }
+    }
+
+    auto effect_directions() const {
+        return (effect_null.size() ? effect_null : null).bottomRows(model.effect_dimension);
+    }
+
     Impl(const Model& model_, const PredictorBasis& basis_, const Mat& samples,
          int chains, int iterations, int cores)
-        : model(model_), basis(basis_), dimension(model.fixed_dimension + model.effect_dimension),
+        : FreeLayout(model_), model(model_), basis(basis_),
           rank(basis.predictor_dimension()), nullity(basis.nullity()) {
         int offset = dimension;
         for (const auto& term : model.terms) {
@@ -442,13 +498,14 @@ struct PredictorTransport::Impl {
         probes.middleCols(rank, nullity).setIdentity();
         basis.transform(probes, false, cores);
         null = probes.transpose();
+        lift_directions();
         const int half = iterations / 2;
         Mat mean = Mat::Zero(1, dimension);
         for (int c = 0; c < chains; ++c)
             mean += samples.block(c * iterations, 0, half, dimension).colwise().sum();
         mean /= chains * half;
         basis.transform(mean, true, 1);
-        anchor = null * mean.row(0).segment(rank, nullity).transpose();
+        anchor = effect_directions() * mean.row(0).segment(rank, nullity).transpose();
         fixed_precision = Mat::Zero(nullity, nullity);
         fixed_natural = Vec::Zero(nullity);
         for (const auto& block : model.fixed) {
@@ -476,13 +533,15 @@ struct PredictorTransport::Impl {
             const int d = term.dimension(), levels = term.levels();
             scratch.scale = (.5 * reference.row(row).segment(auxiliary_offsets[k], d)
                                       .transpose().array()).exp() / std::sqrt(2 * term.covariance.df);
-            for (int g = 0; g < levels; ++g) {
-                const int start = model.fixed_dimension + term.effect_offset + g * d;
-                scratch.effects.row(g) = reference.row(row).segment(start, d) +
-                                         anchor.segment(start, d).transpose();
-            }
-            scratch.effects.array().rowwise() *= scratch.scale.transpose().array();
-            scratch.gram.noalias() = scratch.effects.transpose() * scratch.effects;
+            const int p = term.latent_dimension(), r = term.observed.cols();
+            for (int g = 0; g < levels; ++g)
+                scratch.effects.row(g).head(p) = reference.row(row).segment(offsets[k] + g * p, p);
+            if (r) scratch.effects.rightCols(r) = term.observed.rowwise() -
+                reference.row(row).segment(model.fixed[term.observed_fixed].offset, r);
+            for (int g = 0; g < levels; ++g)
+                scratch.anchored.row(g) = (scratch.effects.row(g) +
+                    anchor.segment(term.effect_offset + g * d, d).transpose()).array() * scratch.scale.transpose().array();
+            scratch.gram.noalias() = scratch.anchored.transpose() * scratch.anchored;
             scratch.gram.diagonal().array() += 1.;
             scratch.factor.compute(scratch.gram);
             if (scratch.factor.info() != Eigen::Success) return false;
@@ -492,12 +551,10 @@ struct PredictorTransport::Impl {
             scratch.precision.noalias() = scratch.inverse.transpose() * scratch.inverse;
             scratch.precision *= term.covariance.df + d - 1 + levels;
             for (int g = 0; g < levels; ++g) {
-                const int start = model.fixed_dimension + term.effect_offset + g * d;
-                auto local_null = null.middleRows(start, d);
+                auto local_null = effect_directions().middleRows(term.effect_offset + g * d, d);
                 scratch.weighted_null.noalias() = scratch.precision * local_null;
                 worker.precision.noalias() += local_null.transpose() * scratch.weighted_null;
-                worker.rhs.noalias() -= scratch.weighted_null.transpose() *
-                    reference.row(row).segment(start, d).transpose();
+                worker.rhs.noalias() -= scratch.weighted_null.transpose() * scratch.effects.row(g).transpose();
             }
         }
         if (!worker.precision.allFinite()) return false;

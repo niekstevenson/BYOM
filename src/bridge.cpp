@@ -58,33 +58,51 @@ Warp fit_warp(const Mat& samples, int chains, int iterations, int cores) {
 }
 
 struct Representation {
+    const Model& model;
+    std::vector<int> free_columns;
     std::unique_ptr<bridge_detail::PreparedPrior> conditional_prior;
     std::unique_ptr<bridge_detail::CollapsedPrior> collapsed_prior;
     std::unique_ptr<bridge_detail::ConditionalTransport> conditional;
     std::unique_ptr<bridge_detail::PredictorTransport> predictor;
     std::unique_ptr<bridge_detail::TriangularShear> shear;
     std::unique_ptr<bridge_detail::PowerWarp> power;
-    Mat original, samples;
+    Mat augmented, samples;
+    const Mat& original;
     Vec inverse_jacobian;
     Warp warp;
 
     Representation(const Model& model, const bridge_detail::PredictorBasis* basis, const Mat& source, const Mat& cached,
-                   int chains, int iterations, const BridgeOptions& options) {
+                   int chains, int iterations, const BridgeOptions& options)
+        : model(model), original(basis ? augmented : source) {
         const int cores = options.cores;
         if (basis) {
             collapsed_prior = std::make_unique<bridge_detail::CollapsedPrior>(model);
-            original = collapsed_prior->augment(source, options.seed);
-            predictor = std::make_unique<bridge_detail::PredictorTransport>(model, *basis, original, chains, iterations, cores);
-            samples = original;
+            augmented = collapsed_prior->augment(source, options.seed);
+        } else {
+            conditional_prior = std::make_unique<bridge_detail::PreparedPrior>(model);
+        }
+        // The density includes measured deviations, but both maps act only on free coordinates.
+        if (std::any_of(model.terms.begin(), model.terms.end(),
+                        [](const RandomTerm& t) { return t.observed.size(); })) {
+            for (int j = 0; j < model.fixed_dimension; ++j) free_columns.push_back(j);
+            for (const auto& term : model.terms)
+                for (int g = 0; g < term.levels(); ++g)
+                    for (int j = 0; j < term.latent_dimension(); ++j)
+                        free_columns.push_back(model.fixed_dimension + term.effect_offset + g * term.dimension() + j);
+            for (int j = model.fixed_dimension + model.effect_dimension; j < original.cols(); ++j)
+                free_columns.push_back(j);
+            samples.resize(original.rows(), free_columns.size());
+            for (int j = 0; j < samples.cols(); ++j) samples.col(j) = original.col(free_columns[j]);
+        } else samples = original;
+
+        if (basis) {
+            predictor = std::make_unique<bridge_detail::PredictorTransport>(model, *basis, samples, chains, iterations, cores);
             predictor->transform(samples, true, cores, &inverse_jacobian);
             shear = std::make_unique<bridge_detail::TriangularShear>(samples, predictor->metadata(), chains, iterations, cores);
             shear->transform(samples, true, cores);
         } else {
-            conditional_prior = std::make_unique<bridge_detail::PreparedPrior>(model);
-            original = source;
-            auto guide = bridge_detail::fit_training_guide(model, original, cached, chains, iterations, cores);
+            auto guide = bridge_detail::fit_training_guide(model, samples, cached, chains, iterations, cores);
             conditional = std::make_unique<bridge_detail::ConditionalTransport>(model, guide, cores);
-            samples = original;
             conditional->transform(samples, true, cores, &inverse_jacobian);
         }
         power = std::make_unique<bridge_detail::PowerWarp>(samples, chains, iterations, cores);
@@ -104,6 +122,18 @@ struct Representation {
             predictor->transform(x, false, cores, &coordinate_jacobian);
         } else conditional->transform(x, false, cores, &coordinate_jacobian);
         jacobian += coordinate_jacobian;
+        if (!free_columns.empty()) {
+            Mat full(x.rows(), original.cols());
+            for (int j = 0; j < x.cols(); ++j) full.col(free_columns[j]) = x.col(j);
+            for (const auto& t : model.terms) if (t.observed.size()) {
+                const int offset = model.fixed[t.observed_fixed].offset;
+                for (int g = 0; g < t.levels(); ++g)
+                    for (int j = 0; j < t.observed.cols(); ++j)
+                        full.col(model.fixed_dimension + t.effect_offset + g * t.dimension() + t.latent_dimension() + j)
+                            = t.observed(g, j) - full.col(offset + j).array();
+            }
+            x.swap(full);
+        }
     }
     Mat whiten(const Mat& x, int cores) const {
         Mat white = (x.rowwise() - warp.mean.transpose()).transpose();
@@ -117,16 +147,18 @@ struct Representation {
     double validation_score(const Mat& cached, int chains, int iterations, int cores) const {
         const int half = iterations / 2, count = iterations - half;
         const double constant = warp.log_jacobian + .5 * samples.cols() * std::log(2 * pi);
-        double score = 0;
+        Vec log_weights(chains * count);
         for (int c = 0; c < chains; ++c) {
             const int begin = c * iterations + half;
             Vec target = prior_density(original.middleRows(begin, count), cores) +
                          cached.middleRows(begin, count).rowwise().sum();
             Mat white = whiten(samples.middleRows(begin, count), cores);
-            score += target.sum() + inverse_jacobian.segment(begin, count).sum() +
-                     count * constant + .5 * white.squaredNorm();
+            log_weights.segment(c * count, count) = -.5 * (target.array() +
+                inverse_jacobian.segment(begin, count).array() + constant +
+                .5 * white.colwise().squaredNorm().transpose().array());
         }
-        return score / (chains * count);
+        // E_posterior[sqrt(proposal / target)] = Hellinger affinity / sqrt(evidence).
+        return -2 * (logsumexp(log_weights) - std::log(double(log_weights.size())));
     }
 };
 
@@ -141,8 +173,6 @@ Vec select_representation(const Model& model, const bridge_detail::PredictorBasi
     Vec scores(2);
     for (int candidate = 0; candidate < 2; ++candidate) {
         Representation fit(model, candidate ? &basis : nullptr, training, logs, chains, half, options);
-        // The first quarter fits, the second validates. Both targets integrate to
-        // Z, so E[log target - log proposal] = log Z + KL is comparable across them.
         scores[candidate] = fit.validation_score(logs, chains, half, options.cores);
     }
     return scores;
@@ -242,8 +272,8 @@ BridgeResult warp_bridge(const Model& model, std::vector<Likelihood> providers, 
     } else {
         result.selection_scores = Vec::Constant(2, std::numeric_limits<double>::quiet_NaN());
     }
-    result.representation = basis ? "collapsed" : "conditional";
     Representation representation(model, basis.get(), source_samples, cached, chains, iterations, options);
+    result.representation = basis ? "collapsed" : "conditional";
     const Mat& samples = representation.samples;
     const Warp& warp = representation.warp;
     const int dimension = samples.cols();

@@ -12,8 +12,14 @@ enum class DrawScale { Coefficient, Linear, Natural };
 // Prepare invariant links and row indices once for all draws in a query.
 class DrawQuery {
 public:
+    struct Coefficients {
+        std::string name;
+        std::vector<std::string> levels, columns;
+        std::vector<std::pair<int, int>> effects;
+    };
     DrawQuery(const Model&, DrawSelection, DrawScale, SummaryPlan);
     const SummaryPlan& plan() const { return plan_; }
+    const std::vector<Coefficients>& coefficients() const { return coefficients_; }
     // Draw vectors must be finite and have the model's coordinate dimensions.
     std::vector<Mat> evaluate(const Vec& fixed, const Vec& other) const;
 private:
@@ -21,6 +27,7 @@ private:
     DrawSelection selection_;
     DrawScale scale_;
     SummaryPlan plan_;
+    std::vector<Coefficients> coefficients_;
     std::vector<LinkTransform> links_;
     std::vector<int> rows_;
     bool affine_;

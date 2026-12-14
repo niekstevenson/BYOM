@@ -149,7 +149,7 @@ struct Integral {
     bool reusable=false;
     Integral(const Scoring& scorer, const Unit& unit) {
         const auto& model=scorer.model;
-        for (auto [t,g]:unit.levels) for(int j=0;j<model.terms[t].dimension();++j)
+        for (auto [t,g]:unit.levels) for(int j=0;j<model.terms[t].latent_dimension();++j)
             columns.push_back(model.fixed_dimension+model.terms[t].effect_offset+g*model.terms[t].dimension()+j);
         std::set<int> other;
         int rows=0;
@@ -206,14 +206,24 @@ struct Integral {
         for(int j=0;j<int(remaining.size());++j) out.noalias()+=shift.col(j)*packed(row,remaining[j]);
         return out;
     }
-    Mat covariance(const Model& model,const Unit& unit,const Mat& packed,int row) const {
+    Mat covariance(const Model& model,const Unit& unit,const Mat& packed,int row, Vec* mean=nullptr) const {
         Mat out=Mat::Zero(basis.cols(),basis.cols());
         int begin=0;
         for(auto [t,g]:unit.levels) {
             const auto& term=model.terms[t];
-            const int d=term.dimension(), start=model.fixed_dimension+model.effect_dimension+term.covariance_offset;
+            const int d=term.latent_dimension(), r=term.observed.cols();
+            const int start=model.fixed_dimension+model.effect_dimension+term.covariance_offset;
             Mat lower=term.covariance.factor(packed.row(row).segment(start,term.covariance_dimension()).transpose());
-            Mat projected=basis.middleRows(begin,d).transpose()*lower;
+            if(r) {
+                lower=observed_first(lower,r);
+                if(mean) {
+                    const int offset=model.fixed_dimension+term.effect_offset+g*term.dimension()+d;
+                    Vec z=lower.topLeftCorner(r,r).triangularView<Eigen::Lower>()
+                        .solve(packed.row(row).segment(offset,r).transpose());
+                    *mean+=basis.middleRows(begin,d).transpose()*(lower.bottomLeftCorner(d,r)*z);
+                }
+            }
+            Mat projected=basis.middleRows(begin,d).transpose()*lower.bottomRightCorner(d,d);
             out.noalias()+=projected*projected.transpose();
             begin+=d;
         }
@@ -260,8 +270,9 @@ void integration(const std::vector<Unit>& units,const std::vector<int>& group,co
     Proposal posterior(map.coordinates(reference));
     Mat centers(packed.rows(),dimension), covariance=Mat::Zero(dimension,dimension);
     for(int s=0;s<packed.rows();++s) {
-        centers.row(s)=map.center(packed,s).transpose();
-        covariance+=map.covariance(scorer.model,unit,packed,s);
+        Vec center=map.center(packed,s);
+        covariance+=map.covariance(scorer.model,unit,packed,s,&center);
+        centers.row(s)=center.transpose();
     }
     Vec mean=centers.colwise().mean();
     Mat centered=centers.rowwise()-mean.transpose();

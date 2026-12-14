@@ -22,7 +22,9 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
         a(b.name, b.coefficient_names, b.design, b.prior_mean, b.prior_covariance);
     for (const auto &t : m.terms) {
         a(t.name, t.level_names, t.coefficient_names, t.membership, t.design, t.covariance.df, t.covariance.scale);
-        if (!t.covariance.conjugate()) a(t.covariance.eta);
+        if (t.observed.size()) a(t.observed, t.observed_fixed);
+        if (t.covariance.custom()) a(t.covariance.family, t.covariance.model);
+        else if (!t.covariance.conjugate()) a(t.covariance.eta);
     }
     for (const auto &x : m.associations)
         a(x.name, x.fixed, x.term, x.maps);
@@ -50,17 +52,18 @@ void scale_probabilities(const Model &m, SamplerRun &run, int phase_length) {
     const int begin = run.transport_history.size() - count;
     for (size_t k = 0; k < m.terms.size(); ++k) {
         const auto &t = m.terms[k];
-        Vec p = Vec::Constant(t.dimension(), 1.0 / t.dimension());
+        const int width = t.covariance.slice_dimension();
+        Vec p = Vec::Constant(width, 1.0 / width);
         if (count >= 6) {
             std::vector<Mat> trace;
             trace.reserve(count);
             for (int i = begin; i < int(run.transport_history.size()); ++i)
-                trace.push_back(run.transport_history[i].covariance.middleCols(t.covariance_offset, t.dimension()));
+                trace.push_back(run.transport_history[i].covariance.middleCols(t.covariance_offset, width));
             Vec ess = bulk_ess(trace);
             for (int j = 0; j < ess.size(); ++j)
                 p[j] = 1 / std::max(ess[j], 1.0);
             p /= p.sum();
-            p = (0.8 * p.array() + 0.2 / t.dimension()).matrix();
+            p = (0.8 * p.array() + 0.2 / width).matrix();
         }
         run.scale_probabilities[k] = p;
     }
@@ -922,10 +925,12 @@ SamplerRun sample_mcmc(const Model &m, Scorer &scorer, const SamplerOptions &o,
             *x = Vec::Zero(m.fixed_dimension);
         run.transport.resize(m.terms.size());
         for (const auto &t : m.terms) {
+            if (t.observed.size()) run.fixed_allocation.probability[t.observed_fixed] = 0;
             auto &allocation = run.sweep_allocation.emplace_back();
             if (!t.covariance.conjugate()) allocation.collapsed = 0;
             run.term_scales.push_back(Vec::Constant(t.levels(), 0.5));
-            run.scale_probabilities.push_back(Vec::Constant(t.dimension(), 1.0 / t.dimension()));
+            const int width = t.covariance.slice_dimension();
+            run.scale_probabilities.push_back(Vec::Constant(width, 1.0 / width));
         }
         run.fixed_tuning = Mat::Zero(m.fixed.size(), 2);
     }

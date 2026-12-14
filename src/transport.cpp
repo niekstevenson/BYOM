@@ -23,6 +23,8 @@ Mat conditional_natural(const State& state, const RandomTerm& term,
             natural.row(g) += (term.design[f].transpose() *
                 (chart.gradients[f] - chart.precisions[f] * complement)).transpose();
         }
+    const int r = term.observed.cols();
+    if (r) natural.rightCols(r) = current.rightCols(r);
     return natural;
 }
 struct GaussianConditional {
@@ -30,7 +32,23 @@ struct GaussianConditional {
     Mat mean;
 };
 GaussianConditional conditional(const Mat &natural, const std::vector<Mat> &curvature,
-                                const Mat &factor) {
+                                const Mat &factor, int observed) {
+    if (observed) {
+        const int d = factor.rows(), k = d - observed;
+        const Mat Q = precision(factor);
+        GaussianConditional out;
+        out.mean = natural;
+        out.precision_chol.assign(natural.rows(), Mat::Identity(d, d));
+        for (int g = 0; g < natural.rows(); ++g) {
+            auto L = out.precision_chol[g].topLeftCorner(k, k);
+            L = cholesky(Q.topLeftCorner(k, k) + curvature[g].topLeftCorner(k, k));
+            Vec h = natural.row(g).head(k).transpose() -
+                    Q.topRightCorner(k, observed) * natural.row(g).tail(observed).transpose();
+            out.mean.row(g).head(k) = L.transpose().triangularView<Eigen::Upper>()
+                .solve(L.triangularView<Eigen::Lower>().solve(h)).transpose();
+        }
+        return out;
+    }
     Mat inverse = factor.triangularView<Eigen::Lower>().solve(Mat::Identity(factor.rows(), factor.cols()));
     GaussianConditional out;
     out.mean.resize(natural.rows(), natural.cols());
@@ -153,7 +171,8 @@ KernelStats finish_transport(Scorer &scorer, State &state,
                       .segment(t.covariance_offset, t.covariance_dimension())
                       .transpose(),
             next = covariance.row(c).transpose();
-        out.squared_jump(c, 0) = (next.head(t.dimension()) - old.head(t.dimension())).squaredNorm();
+        const int width = t.covariance.slice_dimension();
+        out.squared_jump(c, 0) = (next.head(width) - old.head(width)).squaredNorm();
         state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
             covariance.row(c);
         for (int g = 0; g < t.levels(); ++g)
@@ -220,7 +239,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
                              const std::string &stage, int cores) {
     const auto &t = model.terms[term];
     const auto &chart = guide.first_chart();
-    const int C = state.chains(), d = t.dimension();
+    const int C = state.chains();
     auto before = scorer.cost.factor_rows;
     std::vector<Mat> candidate(C);
     Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
@@ -234,8 +253,8 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         Vec packed = covariance.row(c).transpose();
         const Mat oldfactor = t.covariance.factor(packed);
         const int coordinate =
-            std::discrete_distribution<int>(probabilities.data(), probabilities.data() + d)(rng);
-        const double start = t.covariance.reference<false>(packed, natural, geometry.curvature).first;
+            std::discrete_distribution<int>(probabilities.data(), probabilities.data() + probabilities.size())(rng);
+        const double start = t.covariance.reference<false>(packed, natural, geometry.curvature, t.observed.cols()).first;
         cheap[c] = 1;
         if (!std::isfinite(start)) {
             invalid[c] = 1;
@@ -245,15 +264,15 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
         double endpoint = start;
         auto density = [&](double value) {
             packed[coordinate] = value;
-            endpoint = t.covariance.reference<false>(packed, natural, geometry.curvature).first;
+            endpoint = t.covariance.reference<false>(packed, natural, geometry.curvature, t.observed.cols()).first;
             return endpoint;
         };
         const auto result = slice_scale(rng, current_scale, start, density);
         cheap[c] += result.second;
         packed[coordinate] = result.first;
         const Mat newfactor = t.covariance.factor(packed);
-        const auto old = conditional(natural, geometry.curvature, oldfactor),
-                   next = conditional(natural, geometry.curvature, newfactor);
+        const auto old = conditional(natural, geometry.curvature, oldfactor, t.observed.cols()),
+                   next = conditional(natural, geometry.curvature, newfactor, t.observed.cols());
         Mat transported = conditioned_effects(current, old, next);
         const double target = carried_prior_change(t, covariance.row(c).transpose(), packed,
             oldfactor, newfactor, current, transported, old, next) + start - endpoint;
@@ -294,7 +313,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
             natural = conditional_natural(state, t, chart, current, c);
         auto evaluate = [&](const Vec &x) {
             ++evaluations[c];
-            return t.covariance.reference<true>(x, natural, geometry.curvature);
+            return t.covariance.reference<true>(x, natural, geometry.curvature, t.observed.cols());
         };
         auto initial = evaluate(packed);
         Vec position = packed, velocity = momentum + .5 * step_size * initial.second;
@@ -304,15 +323,19 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
             position += step_size * velocity;
             auto next = evaluate(position);
             value = next.first;
-            gradient = next.second;
+            if (!std::isfinite(value)) {
+                invalid[c] = 1;
+                return;
+            }
+            gradient = std::move(next.second);
             if (step < 2)
                 velocity += step_size * gradient;
         }
         velocity += .5 * step_size * gradient;
         velocity = -velocity;
         Mat nextfactor = t.covariance.factor(position);
-        const auto old = conditional(natural, geometry.curvature, oldfactor),
-                   next = conditional(natural, geometry.curvature, nextfactor);
+        const auto old = conditional(natural, geometry.curvature, oldfactor, t.observed.cols()),
+                   next = conditional(natural, geometry.curvature, nextfactor, t.observed.cols());
         Mat transported = conditioned_effects(current, old, next);
         const double kinetic = .5 * (momentum.squaredNorm() - velocity.squaredNorm()),
                      energy = value - initial.first + kinetic,
@@ -384,7 +407,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         local[c] = effects_for(state, t, c);
         natural[c] = conditional_natural(state, t, chart, local[c], c);
         const Mat L = t.covariance.factor(origin.row(c).tail(q).transpose());
-        const auto conditional_value = conditional(natural[c], curvature, L);
+        const auto conditional_value = conditional(natural[c], curvature, L, t.observed.cols());
         residual[c].resize(G, d);
         current[c] = prior(origin.row(c).transpose(), local[c], L,
                            t.covariance.log_density(origin.row(c).tail(q).transpose()));
@@ -419,7 +442,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
                 density[c] = neg_inf;
                 return;
             }
-            const auto conditional_value = conditional(n, curvature, L);
+            const auto conditional_value = conditional(n, curvature, L, t.observed.cols());
             candidate[c].resize(G, d);
             double jacobian = 0;
             for (int g = 0; g < G; ++g) {

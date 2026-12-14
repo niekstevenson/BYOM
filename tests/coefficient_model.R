@@ -11,9 +11,9 @@ p <- sample_prior(model, 2, seed = 31)
 p$draws$fixed[] <- c(.2, .2, -.1, -.1)
 p$draws$effects[] <- 0
 p$draws$covariance[] <- c(log(.5), log(.5), log(.2), log(.2), atanh(.3), atanh(.3))
-individual <- draws(p)
-stopifnot(identical(dim(individual), c(1L, 2L, 4L, 2L)), all(individual[, , , 2] == 0),
-          max(abs(individual[1, 1, , 1] - exp(.2 - .1 * d$condition))) < 1e-13)
+combined <- draws(p)
+stopifnot(identical(dim(combined), c(1L, 2L, 4L, 2L)), all(combined[, , , 2] == 0),
+          max(abs(combined[1, 1, , 1] - exp(.2 - .1 * d$condition))) < 1e-13)
 mean <- draws(p, "mean")
 variance <- draws(p, "variance")$participant
 stopifnot(identical(dim(mean), c(1L, 2L, 2L, 2L)), all(mean[, , , 2] == 0),
@@ -39,7 +39,7 @@ single <- coefficient_model(list(location = D, zero = zero), d,
 p <- sample_prior(single, 2, seed = 31)
 p$draws$fixed[] <- c(.2, .2, -.1, -.1)
 stopifnot(length(single$graph$random) == 0L, length(single$graph$factors) == 1L,
-          identical(draws(p, "individual", "coefficient"), draws(p, "mean", "coefficient")),
+          identical(draws(p, "combined", "coefficient"), draws(p, "mean", "coefficient")),
           max(abs(draws(p)[1, 1, , 1] - exp(.2 - .1 * d$condition))) < 1e-13,
           all(draws(p)[, , , 2] == 0),
           max(abs(as.numeric(coefficient_draws(p)) - as.numeric(p$draws$fixed))) < 1e-13)

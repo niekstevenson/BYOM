@@ -1,8 +1,8 @@
-# Retained algorithm
+# Model and sampling algorithm
 
-The active implementation is BYOM's native C++ core under `src/`, with public
-headers under `inst/include/byom/`. R prepares model declarations and calls this
-single implementation.
+R prepares the model specification. The C++ code in `src/` fits the model
+using the interfaces in `inst/include/byom/`. See [Adaptive guides and local
+transitions](CONTROLLER.md) for details of proposal training.
 
 For each factor f, the predictor is the sum of fixed-design and random-effect
 contributions. The target is the product of the supplied factor likelihoods,
@@ -70,7 +70,7 @@ The trajectory reuses a square root of \(B^TB\) when G exceeds d.
    steps toward 0.75. Reuse the covariance coordinates in the recent fitting
    history to set scalar-coordinate probabilities from inverse rank bulk ESS,
    with a 20% uniform component.
-6. Fit a local triangular map for every random level and likelihood block from
+6. Fit a local triangular map for every level and likelihood block from
    up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
    (default cap 4,096) with the mapped local transition. Refit halfway to the
    first review and at each review. Compare short and long training histories
@@ -78,12 +78,10 @@ The trajectory reuses a square root of \(B^TB\) when G exceeds d.
    without a measurable gain or at the cap. Freeze the proposals and release the training
    history before retention.
 
-No benchmark label enters initialization, stopping, fitting or transition selection.
-
-The held-half construction transitions preserve a product of target densities:
-the fitted reference is fixed while its active half changes. The empirical
-stopping rule and starting-state selection still produce initializations, not
-posterior draws. Only the subsequent MCMC is retained.
+During construction, each half of the population provides a fixed reference
+for updating the other half. These transitions preserve a product of target
+densities. The stopping rule and starting-state selection use the resulting
+population to initialize the chains. Posterior sampling begins after adaptation.
 
 ## One retained sweep
 
@@ -107,13 +105,13 @@ The learned allocation gives the other sweeps the schedule below.
    Perform four predictor-preserving hierarchy sweeps.
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
-   surrogate Hamiltonian covariance/effect transport every two sweeps. Both carry individual effects through the frozen guide's
+   surrogate Hamiltonian covariance/effect transport every two sweeps. Both carry random effects through the frozen guide's
    Gaussian conditionals and correct the endpoint with the actual likelihood,
    hierarchy density and carry Jacobian. Hamiltonian proposals use three cheap
    leapfrog steps and include the kinetic-energy change in their correction.
 5. Supplement these with joint population/effect coordinate transport at its
    learned frequency. This includes overlapping fixed coefficients and holds
-   the other random terms conditional. Training uses one pass. During sampling,
+   the other random-effects terms conditional. Training uses one pass. During sampling,
    two passes over the same shuffled coordinates
    use Laplace momentum, actual likelihood differences, the declared priors and
    the affine carry's Jacobian. Each step either conserves their sum with kinetic
@@ -134,10 +132,10 @@ The learned allocation gives the other sweeps the schedule below.
    proposal would give less movement than the best step already evaluated.
 
 Guides, local maps, step sizes, coordinate probabilities and transport cadence
-remain fixed throughout retention. Conditional references still use the current
-held hierarchy and other coefficients. This is evaluation of a fixed conditional
-kernel, not further fitting. See [CONTROLLER.md](CONTROLLER.md) for the discarded
-learning phases.
+remain fixed throughout retention. The conditional reference at each step
+depends on the current hierarchy and the other coefficients. See
+[Adaptive guides and local transitions](CONTROLLER.md) for the training
+schedule.
 
 ## Separated posterior regions
 
@@ -195,9 +193,10 @@ b_g\mid b_{-g},a\sim t_\kappa(0,V_{-g}/\kappa),\qquad
 A square-root scan combines updated prefixes with untouched suffixes using
 Givens updates and scaled QR, without subtracting nearly equal Gram matrices.
 Both construction and retained sampling form all leave-one-out factors in
-O(G d^3) work and O(G d^2) storage per chain, replacing repeated O(G^2 d^2)
-factorizations. The old covariance is used to draw a and report displacement, but
-never in a proposal after being marginalized. Restoration uses
+O(G d^3) work and O(G d^2) storage per chain. The covariance at the start of
+the sweep determines the draw of a and the reference for measuring displacement.
+The sampler integrates out that covariance during the level updates and
+redraws it from
 
 \[
 \Sigma\mid b,a\sim IW_d(\nu+d-1+G,
@@ -281,13 +280,13 @@ scoring counters and likelihood scratch. During discarded adaptation they join
 at learning windows and map-refit boundaries. During retention they share only
 read-only maps and guides, joining to collect draws and checkpoints. Each chain
 can dispatch candidate batches and affected factors to the shared pool, capped
-at `cores`. Separate scratch slots prevent overlap between chains. Paid proposal
+at `cores`. Separate scratch slots prevent overlap between chains. Evaluated proposal
 pairs are replayed in kernel/level/bracket/factor/chain order while learning.
 Serial callbacks retain within-factor chain batching. Construction remains batched.
 
 Fixed-block conditional precision, its Cholesky factor and design projections are
 cached for each guide chart and rebuilt only when guides refresh. Conditional means
-still use the current predictors. This changes neither the proposal nor its correction.
+are calculated from the current predictors.
 
 ## Correctness and accounting
 
@@ -302,13 +301,13 @@ covariance before any subsequent move. Both paths use the same mapped slice
 transition with their respective conditional priors. Four centered
 hierarchy sweeps preserve predictors and need no likelihood calls.
 Certified crossed shifts add eight such structural/covariance scans before
-global transport. Local movement and paid rows are recorded under each term.
+global transport. Local movement and likelihood rows are recorded under each term.
 
 Compiled membership assigns at most one level of a term to each factor, so
 levels write disjoint predictor and likelihood caches. Crossed terms still
 update sequentially. Workers have private scoring counters and native scratch;
 conditional covariance precision is computed once per chain and term. On conditional
-sweeps, a chain seeds each level's temporary RNG in model order. Paid proposals
+sweeps, a chain seeds each level's temporary RNG in model order. Evaluated proposals
 are replayed in deterministic
 level/bracket/factor/chain order after the workers join. Execution order therefore
 does not change draws or adaptation. Ordinary callbacks use the same conditional
@@ -326,7 +325,7 @@ never partially overwrite a state. Bounded factorwise buffers retain proposal
 pairs for guide learning; window-average rewards retain the evidence for local
 method selection.
 
-Native checkpoints store the complete state, RNG streams, paid construction,
+Native checkpoints store the complete state, RNG streams, construction results,
 guides, fitted local maps, stopping context, tuning, draws and cost. Unfinished
 adaptation includes the partial window, recent coefficient states and the
 bounded training history. Training checkpoints replace the previous snapshot
@@ -342,8 +341,8 @@ continuation through all phases and native likelihood fixtures.
 
 ## Parameter draws and population moments
 
-`MappingPlan` executes provider-defined likelihood operations. Reporting uses
-only the model's Gaussian designs and declared identity/exp/probit/logit links,
+`MappingPlan` executes provider-defined likelihood operations. Population summaries use
+only the model's Gaussian designs and declared identity/exp/probit links,
 with affine offsets and multipliers. Arbitrary likelihood operations and trend
 trajectories are not part of this restricted moment calculation.
 
@@ -354,12 +353,15 @@ m_q=\sum_b X_{qb}\beta_b,\qquad
 v_q=\sum_k Z_{qk}\Sigma_k Z_{qk}^{T}.
 \]
 
-Absent terms contribute zero. Population means integrate all random terms.
-`draws(selection="individual")` instead uses the joint sampled effects at each
-original row. Coefficient-scale queries return fixed coefficients, per-term
-random deviations, or ordinary per-term covariance moments.
+Absent terms contribute zero. Population means integrate all random effects.
+On the linear scale, `fixed` gives the fixed contribution, `random` gives the
+sum of all random contributions and `combined` gives the full predictor.
+Only `fixed` and `combined` can be transformed to the natural scale.
+On the coefficient scale, `combined` adds the fixed contribution once per
+level of each grouping factor. `random` returns deviations by random-effects
+term. Coefficient variances, covariances and correlations use the same terms.
 
-Population dispersion for grouping structure g is
+Population dispersion for grouping factor g is
 
 \[
 C^{(g)}_{qt}=\operatorname{Cov}_{b_g}\!\left(
@@ -387,7 +389,7 @@ combination of random units.
 
 A reporting formula retains named design variables and averages omitted
 nongroup condition combinations with equal weight, dividing each combination's
-weight among its original rows. For population means, all random terms are
+weight among its original rows. For population means, all random-effects terms are
 integrated before row means are averaged; a grouping bar is rejected. Population
 dispersion returns one result per grouping tuple automatically, with an optional
 bar selecting one tuple. Formula compilation records these tuples; explicit
@@ -396,9 +398,9 @@ columns. Fitted membership labels do not enter population dispersion.
 
 Population queries without a formula use distinct numerical design rows:
 fixed designs, random designs and term presence determine equality. Their size
-therefore does not grow with replicated fitted levels. Individual queries keep
-original rows; their formula queries preserve fitted grouping identities unless
-a bar selects a focal tuple. No new design rows are constructed.
+therefore does not grow with replicated fitted levels. Combined and random contributions keep
+original rows. A formula keeps the observed combinations of levels unless
+a bar selects a grouping factor. No new design rows are constructed.
 
 For transformed and integrated cell means M and focal covariance C^(g),
 condition averaging produces WM and WC^(g)W-transpose. This is covariance of
@@ -413,7 +415,7 @@ Plackett's correlation derivative, described in
 [Komelj, §2](https://arxiv.org/html/2312.00011v2), with a stable correlation angle
 near singularity. Normal log tails use the [NIST erfc expansion](https://dlmf.nist.gov/7.12).
 These numerical special functions require no participant simulation or model
-likelihood queries. Logit is supported only for individual draws.
+likelihood queries. Logit supports fixed and combined draws.
 
 Means-only queries avoid joint covariance allocation. Linear summaries aggregate
 focal Gaussian loadings first; natural summaries accumulate scalar means and pairwise
@@ -430,20 +432,26 @@ population moments across those draws.
 ## Warp-III marginal likelihood
 
 `bridge_sampling()` takes complete joint coefficient/effect/covariance draws.
-With any LKJ term it uses the conditional representation. Otherwise it fits
-two representations on each chain's first quarter and selects using its
-second quarter. For a normalized proposal g and unnormalized target q, the
-validation score is
+With any LKJ or custom covariance term it uses the conditional representation.
+For Huang–Wand models it fits two representations on each chain's first quarter
+and selects using its second quarter. For a normalized proposal g and
+unnormalized target q, the population version of the validation score is
 
 \[
-E_{q/Z}[\log q-\log g]=\log Z+\mathrm{KL}(q/Z\,\|\,g).
+-2\log E_{q/Z}\!\left[\sqrt{g/q}\right]
+=\log Z-2\log\int\sqrt{(q/Z)g}.
 \]
 
-Both representations have the same normalizer Z, including when covariance
-matrices are integrated out. The lower score wins; there are no model labels,
-ESS cutoffs or extra likelihood queries. The winner is refitted on the full
-first half, leaving the final half for bridge estimation. This score measures
-density fit, not the exact variance of the resulting bridge estimator.
+Both representations have the same evidence Z. The lower score corresponds to
+greater estimated Hellinger affinity before reflection. The comparison uses
+cached likelihoods. The winner is refitted on the first half of each chain,
+leaving the final half for bridge estimation.
+
+With `observed`, both maps operate on the free coefficients. For a measured
+vector y and its population mean m, the corresponding deviation is y − m.
+The conditional precision includes the dependence on m. In the collapsed map
+a change in m contributes its negative to the deviation. Both targets include
+the joint density of task outcomes and measurements.
 
 The conditional representation fits factor likelihood quadratics to cached
 values, combines their precision with the Gaussian coefficient priors, and
@@ -546,15 +554,63 @@ Every likelihood normalization constant matters, even when MCMC could omit it.
 The transformation follows [Meng and Schilling (2002)](https://doi.org/10.1198/106186002457).
 The bridge-contribution mean ESS and log-scale uncertainty follow
 [Micaletto and Vehtari (2026)](https://arxiv.org/html/2508.14487v3).
-Their gradient-based proposal is not used: BYOM requires only likelihood values.
+BYOM fits the proposal using likelihood values alone.
 
-## Primary foundations
+## References
 
-[Huang and Wand (2013)](https://www.matt-p-wand.net/publicns/Huang13.pdf) supplies the covariance
-prior. [Nishihara, Murray and Adams (2014)](https://www.jmlr.org/papers/v15/nishihara14a.html)
-supplies value-only generalized elliptical slice sampling with a held Student
-reference and exact slice correction; its bracket query cost is variable.
-[Schär et al. (2024)](https://proceedings.mlr.press/v235/schar24a.html) studies
-parallel affine tuning and motivates sharing learned geometry, but does not
-establish this constructor's stopping rule or its LNR performance. The measured
-comparison and its limits are recorded in [BENCHMARKS.md](BENCHMARKS.md).
+[Huang and Wand (2013)](https://www.matt-p-wand.net/publicns/Huang13.pdf)
+describe the default covariance prior.
+[Nishihara, Murray and Adams (2014)](https://www.jmlr.org/papers/v15/nishihara14a.html)
+describe generalized elliptical slice sampling with a fixed Student reference.
+The number of likelihood evaluations depends on the slice bracket.
+[Schär et al. (2024)](https://proceedings.mlr.press/v235/schar24a.html)
+study parallel affine tuning, which motivates sharing proposal geometry
+across chains. BYOM's stopping rule is empirical.
+
+## Writing a likelihood
+
+See `?native_likelihood` for the provider interface. The
+[quartic example](examples/custom_likelihood.cpp) illustrates how to
+pass an owning external pointer to BYOM.
+
+```r
+library(BYOM)
+Rcpp::sourceCpp("examples/custom_likelihood.cpp")
+provider <- native_likelihood(quartic_likelihood_pointer(c(-0.2, 0.3, 0.7)))
+model <- byom_model(location ~ 1, data.frame(row = 1:3), provider)
+```
+
+The capacity passed to `prepare(workers)` is the number of private scratch
+slots. Each concurrent chain can use spare threads in the shared pool.
+The total thread count is bounded by `cores`. Each `evaluate_worker` call
+holds one slot exclusively until its batch is complete.
+
+`MappingPlan` applies `Premap`, `Map`, `Pretransform`, `Transform` and
+`Posttransform` in order. A premap operation can adjust coefficients for
+each trial before matrix multiplication. The plan resolves named dependencies
+once and reuses intermediate results within each evaluation. A sampler move
+can skip a likelihood evaluation only when it preserves every input to the
+plan.
+
+## Building the package and guide
+
+`R CMD build` generates the interactive guide from the help pages in `man/`.
+To refresh the local guide, run this in R from the package directory.
+
+```r
+dir.create("inst/doc", showWarnings = FALSE)
+knitr::knit("vignettes/BYOM.Rhtml", "inst/doc/BYOM.html")
+```
+
+For the standalone C++ build, CMake finds Eigen and Boost through
+RcppEigen and BH or the paths `EIGEN_INCLUDE_DIR` and `BOOST_INCLUDE_DIR`.
+It links TBB from a system installation or RcppParallel.
+See [Running the sampler benchmarks](examples/benchmarks/README.md) for
+the example datasets.
+
+```sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native -j 4
+ctest --test-dir build/native --output-on-failure
+./build/native/byom_native_example
+```

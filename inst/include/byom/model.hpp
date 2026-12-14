@@ -24,6 +24,7 @@ struct FixedBlock {
     Mat prior_covariance, prior_cholesky;
     int offset = 0;
     std::vector<int> affected;
+    std::string parameter; // Qualifies coefficient names in multi-parameter formulas.
     int dimension() const { return static_cast<int>(coefficient_names.size()); }
 };
 
@@ -41,13 +42,17 @@ struct RandomTerm {
     IVec membership; // -1 means that this factor is absent from the family.
     std::vector<Mat> design;
     Covariance covariance;
+    Mat observed; // Measured coordinates follow latent ones in the joint Gaussian.
+    int observed_fixed = -1;
     int effect_offset = 0, covariance_offset = 0;
     std::vector<std::vector<int>> level_factors;
     std::vector<int> affected;
     std::vector<LocalBlock> local_blocks;
     int local_size = 0;
+    std::string parameter;
     int dimension() const { return static_cast<int>(coefficient_names.size()); }
     int local_dimension() const { return local_size; }
+    int latent_dimension() const { return dimension() - observed.cols(); }
     int levels() const { return static_cast<int>(level_names.size()); }
     int covariance_dimension() const { return covariance.size(); }
     int covariance_entries() const { return dimension() * (dimension() + 1) / 2; }
@@ -84,6 +89,7 @@ struct Model {
 
     int factor_count() const { return static_cast<int>(factors.size()); }
     int response_count() const { return static_cast<int>(response_names.size()); }
+    void observe(int term, std::vector<std::string> names, Mat measurements, Vec mean, Mat prior, Vec scales);
     // Assign layouts, validate target dimensions, and certify structural moves.
     void compile();
     std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;

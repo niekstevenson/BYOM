@@ -139,6 +139,20 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
                 Mat L;
                 trial.covariance.row(r).segment(t.covariance_offset, t.covariance_dimension()) =
                     t.covariance.draw(rng, &L).transpose();
+                if (t.observed.size()) {
+                    const int p = t.observed.cols(), k = t.latent_dimension();
+                    auto mean = trial.fixed.row(r).segment(model.fixed[t.observed_fixed].offset, p);
+                    mean = t.observed.colwise().mean();
+                    Mat root = observed_first(L, p);
+                    for (int g = 0; g < t.levels(); ++g) {
+                        auto e = trial.effects.row(r).segment(t.effect_offset + g * t.dimension(), t.dimension());
+                        e.tail(p) = t.observed.row(g) - mean;
+                        Vec z = root.topLeftCorner(p, p).triangularView<Eigen::Lower>().solve(e.tail(p).transpose());
+                        e.head(k) = (root.bottomLeftCorner(k, p) * z +
+                                     root.bottomRightCorner(k, k) * k_normal(rng, k)).transpose();
+                    }
+                    continue;
+                }
                 for (int g = 0; g < t.levels(); ++g)
                     trial.effects.row(r).segment(t.effect_offset + g * t.dimension(),
                                                  t.dimension()) =
@@ -332,7 +346,7 @@ struct LevelPrior {
     std::vector<LocalPrior> joint;
     std::vector<std::vector<BlockPrior>> blocks;
     LevelPrior(const RandomTerm& term, std::vector<LocalPrior> values) : joint(std::move(values)) {
-        if (term.local_blocks.size() == 1) return;
+        if (term.local_blocks.front().other.empty()) return;
         for (const auto& block : term.local_blocks) {
             blocks.emplace_back();
             for (const auto& prior : joint) blocks.back().emplace_back(prior, block);
@@ -952,6 +966,7 @@ void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, 
             const Vec beta = state.fixed.row(c).segment(b.offset, p).transpose();
             for (int g = 0; g < G; ++g)
                 alpha.row(g) = effects.row(g) + (a.map(g) * beta).transpose();
+            if (t.observed_fixed == a.fixed) alpha.rightCols(p) = t.observed;
             Vec mean = b.prior_mean;
             const bool shared = a.maps.size() == 1;
             // A common design reduces to the sample mean with covariance Sigma/G.

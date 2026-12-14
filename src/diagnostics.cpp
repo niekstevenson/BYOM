@@ -149,8 +149,16 @@ SamplingCheck check_sampling(const Model& model, const Draws& draws, const Sampl
   };
   review(draws.fixed);
   review(draws.effects);
-  // Monitor the covariance entries returned by draws(), one term at a time.
+  // Structured covariances can have fixed entries. Monitor their free parameters.
   for (const auto& term : model.terms) {
+    if (term.covariance.custom()) {
+      std::vector<Mat> parameters;
+      parameters.reserve(n);
+      for (const auto& row : draws.covariance)
+        parameters.push_back(row.middleCols(term.covariance_offset, term.covariance_dimension()));
+      review(parameters);
+      continue;
+    }
     const int d = term.dimension(), width = term.covariance_entries();
     std::vector<Mat> covariance(n, Mat(options.chains, width));
     parallel_for(options.cores, n, [&](int t) {

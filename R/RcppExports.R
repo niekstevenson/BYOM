@@ -65,6 +65,10 @@ cpp_prior <- function(graph, iterations, seed, effects) {
     .Call(`_BYOM_cpp_prior`, graph, iterations, seed, effects)
 }
 
+cpp_covariance_draws <- function(graph, coordinates) {
+    .Call(`_BYOM_cpp_covariance_draws`, graph, coordinates)
+}
+
 cpp_draws <- function(graph, draws, selection, scale, formula, mapping = NULL, coefficients = NULL) {
     .Call(`_BYOM_cpp_draws`, graph, draws, selection, scale, formula, mapping, coefficients)
 }

@@ -316,7 +316,17 @@ void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move
     // Search from the model's broader prior scale, then fit at actual draws.
     Target search = target;
     const auto& t = site.term;
-    Mat V = t.covariance.scale.array().square().matrix().asDiagonal();
+    Mat V;
+    if (t.covariance.custom()) {
+        // A structured prior has no per-coefficient scale. Pool the training chains.
+        V = Mat::Zero(t.dimension(), t.dimension());
+        for (int c = 0; c < s.covariance.rows(); ++c) {
+            const Mat L = t.covariance.factor(s.covariance.row(c).segment(
+                t.covariance_offset, t.covariance_dimension()).transpose());
+            V.noalias() += L * L.transpose();
+        }
+        V /= s.covariance.rows();
+    } else V = t.covariance.scale.array().square().matrix().asDiagonal();
     Vec center = Vec::Zero(t.dimension());
     for (const auto& a : m.associations)
         if (a.term == move.term) {

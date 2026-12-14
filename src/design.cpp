@@ -526,6 +526,7 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                 const int blocks = spec.correlated ? 1 : matrix.names.size();
                 for (int b = 0; b < blocks; ++b) {
                     RandomTerm term;
+                    if (P > 1) term.parameter = parsed[p].response;
                     term.grouping_variables = group;
                     term.level_names = members.names;
                     term.membership = members.values;
@@ -593,6 +594,7 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
             const auto &columns = group.second;
             const auto &associated = group.first.first;
             FixedBlock block;
+            if (P > 1) block.parameter = parsed[p].response;
             block.name = unique_name("fixed:" + parsed[p].response, used);
             for (int j : columns)
                 block.coefficient_names.push_back(built.names[j]);

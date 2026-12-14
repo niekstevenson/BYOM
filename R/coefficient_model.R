@@ -10,15 +10,19 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                               constants = numeric(),
                               links = character(), offset = 0, multiplier = 1,
                               target_id = "", observation_count = NULL, mapping = NULL,
-                              covariance = NULL) {
+                              covariance = NULL, observed = NULL) {
   if (!is.null(covariance) && any(c("df", "scale") %in% names(prior)))
     stop("specify the random-effect prior only in covariance")
   if (!is.null(group) && (length(group) != 1L || !is.character(group) || is.na(group) || !nzchar(group)))
-    stop("group must name one grouping column, or be NULL for one individual")
+    stop("group must name a grouping factor or be NULL for a model without random effects")
   if (is.null(group) && (length(mean_designs) || length(covariance_blocks) ||
                          any(c("df", "scale") %in% names(prior))))
-    stop("a single-individual model has no population regression or covariance prior")
+    stop("a model without random effects has no population regression or covariance prior")
   if (!is.null(mapping) && !is.function(mapping)) stop("mapping must be a native mapping factory")
+  if (!is.null(observed)) {
+    if (is.null(group)) stop("observed requires a grouping factor")
+    observed <- .observed_matrix(observed, group, unique(as.character(data[[group]])))
+  }
   matrices <- function(x) lapply(x, function(m) {
     m <- as.matrix(m)
     storage.mode(m) <- "double"
@@ -52,12 +56,13 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                                     if (is.null(covariance_blocks)) list() else covariance_blocks,
                                     lapply(likelihood_blocks, `[[`, "coefficients"),
                                     as.integer(observation_count),
-                                    list(links = links, offset = offset, multiplier = multiplier), target_id)
+                                    list(links = links, offset = offset, multiplier = multiplier,
+                                         observed = observed), target_id)
   model <- structure(c(compiled, list(likelihoods = providers, mapping = mapping)), class = "byom_model")
   .set_covariance(model, covariance)
 }
 
-#' Complete group coefficients before observation mapping
+#' Combined coefficients by level before applying the observation design
 #' @export
 coefficient_draws <- function(x, regenerate = NULL, seed = 20260812) {
   if (!inherits(x, c("byom_fit", "byom_prior")) ||

@@ -1,3 +1,17 @@
+# Evidence includes the measured part of the joint Gaussian, once per level.
+.observed_outcomes <- function(graph) {
+  values <- list()
+  for (term in graph$random) if (!is.null(term$observed)) {
+    labels <- utils::tail(term$coefficient_names, ncol(term$observed))
+    group <- paste(term$grouping_variables, collapse = ":")
+    index <- order(term$level_names)
+    for (j in seq_along(labels))
+      values[[paste(group, labels[j], sep = ":")]] <-
+        stats::setNames(term$observed[index, j], term$level_names[index])
+  }
+  if (length(values)) values[order(names(values))]
+}
+
 #' Compare models under a common predictive task
 #' @export
 compare <- function(models, holdout = NULL, method = "loo", weights = NULL, ...) {
@@ -34,6 +48,9 @@ compare <- function(models, holdout = NULL, method = "loo", weights = NULL, ...)
                       grep("^\\.response", names(first$observations), value = TRUE))
     if (!identical(x$observations[outcomes], first$observations[outcomes]))
       stop("Models must score the same observed outcomes and measurement units")
+    if ("evidence" %in% method && !identical(.observed_outcomes(x$results$bridge$model),
+                                            .observed_outcomes(first$results$bridge$model)))
+      stop("Evidence requires the same observed group measurements")
     if (!identical(names(x$pointwise), names(first$pointwise))) stop("Assessments must contain the same criteria")
   }
   if (is.null(weights)) weights <- rep(1, nrow(first$units))
@@ -184,6 +201,9 @@ model_average <- function(x, method = c("stacking", "bma"), prior = NULL,
       }
       bridge_sampling(fit, cores = cores, repetitions = repetitions, seed = seed + i)
     })
+    observed <- lapply(evidence, function(e) .observed_outcomes(e$model))
+    if (length(unique(observed)) > 1L)
+      stop("BMA requires the same observed group measurements")
     if (any(vapply(evidence, function(e) any(!e$converged | !is.finite(e$logml)), logical(1))))
       stop("BMA requires converged finite bridge estimates")
     logweights <- vapply(evidence, function(e) mean(e$logml), numeric(1)) + log(prior / sum(prior))

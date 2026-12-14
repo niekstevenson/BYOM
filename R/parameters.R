@@ -5,7 +5,8 @@
 }
 
 # Every selection retains joint chain/iteration alignment.
-draws <- function(x, selection = c("individual", "mean", "variance", "covariance", "correlation"),
+draws <- function(x, selection = c("combined", "fixed", "random", "mean",
+                                  "variance", "covariance", "correlation"),
                    scale = c("natural", "linear", "coefficient"), formula = NULL,
                    regenerate = NULL, seed = 20260812) {
   if (inherits(x, "byom_average")) {
@@ -18,18 +19,34 @@ draws <- function(x, selection = c("individual", "mean", "variance", "covariance
     stop("x must contain posterior or prior draws")
   selection <- match.arg(selection)
   scale <- match.arg(scale)
-  if (!is.null(regenerate) && selection != "individual")
-    stop("regenerate applies only to selection = 'individual'")
+  if (selection == "random" && scale == "natural")
+    stop("Random effects are deviations. Use scale = 'linear' or selection = 'combined'.")
+  if (selection == "random" && !length(x$model$random))
+    stop("This model has no random effects.")
+  if (!is.null(regenerate) && !selection %in% c("combined", "random"))
+    stop("regenerate requires selection = 'combined' or 'random'.")
   if (!is.null(formula)) {
     if (scale == "coefficient") stop("a marginalization formula cannot be used on the coefficient scale")
     if (!inherits(formula, "formula") || length(formula) != 2L)
       stop("formula must be one-sided, such as ~ A or ~ 1")
     formula <- paste(deparse(formula[[2L]]), collapse = " ")
   }
-  graph <- if (scale != "coefficient" && !is.null(x$reporting_graph)) x$reporting_graph else x$model
-  mapping <- if (scale != "coefficient" && !is.null(x$mapping))
-    x$mapping(population = selection != "individual") else NULL
   values <- .regenerated_draws(x, regenerate, seed)
+  if (scale == "coefficient") {
+    if (selection %in% c("fixed", "mean") || (selection == "combined" && !length(x$model$random)))
+      return(values$fixed)
+    if (selection == "combined" && !is.null(x$reporting_graph))
+      return(stats::setNames(list(cpp_coefficient_draws(x$model, values)), x$model$grouping_variables))
+    return(cpp_draws(x$model, values, selection, scale, NULL))
+  }
+  graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
+  mapping <- if (!is.null(x$mapping))
+    x$mapping(population = !selection %in% c("combined", "fixed", "random")) else NULL
+  if (!is.null(mapping) && selection == "random")
+    stop("A custom mapping can mix fixed and random effects. Use scale = 'coefficient'.")
+  if (!is.null(mapping) && selection == "fixed")
+    values$effects <- array(0, c(dim(values$fixed)[1:2], sum(vapply(x$model$random,
+      function(term) length(term$level_names) * length(term$coefficient_names), integer(1)))))
   cpp_draws(graph, values, selection, scale, formula,
             mapping, if (!is.null(mapping)) cpp_coefficient_draws(x$model, values) else NULL)
 }
