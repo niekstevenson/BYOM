@@ -4,7 +4,7 @@
 
 namespace byom {
 namespace {
-const std::string format = "BYOM-native-checkpoint-31";
+const std::string format = "BYOM-native-checkpoint-32";
 constexpr uint64_t commit = 0x42594f4d44524157ULL;
 
 // Name counters only at the R and checkpoint boundaries.

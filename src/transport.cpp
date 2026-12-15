@@ -232,7 +232,6 @@ TransportGeometry transport_geometry(const Model &model, int term_index, const G
         p += fixed.dimension();
         for (int f : fixed.affected) affected[f] = true;
     }
-    out.scan_width = p + term.covariance_dimension();
     out.design.resize(model.factor_count());
     for (int f = 0; f < model.factor_count(); ++f) {
         if (!affected[f]) continue;
@@ -397,7 +396,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
 KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& state,
                                  std::vector<RNG>& rng, int term, const Guide& guide,
                                  const TransportGeometry& geometry, const Mat& root,
-                                 const Vec& steps, Stage stage, int cores) {
+                                 const Vec& steps, Stage stage, int cores, const CoordinateScan& scan) {
     const auto& blocks = geometry.blocks;
     const auto& offsets = geometry.offsets;
     const auto& columns = geometry.columns;
@@ -416,12 +415,12 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     Mat origin(C, D), point = Mat::Zero(C, D), momentum(C, D), theta(C, D), fixed_delta(p, C);
     std::vector<Mat> local(C), residual(C), natural(C), candidate(C), base(F), proposed(F);
     Vec current(C), density(C), width(C), previous(C);
-    std::vector<std::vector<int>> order(C);
+    Eigen::MatrixXi order(D, C);
     std::vector<int> valid;
     valid.reserve(C);
     const std::string kernel = "population_coordinate:" + t.name;
     KernelStats stats;
-    const int visits = geometry.scan_width;
+    const int visits = scan.width ? scan.width : D;
     stats.accepted = Mat::Zero(C, visits); stats.invalid = Vec::Zero(C);
     for (int j = 0; j < p; ++j) origin.col(j) = state.fixed.col(columns[j]);
     origin.rightCols(q) = state.covariance.middleCols(t.covariance_offset, q);
@@ -455,8 +454,19 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         for (int f : factors) current[c] += state.beta * state.loglik(c, f);
         momentum.row(c) = normal_vector(rng[c], D).transpose();
         width[c] = (.5 + uniform(rng[c]));
-        order[c].resize(D); std::iota(order[c].begin(), order[c].end(), 0);
-        std::shuffle(order[c].begin(), order[c].end(), rng[c]);
+        int* first = order.col(c).data();
+        int* last = first + D;
+        std::iota(first, last, 0);
+        if (scan.weights.size()) {
+            // Exponential races select a subset without replacement.
+            auto time = theta.row(c); // Scratch until the first proposal.
+            for (int j = 0; j < D; ++j)
+                time[j] = -std::log(uniform(rng[c])) / scan.weights[j];
+            last = first + visits;
+            std::nth_element(first, last, first + D, [&](int i, int j) { return time[i] < time[j]; });
+        }
+        // Give the chosen order and its reverse equal probability.
+        std::shuffle(first, last, rng[c]);
         for (int j = 0; j < D; ++j)
             momentum(c, j) = std::copysign(-std::log(uniform(rng[c])), momentum(c, j));
     });
@@ -464,7 +474,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         const int slot = k % visits;
         scorer.proposal_order[1] = k;
         parallel_for(cores, C, [&](int c) {
-            const int j = order[c][slot];
+            const int j = order(slot, c);
             previous[c] = point(c, j);
             point(c, j) += std::copysign(width[c] * steps[j], momentum(c, j));
             theta.row(c) = origin.row(c) + (root * point.row(c).transpose()).transpose();
@@ -509,7 +519,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
         for (int c = 0; c < C; ++c)
             for (int f = 0; f < F; ++f) density[c] += state.beta * logs(c, f);
         for (int c = 0; c < C; ++c) {
-            const int j = order[c][slot];
+            const int j = order(slot, c);
             const double loss = current[c] - density[c];
             if (!std::isfinite(density[c]) || !(std::abs(momentum(c, j)) > loss)) {
                 point(c, j) = previous[c]; momentum(c, j) = -momentum(c, j); continue;

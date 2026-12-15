@@ -81,12 +81,16 @@ void invariant_updates(const Model &, State &, std::vector<RNG> &, int cores = 1
 void gibbs_sweeps(const Model &, State &, std::vector<RNG> &, int scans,
                   bool include_invariant, int cores = 1);
 Mat density_components(const Model &, const State &);
+struct CoordinateScan {
+    int width = 0; // Training visits every coordinate.
+    Vec weights;
+    template<class A> void serialize(A& a) { a(width, weights); }
+};
 struct TransportGeometry {
     std::vector<Mat> curvature, design, cross, weighted;
     std::vector<Vec> gradient;
     std::vector<int> channels;
     std::vector<int> blocks, offsets, columns, factors;
-    int scan_width = 0;
 };
 TransportGeometry transport_geometry(const Model &, int term, const Guide &);
 KernelStats scalar_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
@@ -98,5 +102,5 @@ KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<
 inline constexpr int coordinate_passes = 2;
 KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
-                                  Stage stage, int cores = 1);
+                                  Stage stage, int cores = 1, const CoordinateScan &scan = {});
 } // namespace byom
