@@ -207,7 +207,7 @@ struct SamplerRun {
     LocalTransport local_transport;
     Draws draws;
     PosteriorMeans sums;
-    std::vector<int> scan_widths;
+    std::vector<CoordinateScan> scans;
     SamplingCheck stopping; // Recomputed from retained draws on resume.
     std::map<std::string,Movement> fixed_movement,term_movement;
     Cost cost;
@@ -223,7 +223,7 @@ struct SamplerRun {
         a(transport, axes, fixed_tuning, training.recent, local_transport);
         a(draws, fixed_movement, term_movement);
         a(cost, factor_cost, kernel_cost, stage_cost, evaluator_cost, wall_seconds);
-        a(directional, training, local_hmc, modes, tempering, sums, scan_widths);
+        a(directional, training, local_hmc, modes, tempering, sums, scans);
     }
 };
 using Progress = std::function<void(Stage, int)>;

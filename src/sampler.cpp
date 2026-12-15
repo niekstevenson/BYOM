@@ -82,6 +82,27 @@ void scale_probabilities(const Model &m, SamplerRun &run, int phase_length) {
     }
 }
 
+Mat transport_history(const SamplerRun& run, const RandomTerm& term, const TransportGeometry& g) {
+    const int n = run.training.recent.size(), C = run.state.chains();
+    const int p = g.columns.size(), q = term.covariance_dimension();
+    Mat rows(std::max(n, 1) * C, p + q);
+    for (int k = 0; k < std::max(n, 1); ++k) {
+        const Mat& fixed = n ? run.training.recent[k]->fixed : run.state.fixed;
+        const Mat& covariance = n ? run.training.recent[k]->covariance : run.state.covariance;
+        for (int j = 0; j < p; ++j) rows.block(k * C, j, C, 1) = fixed.col(g.columns[j]);
+        rows.block(k * C, p, C, q) = covariance.middleCols(term.covariance_offset, q);
+    }
+    return rows;
+}
+
+std::vector<Mat> chain_trace(const Mat& rows, int chains) {
+    std::vector<Mat> trace;
+    trace.reserve(rows.rows() / chains);
+    for (int k = 0; k < rows.rows(); k += chains)
+        trace.push_back(rows.middleRows(k, chains));
+    return trace;
+}
+
 // Learn a small population metric; no matrix spans the individual effects.
 void fit_transport_metrics(const Model& m, SamplerRun& run,
                            const std::vector<TransportGeometry>& geometry) {
@@ -97,19 +118,10 @@ void fit_transport_metrics(const Model& m, SamplerRun& run,
                 fixed.prior_covariance / term.levels();
         }
         const int n = run.training.recent.size(), C = run.state.chains();
-        Mat rows(std::max(n, 1) * C, D);
-        for (int k = 0; k < std::max(n, 1); ++k) {
-            const Mat& fixed = n ? run.training.recent[k]->fixed : run.state.fixed;
-            const Mat& covariance = n ? run.training.recent[k]->covariance : run.state.covariance;
-            for (int j = 0; j < p; ++j) rows.block(k * C, j, C, 1) = fixed.col(g.columns[j]);
-            rows.block(k * C, p, C, q) = covariance.middleCols(term.covariance_offset, q);
-        }
+        const Mat rows = transport_history(run, term, g);
         t.root = rows.rows() > 1 ? fit_robust_student(rows, reference).scale_chol : cholesky(reference);
         if (n >= 8 && C > 1) {
-            std::vector<Mat> trace;
-            trace.reserve(n);
-            for (int k = 0; k < n; ++k) trace.push_back(rows.middleRows(k * C, C));
-            const double rhat = std::max(1., rank_rhat(trace).maxCoeff());
+            const double rhat = std::max(1., rank_rhat(chain_trace(rows, C)).maxCoeff());
             t.disagreement = 1 - 1 / (rhat * rhat);
         }
         if (!t.steps.size()) {
@@ -360,7 +372,8 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
             if (stage != Stage::production) previous = transport_features(m, state, i, geometry[i], location);
             scorer.proposal_order = {phase++, 0, 0};
             out.coordinate[i] = coordinate_transport(m, scorer, state, rngs, i,
-                tuning.guidance.guide, geometry[i], transport.root, transport.steps, stage, o.cores);
+                tuning.guidance.guide, geometry[i], transport.root, transport.steps, stage, o.cores,
+                tuning.scans[i]);
             if (stage != Stage::production) {
                 const Mat change = transport_features(m, state, i, geometry[i], location) - previous;
                 out.coordinate_jump[i] = change.array().square().colwise().sum().transpose();
@@ -491,14 +504,32 @@ double coordinate_frequency(const TransportTuning& t, double relative_cost, doub
     const double share = std::min(limit, measured + disagreement * (1 - measured));
     return relative_cost * share / (1 - share);
 }
-void set_production_scan_widths(SamplerRun& run, const Cost& adaptation,
-                                std::vector<TransportGeometry>& geometry) {
-    for (const auto& g : geometry) run.scan_widths.push_back(g.scan_width);
-    if (!adaptation.factor_rows) return;
+// A visit to axis j moves parameter i by root(i,j) * step[j], apart
+// from shared jitter and rejection. Prioritize moves that are large
+// relative to typical sweep movement in low-ESS population parameters.
+Vec scan_weights(const Mat& rows, int chains, const TransportTuning& t, int cores) {
+    const int n = rows.rows() / chains, D = rows.cols();
+    if (n < 6) return Vec::Ones(D);
+    const Vec ess = bulk_ess(chain_trace(rows, chains), cores);
+    const int pairs = (n - 1) * chains;
+    Vec jump = (rows.bottomRows(pairs) - rows.topRows(pairs)).colwise().squaredNorm().transpose();
+    for (int i = 0; i < D; ++i)
+        if (jump[i] > 0) jump[i] = 1 / (jump[i] * std::max(1., ess[i]));
+    Vec score = t.root.cwiseAbs2().transpose() * jump;
+    score.array() *= t.steps.array().square();
+    const double mean = score.mean();
+    if (!(mean > 0 && std::isfinite(mean))) return Vec::Ones(D);
+    // Shrink toward equal weights with one uniform scan.
+    const double scans = t.diagnostics.adaptation.coordinate.updates;
+    return (1 + scans * score.array() / mean).sqrt();
+}
 
+void set_scan_widths(SamplerRun& run, const Cost& adaptation) {
     Vec rows(run.transport.size());
-    for (int i = 0; i < rows.size(); ++i)
+    for (int i = 0; i < rows.size(); ++i) {
+        run.scans[i].width = run.transport[i].steps.size();
         rows[i] = run.transport[i].diagnostics.adaptation.coordinate.likelihood_rows;
+    }
     const double other_rows = adaptation.factor_rows - rows.sum();
     // Price the two production passes from single-pass training scans.
     rows *= coordinate_passes;
@@ -507,13 +538,13 @@ void set_production_scan_widths(SamplerRun& run, const Cost& adaptation,
 
     const double budget_ratio = other_rows / scan_rows;
     const double other_per_sweep = other_rows / run.adapt_completed;
-    for (size_t i = 0; i < geometry.size(); ++i) {
+    for (size_t i = 0; i < run.transport.size(); ++i) {
         const auto& t = run.transport[i];
         if (!rows[i] || !t.frequency) continue;
         const double relative_cost = other_per_sweep * (t.diagnostics.adaptation.coordinate.updates / rows[i]);
         const double earned = coordinate_frequency(t, relative_cost, 0);
         const double fraction = std::clamp(earned / t.frequency, budget_ratio, 1.);
-        run.scan_widths[i] = geometry[i].scan_width = std::max(1, int(std::lround(t.steps.size() * fraction)));
+        run.scans[i].width = std::max(1, int(std::lround(t.steps.size() * fraction)));
     }
 }
 void update_epoch_tuning(SamplerRun& run, const SamplerOptions& o) {
@@ -1029,6 +1060,7 @@ void Sampler::refresh_geometry() {
 
 void Sampler::prepare() {
     refresh_geometry();
+    run.scans.resize(m.terms.size());
     if (!run.transport.empty() && !run.transport[0].root.size())
         fit_transport_metrics(m, run, geometry);
     scorer.observer = {};
@@ -1046,8 +1078,6 @@ void Sampler::prepare() {
         levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
     prepare_direction(m, run.directional);
     if (run.axes.cumulative.size()) axes = population_axes(m);
-    if (run.production_started)
-        for (size_t i = 0; i < geometry.size(); ++i) geometry[i].scan_width = run.scan_widths[i];
     for (const auto& term : m.terms)
         full.emplace_back(term.levels(), term.local_dimension());
 }
@@ -1214,7 +1244,7 @@ void Sampler::freeze() {
     }
     axes = population_axes(m);
     calibrate_population_axes(m, scorer, run, axes, location);
-    set_production_scan_widths(run, scorer.stage_cost(Stage::adaptation), geometry);
+    set_scan_widths(run, scorer.stage_cost(Stage::adaptation));
     if (!m.terms.empty() && !run.training.reviews.empty()) {
         discover_modes(scorer, run, o);
         if (run.training.disagreement()) {
@@ -1222,9 +1252,17 @@ void Sampler::freeze() {
             levels.reset();
             calibrate_local_hmc(m, scorer, run, o, frozen_sweep);
             exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
-            exchange->calibrate(scorer, run, o, frozen_sweep);
         }
     }
+    // Keep the local HMC comparison independent of direction selection.
+    // The temperature pilot then uses the actual production scans.
+    for (size_t i = 0; i < geometry.size(); ++i) {
+        auto& scan = run.scans[i];
+        const auto& t = run.transport[i];
+        if (scan.width < t.steps.size())
+            scan.weights = scan_weights(transport_history(run, m.terms[i], geometry[i]), o.chains, t, o.cores);
+    }
+    if (exchange) exchange->calibrate(scorer, run, o, frozen_sweep);
     run.training.states.clear();
     run.training.logs.clear();
     if (executor) executor->finish_learning();
