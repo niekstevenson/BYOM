@@ -140,8 +140,11 @@ schedule.
 ## Separated posterior regions
 
 After adaptation, probe each local block along the regression directions of
-its conditional Gaussian prior. Rank secondary peaks by relative height and
-the depth of the intervening valley. The effective number of scores,
+its conditional Gaussian prior. Split each profile at its valleys and rank
+adjacent peaks by how evenly they divide the area and how deep the valley is.
+Fit a quadratic to the log density around each peak. Integrate the resulting
+Gaussian over those intervals, including the tail for a peak at the edge of
+the grid. Use trapezoids elsewhere. The effective number of scores,
 $(\sum_s w_s)^2/\sum_s w_s^2$, sets the refit budget. When chains agree,
 discount that budget by $1-\exp(-N \max_s w_s)$ for $N$ discarded training
 draws. The scores rank blocks and do not estimate mode probabilities.

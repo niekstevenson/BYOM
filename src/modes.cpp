@@ -74,7 +74,34 @@ struct Target {
     Vec density(const Mat& z) const { return likelihood(z, "mode fit") - .5 * z.rowwise().squaredNorm(); }
 };
 
-// Rank a second peak by relative height and by the dip separating it from the first.
+// Integrate between valleys in grid units. Fit a quadratic to the three log
+// densities nearest the peak, including its unseen tail at a grid edge.
+double log_area(const Vec& v, int lo, int peak, int hi) {
+    double top = v[peak], area = 0;
+    int left = peak, right = peak;
+    if (hi - lo >= 2) {
+        const int mid = std::clamp(peak, lo + 1, hi - 1);
+        const double a = v[mid] - v[mid - 1], b = v[mid] - v[mid + 1];
+        const double curvature = a + b;
+        if (curvature > 0 && std::isfinite(curvature)) {
+            const double shift = .5 * (a - b) / curvature;
+            const double scale = std::sqrt(.5 * curvature);
+            top = v[mid] + .5 * curvature * shift * shift;
+            const double lower = peak == lo ? 1 : std::erf(scale * (1 + shift));
+            const double upper = peak == hi ? 1 : std::erf(scale * (1 - shift));
+            area = .5 * std::sqrt(pi) / scale * (lower + upper);
+            left = mid - 1;
+            right = mid + 1;
+        }
+    }
+    auto trapezoid = [&](int i) {
+        return .5 * (std::exp(v[i] - top) + std::exp(v[i + 1] - top));
+    };
+    for (int i = lo; i < left; ++i) area += trapezoid(i);
+    for (int i = right; i < hi; ++i) area += trapezoid(i);
+    return top + std::log(area);
+}
+
 struct Peak {
     double score = 0;
     int time = 0, chain = 0;
@@ -95,23 +122,19 @@ void screen(const Target& target, int time, const Mat& baseline, Peak& best) {
     for (int j = 0; j < d; ++j) {
         Vec v(2 * radius + 1);
         v << values.segment(j * 2 * radius, radius), middle, values.segment(j * 2 * radius + radius, radius);
-        // A rising edge can lead to a peak outside this conditional scale.
-        // Estimate interior heights between grid points so a narrow mode is
-        // not penalized for lying halfway between two probes.
-        auto height = [&](int h) {
-            if (!h || h == 2 * radius) return v[h];
-            const double left = v[h] - v[h - 1], right = v[h] - v[h + 1];
-            const double curvature = left + right;
-            if (!(curvature > 0 && std::isfinite(curvature))) return v[h];
-            return v[h] + .125 * (left - right) * ((left - right) / curvature);
-        };
+        // Include peaks at either edge. Adjacent regions share a valley.
         int prev = -1;
-        for (int h = 0; h <= 2 * radius; ++h) {
-            if (!std::isfinite(v[h]) || (h && v[h] <= v[h - 1]) ||
-                (h < 2 * radius && v[h] < v[h + 1])) continue;
+        double previous_area = 0;
+        for (int lo = 0; lo < 2 * radius;) {
+            int h = lo;
+            while (h < 2 * radius && v[h + 1] >= v[h]) ++h;
+            int hi = h;
+            while (hi < 2 * radius && v[hi + 1] <= v[hi]) ++hi;
+            if (hi == lo || (prev < 0 && hi == 2 * radius)) break;
+            const double area = log_area(v, lo, h, hi);
             if (prev >= 0) {
-                double dip = std::min(v[h], v[prev]) - v.segment(prev, h - prev + 1).minCoeff();
-                double score = 2 * logistic(-std::abs(height(h) - height(prev))) * (-std::expm1(-dip));
+                const double dip = std::min(v[h], v[prev]) - v[lo];
+                const double score = 2 * logistic(-std::abs(area - previous_area)) * (-std::expm1(-dip));
                 if (score > best.score) {
                     const int at = std::abs(h - radius) > std::abs(prev - radius) ? h : prev;
                     best = {score, time, target.c,
@@ -119,6 +142,8 @@ void screen(const Target& target, int time, const Mat& baseline, Peak& best) {
                 }
             }
             prev = h;
+            previous_area = area;
+            lo = hi;
         }
     }
 }
