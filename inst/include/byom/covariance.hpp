@@ -80,6 +80,11 @@ struct Covariance {
     std::pair<double, Vec> reference(const Vec &x, const Mat &natural,
                                      const std::vector<Mat> &curvature, int observed = 0, Mat* lower = nullptr) const;
 
+    // Keep the factor and intermediate values for the likelihood gradient.
+    double prior_score(const Vec& x, Mat& lower, std::vector<Mat>& values, Vec& gradient) const;
+    void add_gradient(const Vec& x, const Mat& lower, const std::vector<Mat>& values,
+                      const Mat& derivative, Vec& gradient) const;
+
 private:
     void lkj_update(RNG &rng, Vec &x, const Mat &effects) const;
     double lkj_density(const Vec &x, Vec *gradient = nullptr) const;

@@ -31,7 +31,7 @@ endif()
 add_library(byom_core STATIC src/model.cpp src/design.cpp src/coefficient_model.cpp src/mapping.cpp src/scorer.cpp
   src/covariance.cpp src/covariance_model.cpp src/kernels.cpp src/modes.cpp src/tempering.cpp src/local_hmc.cpp src/residual_force.cpp src/local_transport.cpp src/posterior_guide.cpp src/transport.cpp src/population_axis.cpp src/directional.cpp src/guides.cpp src/controllers.cpp src/discovery.cpp
   src/diagnostics.cpp src/checkpoint.cpp src/sampler.cpp src/prior.cpp src/moments.cpp src/summary.cpp src/parameters.cpp
-  src/bridge.cpp src/bridge_evaluator.cpp src/bridge_transport.cpp src/bridge_prior.cpp)
+  src/bridge.cpp src/bridge_path.cpp src/bridge_evaluator.cpp src/bridge_transport.cpp src/bridge_prior.cpp)
 target_include_directories(byom_core PUBLIC inst/include)
 target_link_libraries(byom_core PUBLIC TBB::tbb)
 target_include_directories(byom_core SYSTEM PUBLIC "${EIGEN_INCLUDE_DIR}" "${BOOST_INCLUDE_DIR}")

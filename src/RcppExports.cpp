@@ -145,8 +145,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_bridge
-Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws, double cores, double repetitions, double seed);
-RcppExport SEXP _BYOM_cpp_bridge(SEXP graphSEXP, SEXP providersSEXP, SEXP drawsSEXP, SEXP coresSEXP, SEXP repetitionsSEXP, SEXP seedSEXP) {
+Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws, double cores, double repetitions, double seed, std::string method);
+RcppExport SEXP _BYOM_cpp_bridge(SEXP graphSEXP, SEXP providersSEXP, SEXP drawsSEXP, SEXP coresSEXP, SEXP repetitionsSEXP, SEXP seedSEXP, SEXP methodSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -156,7 +156,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type cores(coresSEXP);
     Rcpp::traits::input_parameter< double >::type repetitions(repetitionsSEXP);
     Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_bridge(graph, providers, draws, cores, repetitions, seed));
+    Rcpp::traits::input_parameter< std::string >::type method(methodSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_bridge(graph, providers, draws, cores, repetitions, seed, method));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -292,7 +293,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_sampler_defaults", (DL_FUNC) &_BYOM_cpp_sampler_defaults, 0},
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
     {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 4},
-    {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 6},
+    {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 7},
     {"_BYOM_cpp_parameter_designs", (DL_FUNC) &_BYOM_cpp_parameter_designs, 2},
     {"_BYOM_cpp_coefficient_model", (DL_FUNC) &_BYOM_cpp_coefficient_model, 11},
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},

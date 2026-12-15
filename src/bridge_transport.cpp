@@ -21,10 +21,12 @@ Vec guide_offset(const Model& model, int factor) {
 struct FreeLayout {
     int dimension;
     std::vector<int> offsets;
-    explicit FreeLayout(const Model& model) : dimension(model.fixed_dimension) {
+    std::vector<int> stride;
+    explicit FreeLayout(const Model& model, bool packed = false) : dimension(model.fixed_dimension) {
         for (const auto& t : model.terms) {
             offsets.push_back(dimension);
-            dimension += t.levels() * t.latent_dimension();
+            stride.push_back(packed ? t.dimension() : t.latent_dimension());
+            dimension += t.levels() * stride.back();
         }
     }
 
@@ -34,7 +36,7 @@ struct FreeLayout {
         for (int k = 0; k < int(model.terms.size()); ++k) {
             const auto& t = model.terms[k];
             const int g = t.membership[factor], p = t.latent_dimension();
-            if (g >= 0) append(t.design[factor].leftCols(p), offsets[k] + g * p);
+            if (g >= 0) append(t.design[factor].leftCols(p), offsets[k] + g * stride[k]);
         }
     }
 };
@@ -45,7 +47,7 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
                                   int iterations, int cores) {
     const int half = iterations / 2, n = chains * half,
               factors = model.factor_count(), p = model.response_count();
-    const FreeLayout layout(model);
+    const FreeLayout layout(model, true);
     QuadraticGuide result;
     result.anchors.resize(factors);
     result.gradients.resize(factors);
@@ -69,17 +71,10 @@ QuadraticGuide fit_training_guide(const Model& model, const Mat& samples,
                                      variance.array()).sum();
             if (distance < nearest) { nearest = distance; representative = i; }
         }
-        const Vec anchor_value = predictors.row(representative).transpose();
-        const int anchor_source = (representative / half) * iterations + representative % half;
-        const double anchor_log = factor_loglik(anchor_source, f);
-        std::deque<PaidPair> pairs;
-        for (int i = 0; i < n; ++i) if (i != representative) {
-            const int source = (i / half) * iterations + i % half;
-            pairs.push_back({anchor_value, predictors.row(i).transpose(), anchor_log,
-                             factor_loglik(source, f)});
-        }
-        QuadraticGuide baseline{{center}, {Vec::Zero(p)}, {Mat::Zero(p,p)}};
-        auto fitted = fit_quadratic_pairs(baseline, 0, pairs);
+        Vec logs(n);
+        for (int c = 0; c < chains; ++c)
+            logs.segment(c * half, half) = factor_loglik.col(f).segment(c * iterations, half);
+        auto fitted = fit_anchored_guide(predictors, logs, center, representative);
         result.anchors[f] = std::move(fitted.anchors[0]);
         result.gradients[f] = std::move(fitted.gradients[0]);
         result.precisions[f] = std::move(fitted.precisions[0]);

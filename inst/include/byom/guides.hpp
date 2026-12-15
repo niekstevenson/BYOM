@@ -62,6 +62,7 @@ struct PaidPair {
 };
 QuadraticGuide fit_quadratic_pairs(const QuadraticGuide&, int factor,
                                    const std::deque<PaidPair>&);
+QuadraticGuide fit_anchored_guide(const Mat& predictors, const Vec& loglik, const Vec& center, int anchor);
 struct GuideFactorHistory {
   std::deque<PaidPair> recent;
   std::vector<PaidPair> window, archive;

@@ -279,6 +279,36 @@ void Covariance::pullback(const Vec &x, const Mat &L, const Mat &derivative, Vec
     }
 }
 
+double Covariance::prior_score(const Vec& x, Mat& lower, std::vector<Mat>& values, Vec& gradient) const {
+    if (custom()) {
+        lower = model.factor(x, values);
+        return model.density(x, &gradient);
+    }
+    const int d = scale.size();
+    if (!conjugate()) {
+        unpack_covariance(x, d, lower);
+        return lkj_density(x, &gradient);
+    }
+    // With no levels the reference is the Huang-Wand prior. Its Jacobian
+    // already includes the d log(2) term in the normalizing constant.
+    auto score = reference<true>(x, Mat(0, d), {}, 0, &lower);
+    gradient = std::move(score.second);
+    return score.first + (constant - d * std::log(2.));
+}
+
+void Covariance::add_gradient(const Vec& x, const Mat& factor, const std::vector<Mat>& values,
+                              const Mat& derivative, Vec& gradient) const {
+    if (!custom()) return pullback(x, factor, derivative, gradient);
+    // Reverse Cholesky on symmetric perturbations (Murray, 2016).
+    Mat P = factor.transpose() * derivative;
+    P.triangularView<Eigen::StrictlyUpper>().setZero();
+    P.diagonal() *= .5;
+    const auto upper = factor.transpose().triangularView<Eigen::Upper>();
+    upper.solveInPlace(P);
+    factor.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(P);
+    model.reverse(values, symmetric(P), gradient);
+}
+
 // Right translations L -> L R preserve dL / prod_i L_ii^(d-i), i zero-based.
 // Express the conditional density and its directional derivative in that
 // measure, so a drift and a momentum kick each preserve the same volume.
@@ -467,18 +497,7 @@ std::pair<double, Vec> Covariance::reference(const Vec &packed, const Mat &natur
                           weighted * (inv + mean * mean.transpose());
     }
     if (!conjugate()) {
-        if constexpr (Gradient) {
-            if (custom()) {
-                // Reverse Cholesky on symmetric perturbations (Murray, 2016).
-                Mat P = factor.transpose() * derivative;
-                P.triangularView<Eigen::StrictlyUpper>().setZero();
-                P.diagonal() *= .5;
-                const auto upper = factor.transpose().triangularView<Eigen::Upper>();
-                upper.solveInPlace(P);
-                factor.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(P);
-                model.reverse(values, symmetric(P), gradient);
-            } else pullback(packed, factor, derivative, gradient);
-        }
+        if constexpr (Gradient) add_gradient(packed, factor, values, derivative, gradient);
         return {value, std::move(gradient)};
     }
     value += d * std::log(2.) + (d + 1) * packed.head(d).sum();

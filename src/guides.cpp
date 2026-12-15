@@ -73,26 +73,22 @@ Candidate mixture_candidate(RNG& rng, const Vec& current, double scale, int coun
   const double correction = old_log - logsumexp(component_logs(value, refs));
   return {std::move(value), correction};
 }
-} // namespace
-QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
-                                   const std::deque<PaidPair> &pairs) {
-  const int n = pairs.size(), p = chart.anchors[factor].size(), q = p + p * (p + 1) / 2;
+template<class Pair>
+QuadraticGuide fit_pairs(const Vec& center, const Vec& slope, const Mat& curvature, int n, Pair pair) {
+  const int p = center.size(), q = p + p * (p + 1) / 2;
   Mat design(n, q);
-  Vec residual(n), row_scale(n), direction(p), midpoint(p);
+  Vec residual(n), row_scale(n), direction(p), midpoint(p), product(p);
   for (int i = 0; i < n; ++i) {
-    const auto &x = pairs[i];
-    direction = x.new_value - x.old_value;
-    midpoint = .5 * (x.new_value + x.old_value) - chart.anchors[factor];
+    const double difference = pair(i, direction, midpoint);
     design.row(i).head(p) = direction.transpose();
     int k = p;
     for (int a = 0; a < p; ++a)
       for (int b = a; b < p; ++b)
         design(i, k++) =
             -(direction[a] * midpoint[b] + midpoint[a] * direction[b]) * (a == b ? .5 : 1);
-    const double difference = x.new_log - x.old_log;
     row_scale[i] = 1 / (1 + std::abs(difference));
-    residual[i] = row_scale[i] *
-        (difference - direction.dot(chart.gradients[factor] - chart.precisions[factor] * midpoint));
+    product.noalias() = curvature * midpoint;
+    residual[i] = row_scale[i] * (difference - direction.dot(slope - product));
     design.row(i) *= row_scale[i];
   }
   Vec scales = design.array().square().colwise().mean().sqrt();
@@ -141,8 +137,8 @@ QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
          scales.array())
             .matrix();
   }
-  Vec gradient = chart.gradients[factor] + coefficients.head(p);
-  Mat precision = chart.precisions[factor];
+  Vec gradient = slope + coefficients.head(p);
+  Mat precision = curvature;
   int k = p;
   for (int a = 0; a < p; ++a)
     for (int b = a; b < p; ++b) {
@@ -157,12 +153,9 @@ QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
     // same weighted ridge objective rather than retaining an inconsistent slope.
     Vec adjusted(n);
     for (int i = 0; i < n; ++i) {
-      const auto &x = pairs[i];
-      Vec direction = x.new_value - x.old_value,
-          midpoint = .5 * (x.new_value + x.old_value) - chart.anchors[factor];
-      adjusted[i] = row_scale[i] *
-                    (x.new_log - x.old_log + direction.dot(precision * midpoint) -
-                     direction.dot(chart.gradients[factor]));
+      const double difference = pair(i, direction, midpoint);
+      product.noalias() = precision * midpoint;
+      adjusted[i] = row_scale[i] * (difference + direction.dot(product) - direction.dot(slope));
     }
     Eigen::JacobiSVD<Mat> linear(design.leftCols(p), Eigen::ComputeThinU | Eigen::ComputeThinV);
     Vec values = linear.singularValues(), weights = Vec::Zero(values.size());
@@ -172,10 +165,38 @@ QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
         weights[j] = values[j] / (values[j] * values[j] + ridge_penalty);
     Vec correction = linear.matrixV() *
                      (weights.array() * (linear.matrixU().transpose() * adjusted).array()).matrix();
-    gradient = chart.gradients[factor] + (correction.array() / scales.head(p).array()).matrix();
+    gradient = slope + (correction.array() / scales.head(p).array()).matrix();
   }
-  return {{chart.anchors[factor]}, {gradient}, {precision}};
+  return {{center}, {gradient}, {precision}};
 }
+} // namespace
+
+QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
+                                   const std::deque<PaidPair> &pairs) {
+  const Vec& center = chart.anchors[factor];
+  auto pair = [&](int i, Vec& direction, Vec& midpoint) {
+    const auto& x = pairs[i];
+    direction = x.new_value - x.old_value;
+    midpoint = .5 * (x.new_value + x.old_value) - center;
+    return x.new_log - x.old_log;
+  };
+  return fit_pairs(center, chart.gradients[factor], chart.precisions[factor], pairs.size(), pair);
+}
+
+// All bridge pairs share one endpoint. Read both directly from the training rows.
+QuadraticGuide fit_anchored_guide(const Mat& predictors, const Vec& loglik, const Vec& center, int anchor) {
+  const int p = center.size();
+  const Vec base = predictors.row(anchor).transpose();
+  auto pair = [&](int i, Vec& direction, Vec& midpoint) {
+    if (i >= anchor) ++i;
+    const auto x = predictors.row(i).transpose();
+    direction = x - base;
+    midpoint = .5 * (x + base) - center;
+    return loglik[i] - loglik[anchor];
+  };
+  return fit_pairs(center, Vec::Zero(p), Mat::Zero(p, p), predictors.rows() - 1, pair);
+}
+
 namespace {
 void archive_pairs(GuideFactorHistory &h) {
   const int p = h.window[0].old_value.size();

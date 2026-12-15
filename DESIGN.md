@@ -432,13 +432,35 @@ under the same seed. Queries retain one result per prior/posterior draw;
 heavy-tailed covariance priors do not guarantee finite averages of exponential
 population moments across those draws.
 
-## Warp-III marginal likelihood
+## Marginal likelihood
 
-`bridge_sampling()` takes complete joint coefficient/effect/covariance draws.
-With any LKJ or custom covariance term it uses the conditional representation.
-For Huang–Wand models it fits two representations on each chain's first quarter
-and selects using its second quarter. For a normalized proposal g and
-unnormalized target q, the population version of the validation score is
+`bridge_sampling()` fits the proposal on the first half of each chain and
+estimates log evidence on the second half. The default `method = "auto"`
+uses cached likelihoods to assess overlap on the second quarter after
+fitting Warp-III on the first quarter. If every available representation
+predicts fewer than one overlapping draw, BYOM uses an annealed bridge
+when the model has free covariance parameters.
+
+### Annealed bridge
+
+A Gaussian approximation to each likelihood factor allows BYOM to integrate
+out the coefficients conditional on the covariance parameters. A sequence of
+Metropolis-corrected Hamiltonian steps connects a Gaussian proposal to this
+marginal density. Forward paths start from the proposal and reverse paths
+from the saved posterior draws.
+
+At the posterior endpoint each path uses one draw of the shared coefficients.
+Conditional on that draw, BYOM averages likelihood corrections separately for
+each independent block. Levels with identical sets of likelihood factors
+share a block. Each reverse block includes the saved coefficients and their
+cached likelihood. Repetitions reuse the reverse paths.
+
+### Warp-III
+
+With any LKJ or custom covariance term, Warp-III uses the conditional
+representation. For Huang–Wand models it compares the conditional and
+collapsed representations. For a normalized proposal g and unnormalized
+target q, the population version of the validation score is
 
 \[
 -2\log E_{q/Z}\!\left[\sqrt{g/q}\right]
@@ -447,8 +469,8 @@ unnormalized target q, the population version of the validation score is
 
 Both representations have the same evidence Z. The lower score corresponds to
 greater estimated Hellinger affinity before reflection. The comparison uses
-cached likelihoods. The winner is refitted on the first half of each chain,
-leaving the final half for bridge estimation.
+cached likelihoods. When Warp-III is selected, BYOM refits the chosen
+representation on the first half of each chain.
 
 With `observed`, both maps operate on the free coefficients. For a measured
 vector y and its population mean m, the corresponding deviation is y − m.

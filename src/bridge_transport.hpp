@@ -1,9 +1,27 @@
 #pragma once
 #include <byom/guides.hpp>
+#include <byom/bridge.hpp>
+#include <byom/bridge_evaluator.hpp>
 #include <byom/archive.hpp>
 #include <memory>
 
 namespace byom::bridge_detail {
+using Clock = std::chrono::steady_clock;
+inline double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+struct Warp {
+    Vec mean;
+    Mat factor;
+    double log_jacobian, shrinkage;
+};
+Warp fit_warp(const Eigen::Ref<const Mat>& samples, int chains, int iterations, int cores);
+BridgeEstimate estimate_bridge(const Vec&, const Vec&, int chains);
+void path_bridge(BridgeResult&, const Model&, BatchLikelihood&, const Mat& source,
+                 const Mat& cached, int chains, int iterations, const BridgeOptions&,
+                 const std::function<void()>& interrupt);
+
 QuadraticGuide fit_training_guide(const Model&, const Mat& samples, const Mat& factor_loglik,
                                  int chains, int iterations, int cores);
 

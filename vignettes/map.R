@@ -71,8 +71,9 @@ stages <- list(
   covariance_draws = c(
     "Custom covariance parameters" = "cpp_covariance_draws CovarianceModel::evaluate"),
   bridge_sampling = c(
-    "Fit a bridge" = "bridge_sampling.byom_fit cpp_bridge warp_bridge select_representation CollapsedPrior::evaluate fit_warp",
-    "Estimate the integral" = "BatchLikelihood::evaluate solve",
+    "Fit a bridge" = "bridge_sampling.byom_fit cpp_bridge warp_bridge select_representation CollapsedPrior::evaluate bridge_detail::fit_warp",
+    "Annealed bridge" = "path_bridge BatchLikelihood::factors",
+    "Estimate the integral" = "BatchLikelihood::evaluate bridge_detail::estimate_bridge solve",
     "Inspect or reuse" = "print.byom_bridge .bridge_check"),
   hypothesis = c(
     "Define a contrast" = ".hypothesis_means .hypothesis_values .hypothesis_mean_design cpp_hypothesis_design",

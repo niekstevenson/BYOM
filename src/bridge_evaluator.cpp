@@ -68,7 +68,7 @@ void BatchLikelihood::evaluate_chunk(const Mat& packed, int f, int begin, int co
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-Vec BatchLikelihood::evaluate(const Mat& packed) {
+const Mat& BatchLikelihood::factors(const Mat& packed) {
     constexpr int chunk_size = 256;
     const int rows = packed.rows(), chunks = (rows + chunk_size - 1) / chunk_size;
     values_.resize(rows, model_.factor_count());
@@ -97,7 +97,12 @@ Vec BatchLikelihood::evaluate(const Mat& packed) {
         throw;
     }
     record();
-    Vec result = Vec::Zero(rows);
+    return values_;
+}
+
+Vec BatchLikelihood::evaluate(const Mat& packed) {
+    factors(packed);
+    Vec result = Vec::Zero(packed.rows());
     // Each task owns a disjoint factor/chunk. Summing afterwards fixes the
     // floating-point order independently of the worker schedule.
     for (int f = 0; f < model_.factor_count(); ++f) result += values_.col(f);

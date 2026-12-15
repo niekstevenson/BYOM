@@ -53,7 +53,7 @@ inline Mat precision(const Mat& lower) {
     return inverse.transpose() * inverse;
 }
 inline double logdet_cholesky(const Mat& l) { return 2*l.diagonal().array().log().sum(); }
-inline double logsumexp(const Vec& x) {
+inline double logsumexp(const Eigen::Ref<const Vec>& x) {
     const double m=x.maxCoeff(); if (!std::isfinite(m)) return m;
     return m+std::log((x.array()-m).exp().sum());
 }

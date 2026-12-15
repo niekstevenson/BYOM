@@ -24,14 +24,13 @@
   probe$cost
 }
 
-#' Warp-III bridge estimate of the marginal likelihood
+#' Bridge estimate of the marginal likelihood
 #'
-#' Uses complete joint posterior draws and the original likelihood. Each chain's
-#' first half selects and fits the representation; its remaining draws estimate
-#' the bridge. For Huang--Wand models, selection compares conditional coordinates with analytic
-#' covariance integration and invertible predictor curvature corrections.
-#' Native providers run in a shared pool capped by cores. Repetitions reuse the
-#' fitted warp and posterior evaluations and generate independent proposal draws.
+#' Fits a proposal on the first half of each chain and estimates log evidence
+#' on the second half. Automatic selection uses cached likelihoods to assess
+#' Warp-III overlap. When overlap is poor, the annealed bridge can apply the
+#' original likelihood separately to conditionally independent blocks.
+#' Repetitions share the fitted proposal and posterior evaluations.
 #'
 #' @param x A byom_fit from sample_mcmc().
 #' @param cores Maximum native worker threads.
@@ -39,6 +38,7 @@
 #' @param seed RNG seed for auxiliary and proposal draws.
 #' @param model The original byom_model, when x has no live likelihood providers
 #'   (for example after serialization). Its likelihood must be the same target.
+#' @param method Automatic selection, Warp-III, or the annealed bridge.
 #' @return A byom_bridge with logml, conditional log-scale mcse, overlap,
 #'   posterior/proposal effective draws, convergence and added likelihood cost.
 #' @export
@@ -46,7 +46,8 @@ bridge_sampling <- function(x, ...) UseMethod("bridge_sampling")
 
 #' @export
 bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
-                            model = NULL) {
+                                     model = NULL, method = c("auto", "warp", "annealed")) {
+  method <- match.arg(method)
   if (!is.null(model)) {
     cost <- .restore_likelihoods(x, model)
     x$likelihoods <- model$likelihoods
@@ -54,7 +55,7 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
   providers <- x$likelihoods
   if (!length(providers)) stop("Supply the original model to provide its likelihoods")
   out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), x$draws,
-                    cores, repetitions, seed)
+                    cores, repetitions, seed, method)
   if (!is.null(model)) out$cost <- .add_cost(out$cost, cost)
   out$model <- x$model
   out$likelihood_probe <- .likelihood_probe(x$draws$log_likelihood)

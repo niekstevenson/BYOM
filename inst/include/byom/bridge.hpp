@@ -2,9 +2,11 @@
 #include "model.hpp"
 
 namespace byom {
+enum class BridgeMethod { Auto, Warp, Annealed };
 struct BridgeOptions {
     int cores = 1, repetitions = 1;
     uint64_t seed = 20261006;
+    BridgeMethod method = BridgeMethod::Auto;
 };
 struct BridgeEstimate {
     double logml = std::numeric_limits<double>::quiet_NaN(), mcse = std::numeric_limits<double>::infinity();
