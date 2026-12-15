@@ -193,18 +193,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// cpp_coefficient_draws
-SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws);
-RcppExport SEXP _BYOM_cpp_coefficient_draws(SEXP graphSEXP, SEXP drawsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< Rcpp::List >::type draws(drawsSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_coefficient_draws(graph, draws));
-    return rcpp_result_gen;
-END_RCPP
-}
 // cpp_hypothesis_design
 Rcpp::NumericMatrix cpp_hypothesis_design(Rcpp::List graph, SEXP formula);
 RcppExport SEXP _BYOM_cpp_hypothesis_design(SEXP graphSEXP, SEXP formulaSEXP) {
@@ -259,8 +247,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_draws
-SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula, SEXP mapping, SEXP coefficients);
-RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP, SEXP mappingSEXP, SEXP coefficientsSEXP) {
+SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula, SEXP mapping, SEXP source, SEXP select, bool grouped);
+RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP, SEXP mappingSEXP, SEXP sourceSEXP, SEXP selectSEXP, SEXP groupedSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -270,8 +258,10 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::string >::type scale(scaleSEXP);
     Rcpp::traits::input_parameter< SEXP >::type formula(formulaSEXP);
     Rcpp::traits::input_parameter< SEXP >::type mapping(mappingSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type coefficients(coefficientsSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_draws(graph, draws, selection, scale, formula, mapping, coefficients));
+    Rcpp::traits::input_parameter< SEXP >::type source(sourceSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type select(selectSEXP);
+    Rcpp::traits::input_parameter< bool >::type grouped(groupedSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_draws(graph, draws, selection, scale, formula, mapping, source, select, grouped));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -305,12 +295,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 6},
     {"_BYOM_cpp_parameter_designs", (DL_FUNC) &_BYOM_cpp_parameter_designs, 2},
     {"_BYOM_cpp_coefficient_model", (DL_FUNC) &_BYOM_cpp_coefficient_model, 11},
-    {"_BYOM_cpp_coefficient_draws", (DL_FUNC) &_BYOM_cpp_coefficient_draws, 2},
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},
     {"_BYOM_cpp_hypothesis_normal", (DL_FUNC) &_BYOM_cpp_hypothesis_normal, 5},
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
     {"_BYOM_cpp_covariance_draws", (DL_FUNC) &_BYOM_cpp_covariance_draws, 2},
-    {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 7},
+    {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 9},
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {NULL, NULL, 0}
 };

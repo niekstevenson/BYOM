@@ -3,7 +3,12 @@
 
 namespace byom {
 
-Mat unpack_covariance(const Vec &coordinates, int dimension);
+void unpack_covariance(const Vec &coordinates, int dimension, Mat &factor);
+inline Mat unpack_covariance(const Vec &coordinates, int dimension) {
+    Mat factor;
+    unpack_covariance(coordinates, dimension, factor);
+    return factor;
+}
 Vec pack_covariance(const Mat &cholesky);
 
 // Reorder the square root to condition the first d-r coordinates on the last r.

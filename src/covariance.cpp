@@ -59,8 +59,8 @@ double CovarianceModel::density(const Vec& x, Vec* gradient) const {
     return value;
 }
 
-Mat unpack_covariance(const Vec &packed, int d) {
-    Mat L = Mat::Zero(d, d);
+void unpack_covariance(const Vec &packed, int d, Mat &L) {
+    L.setZero(d, d);
     int k = d;
     for (int i = 0; i < d; ++i) {
         double log_rem = 0;
@@ -72,7 +72,6 @@ Mat unpack_covariance(const Vec &packed, int d) {
         }
         L(i, i) = scale * std::exp(log_rem);
     }
-    return L;
 }
 Vec pack_covariance(const Mat &L) {
     const int d = L.rows();

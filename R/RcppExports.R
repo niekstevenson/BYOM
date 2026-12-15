@@ -53,10 +53,6 @@ cpp_coefficient_model <- function(designs, data, group, mean_designs, prior, con
     .Call(`_BYOM_cpp_coefficient_model`, designs, data, group, mean_designs, prior, constants, covariance_blocks, likelihood_blocks, observations, options, target_id)
 }
 
-cpp_coefficient_draws <- function(graph, draws) {
-    .Call(`_BYOM_cpp_coefficient_draws`, graph, draws)
-}
-
 cpp_hypothesis_design <- function(graph, formula) {
     .Call(`_BYOM_cpp_hypothesis_design`, graph, formula)
 }
@@ -73,8 +69,8 @@ cpp_covariance_draws <- function(graph, coordinates) {
     .Call(`_BYOM_cpp_covariance_draws`, graph, coordinates)
 }
 
-cpp_draws <- function(graph, draws, selection, scale, formula, mapping = NULL, coefficients = NULL) {
-    .Call(`_BYOM_cpp_draws`, graph, draws, selection, scale, formula, mapping, coefficients)
+cpp_draws <- function(graph, draws, selection, scale, formula, mapping = NULL, source = NULL, select = NULL, grouped = FALSE) {
+    .Call(`_BYOM_cpp_draws`, graph, draws, selection, scale, formula, mapping, source, select, grouped)
 }
 
 cpp_new_effects <- function(graph, covariance, effects, selected, seed) {

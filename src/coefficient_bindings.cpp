@@ -5,7 +5,6 @@
 
 using namespace Rcpp;
 using namespace byom_r;
-SEXP cpp_draws(Rcpp::List, Rcpp::List, std::string, std::string, SEXP, SEXP, SEXP);
 namespace {
 std::vector<std::string> names(SEXP value) {
     SEXP raw = Rf_getAttrib(value, R_NamesSymbol);
@@ -145,36 +144,4 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
         _["observation_groups"] = IntegerVector(model.membership.data(),
                                                 model.membership.data() + model.membership.size()) +
                                   1);
-}
-
-// [[Rcpp::export]]
-SEXP cpp_coefficient_draws(Rcpp::List graph, Rcpp::List draws) {
-    auto source = model_value(graph);
-    if (source.factors.front().columns.empty())
-        return cpp_draws(graph, draws, "combined", "linear", R_NilValue, R_NilValue, R_NilValue);
-    auto groups = byom::grouping_index(source.design_data, source.grouping_variables);
-    const int G = groups.names.size(), K = source.response_count();
-    auto model = source;
-    model.factors.clear();
-    for (auto& block : model.fixed)
-        block.design.assign(G, byom::Mat::Zero(K, block.dimension()));
-    for (auto& term : model.terms) {
-        term.design.assign(G, byom::Mat::Zero(K, term.dimension()));
-        term.membership = byom::IVec::LinSpaced(G, 0, G - 1);
-    }
-    model.design_data.rows = G;
-    if (!model.grouping_variables.empty()) {
-        auto& identities = model.design_data.columns.at(model.grouping_variables.front());
-        identities.values = groups.names;
-        identities.missing.clear();
-    }
-    for (int g = 0; g < G; ++g) model.factors.push_back({groups.names[g], 0, g, 1});
-    for (int f = 0; f < source.factor_count(); ++f) {
-        const int g = groups.values[f];
-        model.fixed[0].design[g] += source.fixed[0].design[f];
-        for (int t = 0; t < int(model.terms.size()); ++t)
-            model.terms[t].design[g] += source.terms[t].design[f];
-    }
-    model.compile();
-    return cpp_draws(model_list(model), draws, "combined", "linear", R_NilValue, R_NilValue, R_NilValue);
 }

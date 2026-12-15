@@ -92,34 +92,34 @@ std::vector<SummaryCell> average_cells(const Model& model, const std::vector<int
     Key omitted;
     for (const auto& name : nongroup)
         if (std::find(retained.begin(), retained.end(), name) == retained.end()) omitted.push_back(name);
-    std::map<Key, std::vector<int>> cells;
-    for (int row : indices) cells[key(model.design_data, retained, row)].push_back(row);
+    // Give each omitted condition equal weight, then split it among its rows.
+    std::map<Key, std::map<Key, std::vector<int>>> cells;
+    for (int row : indices)
+        cells[key(model.design_data, retained, row)][key(model.design_data, omitted, row)].push_back(row);
     std::vector<SummaryCell> result;
-    for (auto& entry : cells) {
-        auto& rows = entry.second;
-        std::stable_sort(rows.begin(), rows.end(), [&](int a, int b) {
-            return key(model.design_data, nongroup, a) < key(model.design_data, nongroup, b);
-        });
-        std::map<Key, int> counts;
-        for (int row : rows) ++counts[key(model.design_data, omitted, row)];
-        Vec weights(rows.size());
-        for (int i = 0; i < int(rows.size()); ++i)
-            weights[i] = 1. / (double(counts.size()) * counts.at(key(model.design_data, omitted, rows[i])));
-        const auto name = label(model.design_data, retained, rows.front());
-        if (!representative.empty()) {
-            std::map<int, int> unique;
-            std::vector<int> representatives;
-            Vec combined = Vec::Zero(rows.size());
-            for (int i = 0; i < int(rows.size()); ++i) {
-                const int row = representative[rows[i]];
-                auto inserted = unique.emplace(row, representatives.size());
-                if (inserted.second) representatives.push_back(row);
-                combined[inserted.first->second] += weights[i];
+    result.reserve(cells.size());
+    for (const auto& entry : cells) {
+        const auto& buckets = entry.second;
+        auto& cell = result.emplace_back();
+        cell.name = label(model.design_data, retained, buckets.begin()->second.front());
+        std::map<int, int> slots;
+        std::vector<double> weights;
+        for (const auto& bucket : buckets) {
+            const double weight = 1. / (double(buckets.size()) * bucket.second.size());
+            for (int row : bucket.second) {
+                if (!representative.empty()) {
+                    row = representative[row];
+                    auto [slot, fresh] = slots.emplace(row, weights.size());
+                    if (!fresh) {
+                        weights[slot->second] += weight;
+                        continue;
+                    }
+                }
+                cell.rows.push_back(row);
+                weights.push_back(weight);
             }
-            rows = std::move(representatives);
-            weights = combined.head(rows.size());
         }
-        result.push_back({name, std::move(rows), std::move(weights)});
+        cell.weights = Eigen::Map<const Vec>(weights.data(), weights.size());
     }
     return result;
 }
@@ -205,7 +205,8 @@ SummaryPlan summary_plan(const Model& model, const std::optional<std::string>& f
                 throw std::invalid_argument("design grouping variables do not identify all random-effect levels");
             levels[t] = level;
         }
-        auto profile = profile_index.emplace(key(data, focal, row), plan.profiles.size());
+        auto profile = profile_index.emplace(focal == model.grouping_variables
+            ? inserted.first->first : key(data, focal, row), plan.profiles.size());
         if (profile.second) {
             plan.profiles.push_back({label(data, focal, row), {}, {}});
             profile_rows.emplace_back();

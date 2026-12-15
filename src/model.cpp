@@ -222,19 +222,56 @@ void Model::observe(int index, std::vector<std::string> labels, Mat measurements
     block.prior_covariance = std::move(prior);
 }
 
+void Model::prepare_draws(bool prior) {
+    const int F = factor_count(), P = response_count();
+    fixed_dimension = effect_dimension = covariance_dimension = 0;
+    for (auto& block : fixed) {
+        if (F) design_shape(block.design, F, P, block.dimension(), block.name);
+        block.offset = fixed_dimension;
+        fixed_dimension += block.dimension();
+        if (!prior) continue;
+        const int d = block.dimension();
+        if (block.prior_mean.size() != d || !block.prior_mean.allFinite() ||
+            block.prior_covariance.rows() != d || block.prior_covariance.cols() != d ||
+            !block.prior_covariance.allFinite() ||
+            !block.prior_covariance.isApprox(block.prior_covariance.transpose(), 1e-12))
+            throw std::invalid_argument("invalid Gaussian prior for " + block.name);
+        Eigen::LLT<Mat> decomposition(block.prior_covariance);
+        if (decomposition.info() != Eigen::Success)
+            throw std::invalid_argument("Gaussian prior must be positive definite");
+        block.prior_cholesky = decomposition.matrixL();
+    }
+    for (auto& term : terms) {
+        if (term.grouping_variables.empty() && grouping_variables.size() == 1)
+            term.grouping_variables = grouping_variables;
+        if (F) {
+            design_shape(term.design, F, P, term.dimension(), term.name);
+            if (term.levels() < 1 || term.membership.size() != F ||
+                term.membership.minCoeff() < -1 || term.membership.maxCoeff() >= term.levels())
+                throw std::invalid_argument("invalid random-effect term " + term.name);
+        }
+        term.covariance.compile(term.dimension());
+        term.effect_offset = effect_dimension;
+        term.covariance_offset = covariance_dimension;
+        effect_dimension += term.levels() * term.dimension();
+        covariance_dimension += term.covariance_dimension();
+    }
+    if (parameter_links.empty()) parameter_links.resize(P);
+    if (int(parameter_links.size()) != P)
+        throw std::invalid_argument("parameter links must match predictor channels");
+    if (linear_offset.size() && (linear_offset.rows() != F || linear_offset.cols() != P))
+        throw std::invalid_argument("linear offsets must match factors and channels");
+    if ((design_data.rows != 0 || !design_data.columns.empty()) && design_data.rows != F)
+        throw std::invalid_argument("design data must have one row per factor");
+}
+
 void Model::compile() {
     const int F = factor_count(), P = response_count();
     if (F < 1 || P < 1)
         throw std::invalid_argument("a model needs factors and predictor channels");
     names(response_names, "predictor channels");
-    if (parameter_links.empty())
-        parameter_links.resize(P);
-    if (static_cast<int>(parameter_links.size()) != P)
-        throw std::invalid_argument("parameter links must match predictor channels");
     for (const auto &link : parameter_links)
         link.validate();
-    if ((design_data.rows != 0 || !design_data.columns.empty()) && design_data.rows != F)
-        throw std::invalid_argument("design data must have one row per factor");
     for (const auto &entry : design_data.columns) {
         const auto &value = entry.second;
         const int rows = value.categorical ? value.values.size() : value.numeric.size();
@@ -257,23 +294,10 @@ void Model::compile() {
                 throw std::invalid_argument("factor columns must select distinct predictor channels");
     }
     names(factor_names, "factor names");
-    fixed_dimension = effect_dimension = covariance_dimension = 0;
+    prepare_draws(true);
     for (auto &block : fixed) {
         block_names.push_back(block.name);
         names(block.coefficient_names, "fixed coefficients");
-        const int d = block.dimension();
-        design_shape(block.design, F, P, d, block.name);
-        if (block.prior_mean.size() != d || !block.prior_mean.allFinite() ||
-            block.prior_covariance.rows() != d || block.prior_covariance.cols() != d ||
-            !block.prior_covariance.allFinite() ||
-            !block.prior_covariance.isApprox(block.prior_covariance.transpose(), 1e-12))
-            throw std::invalid_argument("invalid Gaussian prior for " + block.name);
-        Eigen::LLT<Mat> decomposition(block.prior_covariance);
-        if (decomposition.info() != Eigen::Success)
-            throw std::invalid_argument("Gaussian prior must be positive definite");
-        block.prior_cholesky = decomposition.matrixL();
-        block.offset = fixed_dimension;
-        fixed_dimension += d;
         block.affected.clear();
         for (int f = 0; f < F; ++f)
             if (!block.design[f].isZero(0.0))
@@ -285,14 +309,11 @@ void Model::compile() {
         block_names.push_back(term.name);
         names(term.coefficient_names, "random coefficients");
         names(term.level_names, "random levels");
-        if (term.grouping_variables.empty() && grouping_variables.size() == 1)
-            term.grouping_variables = grouping_variables;
         names(term.grouping_variables, "random grouping variables");
         for (const auto &name : term.grouping_variables)
             if (std::find(grouping_variables.begin(), grouping_variables.end(), name) == grouping_variables.end())
                 throw std::invalid_argument("random grouping variable is absent from model grouping: " + name);
-        const int d = term.dimension(), G = term.levels();
-        design_shape(term.design, F, P, d, term.name);
+        const int G = term.levels();
         if (term.observed.size()) {
             const int b = term.observed_fixed, r = term.observed.cols();
             if (term.observed.rows() != G || !term.observed.allFinite() || term.latent_dimension() < 1 ||
@@ -301,20 +322,13 @@ void Model::compile() {
                 throw std::invalid_argument("invalid observed block in " + term.name);
             measured_term[b] = t;
         }
-        if (G < 1 || term.membership.size() != F)
-            throw std::invalid_argument("invalid random-effect term " + term.name);
-        term.covariance.compile(d);
-        term.effect_offset = effect_dimension;
-        term.covariance_offset = covariance_dimension;
-        effect_dimension += G * d;
-        covariance_dimension += term.covariance_dimension();
         term.affected.clear();
         term.level_factors.assign(G, {});
         for (int f = 0; f < F; ++f) {
             const int g = term.membership[f];
             if (!term.design[f].rightCols(term.observed.cols()).isZero(0))
                 throw std::invalid_argument("observed coordinates must have zero predictor weights");
-            if (g < -1 || g >= G || (g < 0 && !term.design[f].isZero(0.0)))
+            if (g < 0 && !term.design[f].isZero(0.0))
                 throw std::invalid_argument("invalid incidence in " + term.name);
             if (g >= 0 && !term.design[f].isZero(0.0)) {
                 term.affected.push_back(f);
@@ -325,7 +339,7 @@ void Model::compile() {
     }
     names(block_names, "fixed and random blocks");
     if (linear_offset.size()) {
-        if (linear_offset.rows() != F || linear_offset.cols() != P || linear_offset.array().isNaN().any())
+        if (linear_offset.array().isNaN().any())
             throw std::invalid_argument("linear offsets must match factors and channels and contain no NaN");
         for (int f = 0; f < F; ++f)
             for (int p = 0; p < P; ++p)

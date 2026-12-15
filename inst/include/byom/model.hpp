@@ -90,7 +90,9 @@ struct Model {
     int factor_count() const { return static_cast<int>(factors.size()); }
     int response_count() const { return static_cast<int>(response_names.size()); }
     void observe(int term, std::vector<std::string> names, Mat measurements, Vec mean, Mat prior, Vec scales);
-    // Assign layouts, validate target dimensions, and certify structural moves.
+    // Draw extraction needs the coordinate layout without the sampler's move tables.
+    void prepare_draws(bool prior = false);
+    // Validate the target and certify structural moves.
     void compile();
     std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;
 };

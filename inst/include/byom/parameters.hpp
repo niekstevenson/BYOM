@@ -20,9 +20,24 @@ public:
     DrawQuery(const Model&, DrawSelection, DrawScale, SummaryPlan);
     const SummaryPlan& plan() const { return plan_; }
     const std::vector<Coefficients>& coefficients() const { return coefficients_; }
-    // Draw vectors must be finite and have the model's coordinate dimensions.
-    std::vector<Mat> evaluate(const Vec& fixed, const Vec& other) const;
+    bool needs_fixed() const;
+    bool needs_covariance() const;
+    // Each call overwrites this query's previous result.
+    const std::vector<Mat>& evaluate(const Vec& fixed, const Vec& other) &;
+    std::vector<Mat> evaluate(const Vec& fixed, const Vec& other) && {
+        evaluate(fixed, other);
+        return std::move(result_);
+    }
 private:
+    struct Row {
+        Vec mean, variance;
+        std::vector<Mat> projected;
+        std::vector<SignedLogValue> moments;
+    };
+    struct Profile {
+        std::vector<std::vector<Vec>> loadings;
+        std::vector<SignedLogValue> variances;
+    };
     const Model& model_;
     DrawSelection selection_;
     DrawScale scale_;
@@ -31,5 +46,12 @@ private:
     std::vector<LinkTransform> links_;
     std::vector<int> rows_;
     bool affine_;
+    std::vector<Row> cache_;
+    std::vector<Profile> profiles_;
+    std::vector<Mat> factors_, result_;
+    std::vector<std::vector<Mat>> covariance_scratch_;
+    std::vector<SignedLogValue> terms_;
+    Vec packed_;
+    void coefficient_values(const Vec& fixed, const Vec& other);
 };
 } // namespace byom

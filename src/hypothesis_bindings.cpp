@@ -6,7 +6,7 @@ using namespace Rcpp;
 
 // [[Rcpp::export]]
 Rcpp::NumericMatrix cpp_hypothesis_design(Rcpp::List graph, SEXP formula) {
-    auto model = byom_r::model_value(graph);
+    auto model = byom_r::model_value(graph, byom_r::ModelUse::Reporting);
     std::optional<std::string> rhs;
     if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
     const auto plan = byom::summary_plan(model, rhs, byom::DrawSelection::Mean);
@@ -78,11 +78,9 @@ Rcpp::List cpp_hypothesis_normal(Rcpp::List graph, Rcpp::List draws,
     const R_xlen_t count = R_xlen_t(chains) * iterations;
     auto check_array = [&](const NumericVector& values, int width) {
         IntegerVector dim = values.attr("dim");
-        if (dim.size() != 3 || dim[0] != chains || dim[1] != iterations || dim[2] != width ||
-            !std::all_of(values.begin(), values.end(), [](double x) { return std::isfinite(x); }))
-            stop("posterior arrays must have matching dimensions and finite values");
+        if (dim.size() != 3 || dim[0] != chains || dim[1] != iterations || dim[2] != width)
+            stop("posterior arrays must have matching dimensions");
     };
-    check_array(beta, model.fixed_dimension);
     check_array(effects, model.effect_dimension);
     check_array(covariance, model.covariance_dimension);
     auto row = [&](const NumericVector& values, R_xlen_t sample, int start, int width) {

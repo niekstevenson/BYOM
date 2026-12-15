@@ -5,11 +5,11 @@
 }
 
 # Draw arrays start with chain and iteration, then coefficient or row and parameter.
-.draw_labels <- function(labels) {
-  if (length(labels) == 1L) return(labels[[1L]])
-  if (length(labels[[1L]]) == 1L) return(labels[[2L]])
-  as.vector(outer(labels[[1L]], labels[[2L]],
-                  function(row, parameter) paste0(parameter, "[", row, "]")))
+.draw_labels <- function(labels, k = seq_len(prod(lengths(labels)))) {
+  if (length(labels) == 1L) return(labels[[1L]][k])
+  rows <- length(labels[[1L]])
+  if (rows == 1L) return(labels[[2L]][k])
+  paste0(labels[[2L]][(k - 1) %/% rows + 1], "[", labels[[1L]][(k - 1) %% rows + 1], "]")
 }
 
 # Every selection retains joint chain/iteration alignment.
@@ -25,8 +25,11 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
   }
   if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior"))
     stop("x must contain posterior or prior draws")
-  selection <- match.arg(selection)
-  scale <- match.arg(scale)
+  .extract_draws(x, match.arg(selection), match.arg(scale), formula, regenerate, seed)
+}
+
+.extract_draws <- function(x, selection, scale, formula, regenerate = NULL, seed = NULL,
+                           select = NULL) {
   if (selection == "random" && scale == "natural")
     stop("Random effects are deviations. Use scale = 'linear' or selection = 'combined'.")
   if (selection == "random" && !length(x$model$random))
@@ -41,22 +44,21 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
   }
   values <- .regenerated_draws(x, regenerate, seed)
   if (scale == "coefficient") {
-    if (selection %in% c("fixed", "mean") || (selection == "combined" && !length(x$model$random)))
-      return(values$fixed)
-    if (selection == "combined" && !is.null(x$reporting_graph))
-      return(stats::setNames(list(cpp_coefficient_draws(x$model, values)), x$model$grouping_variables))
-    return(cpp_draws(x$model, values, selection, scale, NULL))
+    if (selection %in% c("fixed", "mean") || (selection == "combined" && !length(x$model$random))) {
+      if (is.null(select)) return(values$fixed)
+      columns <- select(list(dimnames(values$fixed)[3L]))[[1L]]
+      return(list(values$fixed[, , columns, drop = FALSE]))
+    }
+    return(cpp_draws(x$model, values, selection, scale, NULL, select = select,
+                     grouped = selection == "combined" && !is.null(x$reporting_graph)))
   }
   graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
   mapping <- if (!is.null(x$mapping))
     x$mapping(population = !selection %in% c("combined", "fixed", "random")) else NULL
   if (!is.null(mapping) && selection == "random")
     stop("A custom mapping can mix fixed and random effects. Use scale = 'coefficient'.")
-  if (!is.null(mapping) && selection == "fixed")
-    values$effects <- array(0, c(dim(values$fixed)[1:2], sum(vapply(x$model$random,
-      function(term) length(term$level_names) * length(term$coefficient_names), integer(1)))))
-  cpp_draws(graph, values, selection, scale, formula,
-            mapping, if (!is.null(mapping)) cpp_coefficient_draws(x$model, values) else NULL)
+  cpp_draws(graph, values, selection, scale, formula, mapping,
+            if (!is.null(mapping)) x$model, select)
 }
 
 # Shared by mapped extraction and provider-level response simulation.

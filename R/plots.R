@@ -40,70 +40,88 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
   .plot_draws(x, selection, scale, formula, parameters, page, key, density, prior)
 }
 
-# Index the trailing dimensions without copying the draw arrays. Each column
-# occupies one contiguous block of chain-by-iteration values.
-.plot_index <- function(blocks, selection) {
+# Resolve the page from axis labels before extracting any chain values.
+.plot_index <- function(blocks, selection, parameters) {
   paired <- selection %in% c("covariance", "correlation")
-  do.call(rbind, lapply(seq_along(blocks), function(b) {
-    if (!length(blocks[[b]])) return(NULL)
-    axes <- dimnames(blocks[[b]])[-(1:2)]
-    if (paired) axes <- axes[seq_len(length(axes) / 2L)]
-    labels <- .draw_labels(axes)
-    size <- length(labels)
-    column <- i <- j <- seq_len(size)
-    if (paired) {
-      pair <- which(upper.tri(matrix(FALSE, size, size), diag = selection == "covariance"),
-                    arr.ind = TRUE)
-      i <- pair[, 1L]
-      j <- pair[, 2L]
-      column <- i + (j - 1L) * size
-      labels <- ifelse(i == j, labels[i], paste(labels[i], labels[j], sep = " / "))
-    }
-    if (!length(column)) return(NULL)
+  diagonal <- selection == "covariance"
+  sizes <- vapply(blocks, function(axes) if (length(axes)) prod(lengths(axes)) else 0, numeric(1))
+  counts <- if (paired) sizes * (sizes + 2 * diagonal - 1) / 2 else sizes
+  total <- sum(counts)
+  if (!total) stop("No parameters to plot for this selection.")
+  positions <- if (is.null(parameters) || is.character(parameters)) seq_len(total) else parameters
+  if (!is.numeric(positions) || !length(positions) || anyNA(positions) ||
+      any(positions < 1 | positions > total | positions != floor(positions)))
+    stop("Choose parameter names or positions from the selected draws.")
+
+  # Locate a panel directly, even when a covariance matrix has millions of pairs.
+  ends <- cumsum(counts)
+  block <- findInterval(positions - 1, ends) + 1L
+  i <- j <- positions - c(0, ends)[block]
+  if (paired) {
+    j <- ceiling((sqrt(8 * i + 1) - 1) / 2)
+    i <- i - j * (j - 1) / 2
+    if (!diagonal) j <- j + 1
+  }
+  column <- if (paired) i + (j - 1) * sizes[block] else i
+  rows <- vapply(blocks, function(axes) lengths(axes)[1L], integer(1))[block]
+  labels <- character(length(block))
+  for (at in split(seq_along(block), block)) {
+    b <- block[at[1L]]
+    axes <- blocks[[b]]
+    text <- .draw_labels(axes, i[at])
+    if (paired)
+      text <- ifelse(i[at] == j[at], text, paste(text, .draw_labels(axes, j[at]), sep = " / "))
     group <- names(blocks)[b]
-    if (length(group) && group != "all") labels <- paste(group, labels, sep = " | ")
-    rows <- length(axes[[1L]])
-    data.frame(block = b, column, label = labels,
-               first = (i - 1L) %/% rows + 1L, second = (j - 1L) %/% rows + 1L,
-               selection = ifelse(selection == "covariance" & i == j, "variance", selection))
-  }))
+    if (length(group) && group != "all") text <- paste(group, text, sep = " | ")
+    labels[at] <- text
+  }
+  data.frame(block, column, label = labels,
+             first = (i - 1) %/% rows + 1, second = (j - 1) %/% rows + 1,
+             selection = ifelse(diagonal & i == j, "variance", selection))
 }
 
-.plot_draws <- function(x, selection, scale, formula, parameters, page, key, panel,
-                        prior = FALSE) {
-  selection <- match.arg(selection, eval(formals(draws)$selection))
-  extract <- function(object) {
-    a <- draws(object, selection, scale, formula)
-    if (is.list(a)) a else list(a)
-  }
-  post <- extract(x)
-  index <- .plot_index(post, selection)
-  if (is.null(index)) stop("No parameters to plot for this selection.")
+.plot_page <- function(axes, selection, parameters, page) {
+  index <- .plot_index(axes, selection, parameters)
   titles <- sub("^fixed:([^:]+?)(#[0-9]+)?:", "\\1 | ", index$label, perl = TRUE)
   titles <- sub("^([^:]+):\\(.* \\|+ (.*)\\) \\| ", "\\2 | \\1 | ", titles)
   if (is.character(parameters)) {
     ids <- match(parameters, index$label)
-    parameters <- ifelse(is.na(ids), match(parameters, titles), ids)
-  }
-  if (!is.null(parameters)) {
-    if (!is.numeric(parameters) || !length(parameters) || !all(parameters %in% seq_len(nrow(index))))
-      stop("Choose parameter names or positions from the selected draws.")
-    index <- index[parameters, , drop = FALSE]
-    titles <- titles[parameters]
+    ids <- ifelse(is.na(ids), match(parameters, titles), ids)
+    if (!length(ids) || anyNA(ids)) stop("Choose parameter names or positions from the selected draws.")
+    index <- index[ids, , drop = FALSE]
+    titles <- titles[ids]
   }
   pages <- ceiling(nrow(index) / 6)
   if (!is.numeric(page) || length(page) != 1L || !page %in% seq_len(pages))
     stop("Choose a page from 1 to ", pages, ".")
   rows <- seq.int(6 * (page - 1) + 1, min(6 * page, nrow(index)))
+  index <- index[rows, , drop = FALSE]
+  columns <- lapply(seq_along(axes), function(b) index$column[index$block == b])
+  index$column <- stats::ave(index$column, index$block, FUN = seq_along)
+  list(columns = columns, index = index, titles = titles, rows = rows, pages = pages)
+}
+
+.plot_draws <- function(x, selection, scale, formula, parameters, page, key, panel,
+                        prior = FALSE) {
+  selection <- match.arg(selection, eval(formals(draws)$selection))
+  scale <- match.arg(scale, eval(formals(draws)$scale))
+  view <- NULL
+  select <- function(axes) {
+    if (is.null(view)) view <<- .plot_page(axes, selection, parameters, page)
+    view$columns
+  }
+  extract <- function(object) .extract_draws(object, selection, scale, formula, select = select)
+  post <- extract(x)
+  index <- view$index
+  titles <- view$titles[view$rows]
+  rows <- seq_len(nrow(index))
   overlay <- !identical(prior, FALSE)
   if (isTRUE(prior))
     prior <- sample_prior(x, effects = selection %in% c("random", "combined"))
   if (overlay) before <- extract(prior)
   values <- function(blocks, k) {
     a <- blocks[[index$block[k]]]
-    shape <- dim(a)[1:2]
-    n <- prod(shape)
-    matrix(a[(index$column[k] - 1) * n + seq_len(n)], shape[1L], shape[2L])
+    matrix(a[, , index$column[k]], dim(a)[1L], dim(a)[2L])
   }
 
   cols <- if (length(rows) > 2L) 2L else 1L
@@ -126,11 +144,11 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
     graphics::title(main = titles[k], col.main = "#203B46",
                     cex.main = min(1, graphics::par("pin")[1L] / width))
   }
-  if (pages > 1L) graphics::mtext(paste(page, "/", pages), outer = TRUE, adj = 0.97, col = "#405363")
+  if (view$pages > 1L) graphics::mtext(paste(page, "/", view$pages), outer = TRUE, adj = 0.97, col = "#405363")
   graphics::legend(x = graphics::grconvertX(0.5, "ndc"), y = graphics::grconvertY(0.975, "ndc"),
                    xjust = 0.5, yjust = 0.5, legend = names(key), col = key, lwd = 2,
                    lty = if (overlay) c(1, 2) else 1, horiz = TRUE, bty = "n", xpd = NA)
-  invisible(titles)
+  invisible(view$titles)
 }
 
 .density_bounds <- function(info, scale, graph) {

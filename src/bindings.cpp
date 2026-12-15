@@ -42,6 +42,7 @@ List matrices(const std::vector<Mat> &values) {
 std::vector<Mat> read_matrices(SEXP value) {
     List x(value);
     std::vector<Mat> out;
+    out.reserve(x.size());
     for (SEXP m : x)
         out.push_back(matrix(m));
     return out;
@@ -295,11 +296,13 @@ List model_list(const Model &m) {
                         _["fixed"] = fixed, _["random"] = random, _["associations"] = associations,
                         _["shifts"] = shifts, _["target_id"] = m.target_id);
 }
-Model model_value(const List &x) {
+Model model_value(const List &x, ModelUse use) {
+    const bool sampling = use == ModelUse::Sampling;
+    const bool designs = sampling || use == ModelUse::Reporting;
     Model m;
     m.response_names = as<std::vector<std::string>>(x["response_names"]);
     m.target_id = option<std::string>(x, "target_id", "");
-    for (SEXP item : List(x["factors"])) {
+    if (designs) for (SEXP item : List(x["factors"])) {
         List f(item);
         auto columns = option<std::vector<int>>(f, "columns", {});
         for (int& column : columns) --column;
@@ -313,9 +316,11 @@ Model model_value(const List &x) {
         b.name = as<std::string>(x["name"]);
         b.parameter = option<std::string>(x, "parameter", "");
         b.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
-        b.design = read_matrices(x["design"]);
-        b.prior_mean = vector(x["prior_mean"]);
-        b.prior_covariance = matrix(x["prior_covariance"]);
+        if (designs) b.design = read_matrices(x["design"]);
+        if (sampling || use == ModelUse::Prior) {
+            b.prior_mean = vector(x["prior_mean"]);
+            b.prior_covariance = matrix(x["prior_covariance"]);
+        }
         m.fixed.push_back(std::move(b));
     }
     for (SEXP item : List(x["random"])) {
@@ -326,8 +331,8 @@ Model model_value(const List &x) {
         t.coefficient_names = as<std::vector<std::string>>(x["coefficient_names"]);
         t.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
         t.level_names = as<std::vector<std::string>>(x["level_names"]);
-        t.design = read_matrices(x["design"]);
-        if (x.containsElementNamed("observed")) {
+        if (designs) t.design = read_matrices(x["design"]);
+        if (sampling && x.containsElementNamed("observed")) {
             t.observed = matrix(x["observed"]);
             t.observed_fixed = as<int>(x["observed_fixed"]) - 1;
         }
@@ -344,36 +349,39 @@ Model model_value(const List &x) {
             if (t.covariance.scale.size() == 1)
                 t.covariance.scale = Vec::Constant(t.dimension(), t.covariance.scale[0]);
         }
-        IntegerVector levels(x["membership"]);
-        t.membership.resize(levels.size());
-        for (int i = 0; i < levels.size(); ++i)
-            t.membership[i] = levels[i] == NA_INTEGER ? -1 : levels[i] - 1;
+        if (designs) {
+            IntegerVector levels(x["membership"]);
+            t.membership.resize(levels.size());
+            for (int i = 0; i < levels.size(); ++i)
+                t.membership[i] = levels[i] == NA_INTEGER ? -1 : levels[i] - 1;
+        }
         m.terms.push_back(std::move(t));
     }
-    if (x.containsElementNamed("associations"))
+    if (sampling && x.containsElementNamed("associations"))
         for (SEXP item : List(x["associations"])) {
             List a(item);
             m.associations.push_back({as<std::string>(a["name"]), as<int>(a["fixed"]) - 1,
                                       as<int>(a["term"]) - 1, read_matrices(a["maps"])});
         }
-    if (x.containsElementNamed("shifts"))
+    if (sampling && x.containsElementNamed("shifts"))
         for (SEXP item : List(x["shifts"])) {
             List s(item);
             m.shifts.push_back({as<std::string>(s["name"]), as<int>(s["positive"]) - 1,
                                 as<int>(s["negative"]) - 1, vector(s["positive_direction"]),
                                 vector(s["negative_direction"])});
         }
-    if (x.containsElementNamed("design_data") && !Rf_isNull(x["design_data"]))
+    if (designs && x.containsElementNamed("design_data") && !Rf_isNull(x["design_data"]))
         m.design_data = data_frame(x["design_data"]);
-    if (x.containsElementNamed("linear_offset")) m.linear_offset = matrix(x["linear_offset"]);
+    if (designs && x.containsElementNamed("linear_offset")) m.linear_offset = matrix(x["linear_offset"]);
     m.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
-    if (x.containsElementNamed("parameter_links"))
+    if (designs && x.containsElementNamed("parameter_links"))
         for (SEXP item : List(x["parameter_links"])) {
             List link(item);
             m.parameter_links.push_back({Link(as<int>(link["link"])),
                 as<double>(link["offset"]), as<double>(link["multiplier"])});
         }
-    m.compile();
+    if (sampling) m.compile();
+    else m.prepare_draws(use == ModelUse::Prior);
     return m;
 }
 List cost_list(const Cost &c) {

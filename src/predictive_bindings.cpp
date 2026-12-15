@@ -5,7 +5,7 @@
 Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covariance,
                                    Rcpp::Nullable<Rcpp::NumericVector> effects,
                                    Rcpp::IntegerVector selected, double seed) {
-    auto model = byom_r::model_value(graph);
+    auto model = byom_r::model_value(graph, byom_r::ModelUse::Coefficients);
     Rcpp::IntegerVector shape = covariance.attr("dim");
     if (shape.size() != 3 || shape[0] < 1 || shape[1] < 1 ||
         shape[2] != model.covariance_dimension)

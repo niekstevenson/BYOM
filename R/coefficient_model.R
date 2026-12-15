@@ -68,7 +68,8 @@ coefficient_draws <- function(x, regenerate = NULL, seed = 20260812) {
   if (!inherits(x, c("byom_fit", "byom_prior")) ||
       is.null(x$reporting_graph))
     stop("x must contain draws from coefficient_model()")
-  cpp_coefficient_draws(x$model, .regenerated_draws(x, regenerate, seed))
+  cpp_draws(x$model, .regenerated_draws(x, regenerate, seed), "combined", "coefficient",
+            NULL, grouped = TRUE)[[1L]]
 }
 
 #' Compose linear parameter designs before native transforms
