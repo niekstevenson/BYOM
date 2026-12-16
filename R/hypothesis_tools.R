@@ -1,5 +1,5 @@
-.hypothesis_means <- function(x, scale, formula) {
-  a <- draws(x, "mean", scale, formula)
+.hypothesis_means <- function(x, scale, formula, selection) {
+  a <- draws(x, selection, scale, formula)
   if (is.list(a)) a <- a$all
   shape <- dim(a)
   columns <- .draw_labels(dimnames(a)[-(1:2)])
@@ -8,8 +8,20 @@
   a
 }
 
+.check_natural_null <- function(link, H0, order = 0L) {
+  point <- (H0 - link$offset) / link$multiplier
+  bounded <- link$link %in% 2:3
+  outside <- if (order > 0L) {
+    bounded && abs(H0) >= abs(link$multiplier) * 2^(order - 1L)
+  } else {
+    (link$link == 1L && point <= 0) || (bounded && (point <= 0 || point >= 1))
+  }
+  if (link$multiplier == 0 || outside)
+    stop("H0 must be inside the range of the transformed quantity")
+}
+
 .hypothesis_mean_design <- function(x, scale, formula) {
-  if (scale == "natural") return(NULL)
+  if (scale == "natural" || (scale == "linear" && !is.null(x$mapping))) return(NULL)
   coefficients <- dimnames(x$draws$fixed)[[3L]]
   d <- dim(x$draws$fixed)[3L]
   if (scale == "coefficient") {

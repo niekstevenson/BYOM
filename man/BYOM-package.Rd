@@ -14,7 +14,10 @@ model parameter specifies its predictors and which effects vary across
 participants, items or other grouping factors. Use \code{\link{sample_prior}}
 to see what your priors imply. To fit the model, supply a likelihood and
 call \code{\link{sample_mcmc}}. Use \code{\link{draws}} to explore the
-results on the coefficient, linear or natural scale.
+results on the coefficient, linear or natural scale. With a simulator,
+\code{\link[=predict.byom_fit]{predict()}} generates new observations.
+Use \code{\link{recovery}} to see how well the design recovers known
+values and \code{\link{sbc}} to check calibration under the model's prior.
 }
 \section{Glossary}{
 Consider \code{drift ~ condition + (1 + condition | participant) + (1 | item)}.
@@ -47,6 +50,10 @@ row gives the fixed contribution to drift on the linear scale.
   \item Condition 1 gives 1 × 2.0 + 1 × 0.5 = 2.5.
 }
 }
+\item{Intercept and average}{With this coding and an identity link,
+the intercept is the value in condition 0 (2.0). The average gives both
+conditions equal weight (2.25). See \code{\link{prior}} for how to set
+a prior on either quantity.}
 \item{Grouping factor and level}{A grouping factor identifies which
 observations share random effects. \code{participant} is a grouping factor.
 Participant 12 is one level of that factor.}
@@ -68,6 +75,8 @@ For example, exponentiating a log rate gives a rate.}
 \item{Likelihood}{A function that tells you how well different parameter
 values account for the observed data under your model. A likelihood provider
 is the compiled code that evaluates this function for BYOM.}
+\item{Simulator}{A function that generates observations for given parameter
+values. For example, it can generate a choice and response time for each trial.}
 \item{Observation and likelihood factor}{An observation is one recorded
 unit of data, such as a trial. A likelihood factor is a contribution that
 BYOM can evaluate separately. It may cover one trial or an entire sequence.}
@@ -92,12 +101,13 @@ across levels. Correlation standardizes covariance to a scale from -1 to 1.}
 }
 \seealso{
 \code{\link{byom_model}} for model formulas,
+\code{\link{prior_template}} and \code{\link{prior}} for specifying priors,
 \code{\link{sample_mcmc}} for fitting and diagnostics,
 \code{\link{plot_chains}} and \code{\link{plot_posterior}} for plots,
 \code{\link{coefficient_model}} for likelihoods that take coefficients,
 \code{\link{draws}} for the selection and scale table,
-\code{\link{hypothesis}} for tests of population means and
-\code{\link{assess}} for model comparison.
+\code{\link{hypothesis}} for tests of effects, population means and variation across levels,
+and \code{\link{assess}} for model comparison.
 }
 \examples{
 \dontrun{
@@ -114,16 +124,21 @@ y <- 0.4 * dat$condition +
   rnorm(8, sd = 0.6)[dat$participant] +
   rnorm(6, sd = 0.3)[dat$item] + rnorm(nrow(dat), sd = 0.5)
 lik <- normal_likelihood(y, sd = 0.5)
+sim <- normal_simulator(sd = 0.5)
 
 model <- byom_model(
   location ~ condition + (1 | participant) + (1 | item),
-  dat, likelihood = lik, fixed_prior_scale = 2,
+  dat, likelihood = lik, simulator = sim, fixed_prior_scale = 2,
   covariance = huang_wand(scale = 0.5), target_id = "crossed-condition"
 )
 fit <- sample_mcmc(model, iterations = 1000, cores = 4,
                    max_iterations = 5000)
 fit$stopping
 diagnostics(fit)$fixed
+
+# Simulate scores for new participants seeing the same items.
+scores <- predict(fit, n_post = 10, regenerate = "participant", seed = 42)
+head(scores)
 
 # Subtract the two population means within each posterior draw.
 mu <- draws(fit, "mean", formula = ~ condition)$all
@@ -133,7 +148,7 @@ quantile(difference, c(0.025, 0.5, 0.975))
 # Compare the two-condition model with a common mean for both conditions.
 reduced <- byom_model(
   location ~ 1 + (1 | participant) + (1 | item),
-  dat, likelihood = lik, fixed_prior_scale = 2,
+  dat, likelihood = lik, simulator = sim, fixed_prior_scale = 2,
   covariance = huang_wand(scale = 0.5)
 )
 fit_b <- sample_mcmc(reduced, iterations = 1000, cores = 4,
@@ -149,14 +164,8 @@ location <- function(m) draws(m, "mean", "natural", ~ 1)$all
 mix <- model_average(cmp, quantity = list(full = location, reduced = location))
 quantile(draws(mix), c(0.025, 0.5, 0.975))
 
-# Simulate new scores for the same participants and items.
-simulate_y <- function(model, n_post, ...) {
-  mu <- draws(model)
-  mu <- matrix(mu, nrow = prod(dim(mu)[1:2]))
-  i <- sample.int(nrow(mu), n_post, replace = TRUE)
-  lapply(i, function(j) rnorm(ncol(mu), mu[j, ], 0.5))
-}
-replicates <- predict(avg, n_post = 10, fun = simulate_y)
-print(length(replicates))
+# Each replicated dataset comes from one model and one joint draw.
+replicates <- predict(avg, n_post = 10, seed = 42)
+head(replicates)
 }
 }

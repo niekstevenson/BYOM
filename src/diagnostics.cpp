@@ -141,45 +141,52 @@ void sampling_diagnostics(const std::vector<Mat>& trace, int cores, Vec* rhats, 
   });
 }
 
+void covariance_diagnostics(const Model& model, const std::vector<Mat>& coordinates, int cores,
+                            Vec* rhats, Vec* bulk) {
+  const int n = coordinates.size(), chains = coordinates.front().rows();
+  if (rhats) rhats->resize(model.covariance_dimension);
+  if (bulk) bulk->resize(model.covariance_dimension);
+  for (const auto& term : model.terms) {
+    const int start = term.covariance_offset, width = term.covariance_dimension();
+    std::vector<Mat> trace(n, Mat(chains, width));
+    parallel_for(cores, n, [&](int t) {
+      const auto block = coordinates[t].middleCols(start, width);
+      // Custom matrices can have fixed entries. Monitor their free coordinates.
+      if (term.covariance.custom()) {
+        trace[t] = block;
+        return;
+      }
+      for (int c = 0; c < chains; ++c) {
+        const Mat L = term.covariance.factor(block.row(c).transpose());
+        const Mat sigma = L * L.transpose();
+        int k = 0;
+        for (int i = 0; i < term.dimension(); ++i)
+          for (int j = 0; j <= i; ++j) trace[t](c, k++) = sigma(i, j);
+      }
+    });
+    Vec r, e;
+    sampling_diagnostics(trace, cores, rhats ? &r : nullptr, bulk ? &e : nullptr);
+    if (rhats) rhats->segment(start, width) = r;
+    if (bulk) bulk->segment(start, width) = e;
+  }
+}
+
 SamplingCheck check_sampling(const Model& model, const Draws& draws, const SamplerOptions& options) {
   SamplingCheck check;
-  const int n = draws.fixed.size();
-  if (n < 6) return check;
-
-  auto review = [&](const std::vector<Mat>& trace) {
-    const int width = trace.front().cols();
-    if (!width) return;
-    Vec rhats, sizes;
-    sampling_diagnostics(trace, options.cores, options.rhat ? &rhats : nullptr, options.ess ? &sizes : nullptr);
-    if (options.rhat) check.max_rhat = std::fmax(check.max_rhat, rhats.maxCoeff());
-    if (options.ess) check.min_bulk_ess = std::fmin(check.min_bulk_ess, sizes.minCoeff());
+  if (draws.fixed.size() < 6) return check;
+  Vec rhat, ess;
+  auto review = [&](const auto& trace, bool covariance = false) {
+    if (!trace.front().cols()) return;
+    Vec* r = options.rhat ? &rhat : nullptr;
+    Vec* e = options.ess ? &ess : nullptr;
+    if (covariance) covariance_diagnostics(model, trace, options.cores, r, e);
+    else sampling_diagnostics(trace, options.cores, r, e);
+    if (r) check.max_rhat = std::fmax(check.max_rhat, rhat.maxCoeff());
+    if (e) check.min_bulk_ess = std::fmin(check.min_bulk_ess, ess.minCoeff());
   };
   review(draws.fixed);
   review(draws.effects);
-  // Structured covariances can have fixed entries. Monitor their free parameters.
-  for (const auto& term : model.terms) {
-    if (term.covariance.custom()) {
-      std::vector<Mat> parameters;
-      parameters.reserve(n);
-      for (const auto& row : draws.covariance)
-        parameters.push_back(row.middleCols(term.covariance_offset, term.covariance_dimension()));
-      review(parameters);
-      continue;
-    }
-    const int d = term.dimension(), width = term.covariance_entries();
-    std::vector<Mat> covariance(n, Mat(options.chains, width));
-    parallel_for(options.cores, n, [&](int t) {
-      for (int c = 0; c < options.chains; ++c) {
-        const Mat L = term.covariance.factor(draws.covariance[t].row(c)
-            .segment(term.covariance_offset, term.covariance_dimension()).transpose());
-        const Mat sigma = L * L.transpose();
-        int k = 0;
-        for (int i = 0; i < d; ++i)
-          for (int j = 0; j <= i; ++j) covariance[t](c, k++) = sigma(i, j);
-      }
-    });
-    review(covariance);
-  }
+  review(draws.covariance_coordinates, true);
   check.met = (!options.rhat || check.max_rhat < *options.rhat) &&
               (!options.ess || check.min_bulk_ess >= *options.ess);
   return check;

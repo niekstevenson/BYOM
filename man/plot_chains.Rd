@@ -10,14 +10,17 @@ Use \code{\link{diagnostics}} to check Rhat and effective sample size.
 }
 \usage{
 plot_chains(x, ...)
-\method{plot_chains}{byom_fit}(x, selection = "mean", scale = "coefficient",
+\method{plot_chains}{byom_fit}(x, selection = "fixed", scale = NULL,
   formula = NULL, parameters = NULL, page = 1L, ...)
 }
 \arguments{
 \item{x}{A fitted model from \code{\link{sample_mcmc}}.}
-\item{selection, scale, formula}{Choose a quantity, scale and optional
-averaging formula as in \code{\link{draws}}. The default shows the
-population coefficients.}
+\item{selection}{The default, \code{"fixed"}, sets random deviations to
+zero. See \code{\link{draws}} for other quantities.}
+\item{scale}{The default is \code{"coefficient"} without a formula and
+\code{"linear"} with a formula. Use \code{"natural"} for transformed values.}
+\item{formula}{Optional averaging formula. For example, \code{~ condition}
+shows one value per condition for each draw.}
 \item{parameters}{Panel names or positions to display, in the requested order.
 For a formula model with an intercept and a condition effect, use
 \code{parameters = 2} to inspect the condition effect alone.}
@@ -43,6 +46,7 @@ for all pages. Use these names in \code{parameters} to select panels.}
 # Use the fit from the worked example in ?BYOM.
 plot_chains(fit)
 plot_chains(fit, parameters = 2)
+plot_chains(fit, formula = ~ condition)
 plot_chains(fit, "variance", "natural", ~ condition | participant)
 }
 }

@@ -69,7 +69,6 @@ private:
     std::vector<Cost> factors_;
     std::vector<int> touched_;
     int cores_ = 1, worker_offset_ = -1;
-    const Mat& likelihood_rows(int factor, const Mat& rows, Mat& input) const;
     void charge(int factor, const Cost& used, Account);
 };
 }

@@ -18,17 +18,21 @@ byom_model(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
   fixed_prior_scale = 10, huang_wand_df = 2, huang_wand_scale = 1,
   observation_count = 1L, target_id = "", contrasts = list(),
   links = character(), offset = 0, multiplier = 1, covariance = NULL,
-  observed = NULL)
+  observed = NULL, simulator = NULL)
 byom_graph(response_names, factors, fixed = list(), random = list(),
   likelihoods = list(), target_id = "", associations = list(), shifts = list(),
   data = NULL, grouping = character(), links = character(),
-  offset = 0, multiplier = 1, covariance = NULL, observed = NULL)
+  offset = 0, multiplier = 1, covariance = NULL, observed = NULL,
+  simulator = NULL, formulas = NULL)
 design_matrix(formula, data, contrasts = list())
 }
 \arguments{
 \item{formulas, formula}{Supply a formula or string to
 \code{design_matrix()}. For \code{byom_model()}, supply one formula
-or a list of formulas, one per model parameter.}
+or a list of formulas, one per model parameter. For \code{byom_graph()},
+optionally describe the fixed effects of each parameter, for example
+\code{list(drift ~ condition, threshold ~ 1)}. Specify random effects
+in \code{random} and grouping columns in \code{grouping}.}
 \item{data}{A data frame with one row per likelihood factor, often
 one trial. For \code{byom_graph()}, supply the corresponding predictor
 and grouping columns to use formulas in \code{\link{draws}}.}
@@ -44,6 +48,9 @@ or a named subset.}
 \item{likelihood, likelihoods}{A compiled likelihood for \code{byom_model()}
 or a list of likelihoods for \code{byom_graph()}. For prior draws you
 can omit the likelihood. For fitting, supply one for every factor.}
+\item{simulator}{Optional compiled simulator for \code{\link[=predict.byom_fit]{predict()}}.
+For a graph with several providers, supply a list in the same order as
+\code{likelihoods}.}
 \item{associations, shifts}{Optional definitions of joint changes that
 preserve the linear predictors in an explicit graph. Associations specify
 a name, fixed and random term indices and coefficient maps. Shifts specify
@@ -104,6 +111,16 @@ Use \code{\link{coefficient_model}} when the likelihood takes the
 combined coefficients of one participant and uses them across trials.
 Use \code{byom_graph()} to supply design matrices directly, for example
 to estimate a covariance between random effects for two model parameters.
+
+With explicit matrices, \code{formulas} tells \code{\link{prior_template}}
+which comparisons to offer for each parameter. BYOM keeps the predictors
+named in the formulas and the grouping columns for reporting. A trial ID
+outside the formulas therefore has no effect on condition averages.
+The matrices supply the numerical weights and coding.
+
+If you omit \code{formulas}, supply only predictors and grouping columns
+in \code{data}. All non-grouping columns then define conditions.
+The prior template uses averages and direct coefficients.
 }
 \section{Writing a formula}{
 \describe{
@@ -127,8 +144,15 @@ fixed-effects formula or to create a matrix for \code{\link{coefficient_model}}.
 It uses R's \code{stats::model.frame} and \code{stats::model.matrix} and
 accepts transformations in the formula. Supply complete, finite predictor
 values. A name on the left identifies the model parameter.
+
+Both \code{design_matrix()} and \code{byom_model()} order text labels by
+first appearance. To choose a different order, supply a
+factor with the desired levels. Logical predictors use \code{FALSE} first,
+then \code{TRUE}.
 }
 \section{Priors and transformations}{
+Use \code{\link{prior_template}(model)} to see the available effects.
+Use \code{\link{prior}} to set priors in familiar units before fitting.
 The prior describes the coefficients on the linear scale. The likelihood
 can transform the linear predictor, for example by exponentiating a log
 rate. Specify the same transformation in \code{links} so that
@@ -152,6 +176,7 @@ print(m)
 
 # Specify the design directly for two parameters.
 graph <- byom_graph(c("a", "b"),
+  formulas = list(a ~ 1, b ~ 1),
   factors = list(list(name = "joint", evaluator = 1L,
     data_index = 1L, observation_count = 1L)),
   fixed = list(list(name = "mean",

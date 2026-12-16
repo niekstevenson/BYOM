@@ -14,6 +14,13 @@ struct Factor {
     int data_index = 0;
     int observations = 1;
     std::vector<int> columns; // Native callback inputs; empty means all predictor channels.
+
+    const Mat& inputs(const Mat& rows, Mat& selected) const {
+        if (columns.empty()) return rows;
+        selected.resize(rows.rows(), columns.size());
+        for (int j = 0; j < int(columns.size()); ++j) selected.col(j) = rows.col(columns[j]);
+        return selected;
+    }
 };
 
 struct FixedBlock {
@@ -95,6 +102,18 @@ struct Model {
     // Validate the target and certify structural moves.
     void compile();
     std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;
+};
+
+// Project a batch of joint draws onto one provider's inputs. Packed rows
+// contain fixed coefficients followed by random effects.
+struct FactorDesigns {
+    struct Design { int offset; const Mat* matrix; };
+    struct Scratch { Mat predictors, selected; };
+    const Model& model;
+    std::vector<std::vector<Design>> designs;
+
+    explicit FactorDesigns(const Model& model);
+    const Mat& inputs(int factor, const Eigen::Ref<const Mat>& draws, Scratch& scratch) const;
 };
 
 // An empty result means no exact identity could be certified. Least squares

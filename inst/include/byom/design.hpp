@@ -24,6 +24,9 @@ GroupingIndex grouping_index(const DataFrame&, const std::vector<std::string>& v
 // Supported grammar: additive terms, :, *, 0/-1; random terms in formulas
 // additionally use (design | group), ||, grouping :, and / nesting.
 DesignSpec parse_design(const std::string &expression);
+// Read fixed terms for an existing matrix without constructing a second design.
+std::pair<std::string, std::vector<std::string>>
+reporting_terms(const std::string &key, const std::string &formula);
 DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
                           const std::vector<bool> &active = {});
 DesignMatrix build_design(const std::string &expression, const DataFrame &data);
@@ -40,6 +43,7 @@ struct FormulaOptions {
 // Empty mapping keys require an explicit response on the formula LHS.
 Model compile_formula(const std::vector<std::pair<std::string, std::string>> &formulas,
                       const DataFrame &data, std::vector<Factor> factors,
-                      const FormulaOptions &options = {});
+                      const FormulaOptions &options = {},
+                      std::vector<std::vector<std::string>> *fixed_terms = nullptr);
 
 } // namespace byom

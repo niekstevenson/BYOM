@@ -56,7 +56,7 @@ struct Target {
     Mat root;
     Target(Scorer& scorer, const Site& b, const std::vector<Mat>& predictors, const TransportState& state,
            int chain)
-        : sc(scorer), site(b), eta(predictors), c(chain), a(b.context(state.effects, state.covariance, c)),
+        : sc(scorer), site(b), eta(predictors), c(chain), a(b.context(state.effects, state.covariance_coordinates, c)),
           root(cholesky(precision(cholesky(a.precision)))) {}
     Vec likelihood(const Mat& z, const char* kernel) const {
         Mat delta = z * root.transpose();
@@ -357,12 +357,12 @@ void train(Scorer& sc, const MapTraining& bank, const Peak& peak, ModeMove& move
     if (t.covariance.custom()) {
         // A structured prior has no per-coefficient scale. Pool the training chains.
         V = Mat::Zero(t.dimension(), t.dimension());
-        for (int c = 0; c < s.covariance.rows(); ++c) {
-            const Mat L = t.covariance.factor(s.covariance.row(c).segment(
+        for (int c = 0; c < s.covariance_coordinates.rows(); ++c) {
+            const Mat L = t.covariance.factor(s.covariance_coordinates.row(c).segment(
                 t.covariance_offset, t.covariance_dimension()).transpose());
             V.noalias() += L * L.transpose();
         }
-        V /= s.covariance.rows();
+        V /= s.covariance_coordinates.rows();
     } else V = t.covariance.scale.array().square().matrix().asDiagonal();
     Vec center = Vec::Zero(t.dimension());
     for (const auto& a : m.associations)
@@ -486,7 +486,7 @@ void move_modes(Scorer& sc, State& state, std::vector<RNG>& rngs, std::vector<Mo
         Mat delta(C, b.block.dimension());
         Vec ratio(C);
         for (int c = 0; c < C; ++c) {
-            auto a = b.context(state.effects, state.covariance, c);
+            auto a = b.context(state.effects, state.covariance_coordinates, c);
             auto proposal = Mixture(a, move.modes).propose(a.x, rngs[c]);
             delta.row(c) = proposal.value - a.x;
             ratio[c] = proposal.log_correction + a.prior(proposal.value) - a.prior(a.x);

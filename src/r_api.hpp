@@ -10,6 +10,21 @@ inline uint64_t checked_seed(double seed) {
     return uint64_t(seed);
 }
 
+struct DrawArray {
+    Rcpp::NumericVector values;
+    int chains, iterations;
+    DrawArray(SEXP x, int expected) : values(x) {
+        Rcpp::IntegerVector dim = values.attr("dim");
+        if (dim.size() != 3 || dim[0] < 1 || dim[1] < 1 || dim[2] != expected)
+            Rcpp::stop("draw arrays must have chain, iteration and model-coordinate dimensions");
+        chains = dim[0]; iterations = dim[1];
+    }
+    void read(R_xlen_t i, byom::Vec& row) const {
+        const R_xlen_t stride = R_xlen_t(chains) * iterations;
+        for (int j = 0; j < row.size(); ++j) row[j] = values[i + stride * j];
+    }
+};
+
 byom::Mat matrix(SEXP);
 byom::Vec vector(SEXP);
 byom::DataFrame data_frame(SEXP);
@@ -19,7 +34,7 @@ enum class ModelUse { Sampling, Reporting, Coefficients, Prior };
 byom::Model model_value(const Rcpp::List&, ModelUse use = ModelUse::Sampling);
 std::vector<std::string> fixed_names(const byom::Model&);
 std::vector<std::string> effect_names(const byom::Model&);
-std::vector<std::string> covariance_names(const byom::Model&);
+std::vector<std::string> covariance_names(const byom::Model&, bool coordinates);
 std::vector<byom::Likelihood> likelihood_values(const byom::Model&, const Rcpp::List&);
 Rcpp::List cost_list(const byom::Cost&);
 }

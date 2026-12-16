@@ -5,20 +5,6 @@
 using namespace Rcpp;
 using namespace byom_r;
 namespace {
-struct DrawArray {
-    NumericVector values;
-    int chains, iterations;
-    DrawArray(SEXP x, int expected) : values(x) {
-        IntegerVector dim = values.attr("dim");
-        if (dim.size() != 3 || dim[0] < 1 || dim[1] < 1 || dim[2] != expected)
-            stop("draw arrays must have chain, iteration and model-coordinate dimensions");
-        chains = dim[0]; iterations = dim[1];
-    }
-    void read(R_xlen_t i, byom::Vec& row) const {
-        const R_xlen_t stride = R_xlen_t(chains) * iterations;
-        for (int j = 0; j < row.size(); ++j) row[j] = values[i + stride * j];
-    }
-};
 NumericVector prior_array(const byom::Mat& x, const std::vector<std::string>& names) {
     NumericVector out(x.size());
     std::copy_n(x.data(), x.size(), out.begin());
@@ -35,11 +21,22 @@ Rcpp::List cpp_prior(Rcpp::List graph, int iterations, double seed, bool effects
     auto state = byom::sample_prior(model, iterations, random_seed, effects);
     return List::create(_["fixed"] = prior_array(state.fixed, fixed_names(model)),
                         _["effects"] = prior_array(state.effects, effects ? effect_names(model) : std::vector<std::string>{}),
-                        _["covariance"] = prior_array(state.covariance, covariance_names(model)));
+                        _["covariance_coordinates"] = prior_array(state.covariance_coordinates, covariance_names(model, true)));
 }
 
 // [[Rcpp::export]]
-Rcpp::List cpp_covariance_draws(Rcpp::List graph, SEXP coordinates) {
+Rcpp::NumericVector cpp_pack_covariance(Rcpp::NumericMatrix covariance) {
+    byom::Mat sigma = byom_r::matrix(covariance);
+    if (sigma.rows() != sigma.cols() || !sigma.allFinite() || !sigma.isApprox(sigma.transpose()))
+        stop("Supply a finite symmetric covariance matrix");
+    Eigen::LLT<byom::Mat> llt(sigma);
+    if (llt.info() != Eigen::Success) stop("The generating covariance must be positive definite");
+    const auto packed = byom::pack_covariance(llt.matrixL());
+    return NumericVector(packed.data(), packed.data() + packed.size());
+}
+
+// [[Rcpp::export]]
+Rcpp::List cpp_covariance_parameters(Rcpp::List graph, SEXP coordinates) {
     const auto model = model_value(graph, ModelUse::Coefficients);
     DrawArray draws(coordinates, model.covariance_dimension);
     const R_xlen_t n = R_xlen_t(draws.chains) * draws.iterations;
@@ -289,7 +286,7 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     const R_xlen_t stride = R_xlen_t(C) * N;
     std::optional<DrawArray> other;
     if (by_level || query->needs_covariance()) {
-        other.emplace(draws[by_level ? "effects" : "covariance"],
+        other.emplace(draws[by_level ? "effects" : "covariance_coordinates"],
                       by_level ? input.effect_dimension : input.covariance_dimension);
         if (other->chains != C || other->iterations != N)
             stop("joint draw arrays have different chain or iteration counts");

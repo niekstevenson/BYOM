@@ -21,7 +21,7 @@ Rcpp::List cpp_bridge(Rcpp::List graph, Rcpp::List providers, Rcpp::List draws,
         stop("bridge sampling requires complete posterior arrays and at least eight draws per chain");
     const int chains = dim[0], iterations = dim[1], n = chains * iterations;
     byom::Mat packed(n, model.fixed_dimension + model.effect_dimension + model.covariance_dimension);
-    const char* fields[] = {"fixed", "effects", "covariance"};
+    const char* fields[] = {"fixed", "effects", "covariance_coordinates"};
     const int widths[] = {model.fixed_dimension, model.effect_dimension, model.covariance_dimension};
     int offset = 0;
     for (int k = 0; k < 3; ++k) {

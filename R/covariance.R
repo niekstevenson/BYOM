@@ -78,6 +78,18 @@ half_t <- function(df, scale = 1, dim = NULL) {
   cpp_compile_graph(graph, list(observed = values, mean = mean, scale = scale))
 }
 
+# An exact term name takes precedence over its grouping factor.
+.covariance_blocks <- function(terms, keys) {
+  blocks <- vapply(terms, `[[`, "", "name")
+  groups <- vapply(terms, function(t) paste(t$grouping_variables, collapse = ":"), "")
+  index <- match(blocks, keys, nomatch = 0L)
+  missing <- index == 0L
+  index[missing] <- match(groups[missing], keys, nomatch = 0L)
+  unused <- setdiff(seq_along(keys), index)
+  if (length(unused)) stop("Unused covariance for ", paste(keys[unused], collapse = ", "))
+  index
+}
+
 .set_covariance <- function(model, covariance) {
   if (is.null(covariance)) return(model)
   terms <- model$graph$random
@@ -89,13 +101,7 @@ half_t <- function(df, scale = 1, dim = NULL) {
     if (!is.list(covariance) || !length(keys) || anyNA(keys) || any(!nzchar(keys)) ||
         anyDuplicated(keys) || !all(vapply(covariance, inherits, logical(1), "byom_covariance")))
       stop("supply a covariance prior or a named list of priors")
-    blocks <- vapply(terms, `[[`, "", "name")
-    groups <- vapply(terms, function(t) paste(t$grouping_variables, collapse = ":"), "")
-    index <- match(blocks, keys, nomatch = 0L)
-    by_group <- match(groups, keys, nomatch = 0L)
-    index[index == 0L] <- by_group[index == 0L]
-    unused <- setdiff(seq_along(keys), index)
-    if (length(unused)) stop("unused covariance prior for ", paste(keys[unused], collapse = ", "))
+    index <- .covariance_blocks(terms, keys)
     priors <- lapply(index, function(i) if (i) covariance[[i]])
   }
   for (i in seq_along(terms)) {
@@ -242,7 +248,7 @@ covariance_model <- function(parameters, covariance) {
 }
 
 #' @export
-covariance_draws <- function(x) {
+covariance_parameters <- function(x) {
   if (!inherits(x, c("byom_fit", "byom_prior"))) stop("supply a BYOM fit or prior draws")
-  cpp_covariance_draws(x$model, x$draws$covariance)
+  cpp_covariance_parameters(x$model, x$draws$covariance_coordinates)
 }

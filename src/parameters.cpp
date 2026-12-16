@@ -136,10 +136,6 @@ DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scal
     }
     if (selection == DrawSelection::Random && scale == DrawScale::Natural)
         throw std::invalid_argument("random effects require the coefficient or linear scale");
-    if (selection != DrawSelection::Combined && selection != DrawSelection::Fixed &&
-        std::any_of(links_.begin(), links_.end(),
-            [](const auto& link) { return link.link == Link::Logit; }))
-        throw std::invalid_argument("population moments support identity, exp and probit links");
     // Profiles share a compact cache. Cell indices address this cache; rows_
     // retains the original design/membership row for each slot.
     std::vector<int> slots(model.factor_count(), -1);
@@ -231,7 +227,7 @@ const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) 
                 throw std::overflow_error("mapped Gaussian variance overflowed");
         if (contribution || means)
             for (int p = 0; p < P; ++p) {
-                if (!std::isfinite(row.mean[p]) || links[p].link == Link::Logit)
+                if (!std::isfinite(row.mean[p]) || (contribution && links[p].link == Link::Logit))
                     row.moments[p] = signed_value(links[p].apply(row.mean[p]));
                 else row.moments[p] = gaussian_mean(row.mean[p],
                     links[p].link == Link::Identity ? 0 : row.variance[p], links[p]);
@@ -300,7 +296,7 @@ const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) 
             const auto& right = profile.cells[second % Q];
             terms.clear();
             for (int a = 0; a < int(left.rows.size()); ++a)
-                for (int b = 0; b < int(right.rows.size()); ++b) {
+                for (int b = 0; b < (first == second ? a + 1 : int(right.rows.size())); ++b) {
                     int r = left.rows[a], s = right.rows[b];
                     const auto& x = rows[r]; const auto& y = rows[s];
                     double cross = 0;
@@ -317,6 +313,7 @@ const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) 
                                                      y.mean[j], y.variance[j], links[j], cross);
                     if (value.sign == 0) continue;
                     value.log_abs += std::log(left.weights[a]) + std::log(right.weights[b]);
+                    if (first == second && a != b) value.log_abs += std::log(2.);
                     terms.push_back(value);
                 }
             return sum_values(terms);

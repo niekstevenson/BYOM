@@ -10,7 +10,7 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
                               constants = numeric(),
                               links = character(), offset = 0, multiplier = 1,
                               target_id = "", observation_count = NULL, mapping = NULL,
-                              covariance = NULL, observed = NULL) {
+                              covariance = NULL, observed = NULL, simulator = NULL, formulas = NULL) {
   if (!is.null(covariance) && any(c("df", "scale") %in% names(prior)))
     stop("specify the random-effect prior only in covariance")
   if (!is.null(group) && (length(group) != 1L || !is.character(group) || is.na(group) || !nzchar(group)))
@@ -51,15 +51,17 @@ coefficient_model <- function(designs, data, group = NULL, likelihood = NULL,
   providers <- if (length(likelihood_blocks)) lapply(likelihood_blocks, `[[`, "likelihood") else
     if (is.null(likelihood)) list() else list(likelihood)
   invisible(lapply(providers, .check_provider))
-  compiled <- cpp_coefficient_model(parameter_designs(designs), as.data.frame(data), if (is.null(group)) "" else group,
+  reporting <- .reporting_design(formulas, names(designs), data, group)
+  compiled <- cpp_coefficient_model(parameter_designs(designs), reporting$data, if (is.null(group)) "" else group,
                                     matrices(mean_designs), prior, constants,
                                     if (is.null(covariance_blocks)) list() else covariance_blocks,
                                     lapply(likelihood_blocks, `[[`, "coefficients"),
                                     as.integer(observation_count),
                                     list(links = links, offset = offset, multiplier = multiplier,
                                          observed = observed), target_id)
-  model <- structure(c(compiled, list(likelihoods = providers, mapping = mapping)), class = "byom_model")
-  .set_covariance(model, covariance)
+  compiled$fixed_terms <- reporting$terms
+  compiled$mapping <- mapping
+  .byom_model(compiled, providers, covariance, simulator)
 }
 
 #' Combined coefficients by level before applying the observation design

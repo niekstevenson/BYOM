@@ -1,4 +1,6 @@
 library(BYOM)
+# sourceCpp launches R from its build directory.
+if (nzchar(Sys.getenv("R_TESTS"))) Sys.setenv(R_TESTS = normalizePath(Sys.getenv("R_TESTS")))
 Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 d <- data.frame(group = factor(c("b", "a", "b", "a"), levels = c("a", "b")), x = c(-1, 0, 1, 2))
 plan <- design_matrix(~ 1 + group * x, d, contrasts = list(group = matrix(c(-1, 1), 2, 1)))
@@ -86,6 +88,23 @@ again <- bridge_sampling(restored, model = m, cores = 2)
 stopifnot(identical(bridge$logml, again$logml),
           bridge$cost$factor_rows == 3 * 4 * 15 * nrow(cross_data))
 unlink(checkpoint)
+
+# A simulated dataset must replace the original observations in the refit.
+experiment <- byom_model(score ~ 1, d, normal_likelihood(rep(50, nrow(d))),
+                         fixed_prior_scale = 1, simulator = normal_simulator())
+cal <- sbc(experiment, 2, iterations = 32, warmup = 8, adapt = 16, cores = 2, rhat = NULL)
+truth <- sample_prior(experiment, 1, cal$runs$truth_seed[1])
+scores <- predict(truth, seed = cal$runs$simulation_seed[1])$score
+refit <- sample_mcmc(byom_model(score ~ 1, d, normal_likelihood(scores), fixed_prior_scale = 1),
+                     32, warmup = 8, adapt = 16, cores = 2, rhat = NULL, seed = cal$runs$fit_seed[1])
+recovered <- recovery(experiment, truth, iterations = 32, warmup = 8, adapt = 16,
+                      cores = 2, rhat = NULL)
+stopifnot(all(is.na(cal$runs$error)), recovered$estimates$truth == truth$draws$fixed[1],
+          abs(recovered$estimates$estimate - mean(refit$draws$fixed)) < 1e-12,
+          abs(cal$estimates$truth[2] - sum(dnorm(scores, truth$draws$fixed[1], log = TRUE))) < 1e-12,
+          abs(cal$estimates$estimate[2] - mean(apply(refit$draws$log_likelihood, 1:2, sum))) < 1e-12,
+          cal$runs$factor_rows[1] == refit$cost$factor_rows + nrow(d),
+          all(cal$estimates$rank >= 0 & cal$estimates$rank <= cal$estimates$rank_draws))
 
 # Task likelihoods share a covariance, and each receives only its own coefficient.
 task_data <- data.frame(participant = rep(c("p2", "p1", "p3"), 2), condition = rep(1:2, each = 3))

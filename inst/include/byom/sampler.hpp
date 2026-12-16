@@ -15,6 +15,8 @@ struct SamplerOptions {
     std::string checkpoint;
     std::optional<double> rhat = 1.1, ess;
     int max_iterations = std::numeric_limits<int>::max();
+    enum class LogLikelihood { Factors, Total, None };
+    LogLikelihood log_likelihood = LogLikelihood::Factors;
 };
 struct Movement {
     Vec accepted,attempted,squared_jump;
@@ -109,9 +111,9 @@ struct SweepAllocation {
     }
 };
 struct Draws {
-    std::vector<Mat> fixed,effects,covariance,loglik;
+    std::vector<Mat> fixed, effects, covariance_coordinates, loglik;
     std::vector<std::vector<Mat>> predictors;
-    template<class A> void serialize(A& a) { a(fixed, effects, covariance, loglik, predictors); }
+    template<class A> void serialize(A& a) { a(fixed, effects, covariance_coordinates, loglik, predictors); }
 };
 struct PosteriorMeans {
     Vec fixed, effects;

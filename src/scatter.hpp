@@ -4,6 +4,11 @@
 #include <cmath>
 
 namespace byom::detail {
+inline double hw_inverse_auxiliary(RNG& rng, int d, double df, double scale, double precision) {
+    const double rate = df * precision + 1 / (scale * scale);
+    return gamma(rng, .5 * (df + d), 1 / rate);
+}
+
 inline Mat gram_factor(const Mat &rows) {
     const double magnitude = rows.cwiseAbs().maxCoeff();
     const int d = rows.cols();

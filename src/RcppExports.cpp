@@ -69,6 +69,17 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_reporting_terms
+Rcpp::List cpp_reporting_terms(Rcpp::CharacterVector formulas);
+RcppExport SEXP _BYOM_cpp_reporting_terms(SEXP formulasSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::CharacterVector >::type formulas(formulasSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_reporting_terms(formulas));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_compile_formula
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data, Rcpp::IntegerVector observations, Rcpp::List options, std::string target_id);
 RcppExport SEXP _BYOM_cpp_compile_formula(SEXP formulasSEXP, SEXP dataSEXP, SEXP observationsSEXP, SEXP optionsSEXP, SEXP target_idSEXP) {
@@ -97,13 +108,14 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_diagnostics
-Rcpp::List cpp_diagnostics(Rcpp::NumericVector values);
-RcppExport SEXP _BYOM_cpp_diagnostics(SEXP valuesSEXP) {
+Rcpp::List cpp_diagnostics(Rcpp::NumericVector values, SEXP covariance_graph);
+RcppExport SEXP _BYOM_cpp_diagnostics(SEXP valuesSEXP, SEXP covariance_graphSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< Rcpp::NumericVector >::type values(valuesSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_diagnostics(values));
+    Rcpp::traits::input_parameter< SEXP >::type covariance_graph(covariance_graphSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_diagnostics(values, covariance_graph));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -131,8 +143,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_sample_refits
-Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods, Rcpp::List options, Rcpp::NumericVector seeds);
-RcppExport SEXP _BYOM_cpp_sample_refits(SEXP graphsSEXP, SEXP likelihoodsSEXP, SEXP optionsSEXP, SEXP seedsSEXP) {
+Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods, Rcpp::List options, Rcpp::NumericVector seeds, Rcpp::Nullable<Rcpp::NumericMatrix> truth);
+RcppExport SEXP _BYOM_cpp_sample_refits(SEXP graphsSEXP, SEXP likelihoodsSEXP, SEXP optionsSEXP, SEXP seedsSEXP, SEXP truthSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -140,7 +152,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< Rcpp::List >::type likelihoods(likelihoodsSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type options(optionsSEXP);
     Rcpp::traits::input_parameter< Rcpp::NumericVector >::type seeds(seedsSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_sample_refits(graphs, likelihoods, options, seeds));
+    Rcpp::traits::input_parameter< Rcpp::Nullable<Rcpp::NumericMatrix> >::type truth(truthSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_sample_refits(graphs, likelihoods, options, seeds, truth));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -206,6 +219,29 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_prior_design
+Rcpp::List cpp_prior_design(Rcpp::List graph);
+RcppExport SEXP _BYOM_cpp_prior_design(SEXP graphSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_prior_design(graph));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_probit_moments
+Rcpp::List cpp_probit_moments(Rcpp::NumericVector mean, Rcpp::NumericMatrix cov);
+RcppExport SEXP _BYOM_cpp_probit_moments(SEXP meanSEXP, SEXP covSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type mean(meanSEXP);
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type cov(covSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_probit_moments(mean, cov));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_hypothesis_normal
 Rcpp::List cpp_hypothesis_normal(Rcpp::List graph, Rcpp::List draws, Rcpp::NumericVector weights, double offset, double H0);
 RcppExport SEXP _BYOM_cpp_hypothesis_normal(SEXP graphSEXP, SEXP drawsSEXP, SEXP weightsSEXP, SEXP offsetSEXP, SEXP H0SEXP) {
@@ -218,6 +254,23 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type offset(offsetSEXP);
     Rcpp::traits::input_parameter< double >::type H0(H0SEXP);
     rcpp_result_gen = Rcpp::wrap(cpp_hypothesis_normal(graph, draws, weights, offset, H0));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_hypothesis_covariance
+Rcpp::List cpp_hypothesis_covariance(Rcpp::List graph, Rcpp::List draws, int block, Rcpp::IntegerVector index, std::string selection, double H0, double seed);
+RcppExport SEXP _BYOM_cpp_hypothesis_covariance(SEXP graphSEXP, SEXP drawsSEXP, SEXP blockSEXP, SEXP indexSEXP, SEXP selectionSEXP, SEXP H0SEXP, SEXP seedSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type draws(drawsSEXP);
+    Rcpp::traits::input_parameter< int >::type block(blockSEXP);
+    Rcpp::traits::input_parameter< Rcpp::IntegerVector >::type index(indexSEXP);
+    Rcpp::traits::input_parameter< std::string >::type selection(selectionSEXP);
+    Rcpp::traits::input_parameter< double >::type H0(H0SEXP);
+    Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_hypothesis_covariance(graph, draws, block, index, selection, H0, seed));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -235,15 +288,26 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// cpp_covariance_draws
-Rcpp::List cpp_covariance_draws(Rcpp::List graph, SEXP coordinates);
-RcppExport SEXP _BYOM_cpp_covariance_draws(SEXP graphSEXP, SEXP coordinatesSEXP) {
+// cpp_pack_covariance
+Rcpp::NumericVector cpp_pack_covariance(Rcpp::NumericMatrix covariance);
+RcppExport SEXP _BYOM_cpp_pack_covariance(SEXP covarianceSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type covariance(covarianceSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_pack_covariance(covariance));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_covariance_parameters
+Rcpp::List cpp_covariance_parameters(Rcpp::List graph, SEXP coordinates);
+RcppExport SEXP _BYOM_cpp_covariance_parameters(SEXP graphSEXP, SEXP coordinatesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
     Rcpp::traits::input_parameter< SEXP >::type coordinates(coordinatesSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_covariance_draws(graph, coordinates));
+    rcpp_result_gen = Rcpp::wrap(cpp_covariance_parameters(graph, coordinates));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -281,27 +345,63 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_predict
+Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws, Rcpp::IntegerVector indices, Rcpp::IntegerVector selected, double seed, int cores);
+RcppExport SEXP _BYOM_cpp_predict(SEXP graphSEXP, SEXP pointersSEXP, SEXP drawsSEXP, SEXP indicesSEXP, SEXP selectedSEXP, SEXP seedSEXP, SEXP coresSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type pointers(pointersSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type draws(drawsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::IntegerVector >::type indices(indicesSEXP);
+    Rcpp::traits::input_parameter< Rcpp::IntegerVector >::type selected(selectedSEXP);
+    Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< int >::type cores(coresSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_predict(graph, pointers, draws, indices, selected, seed, cores));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_sbc_lower
+Rcpp::IntegerVector cpp_sbc_lower(int n, double level);
+RcppExport SEXP _BYOM_cpp_sbc_lower(SEXP nSEXP, SEXP levelSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< int >::type n(nSEXP);
+    Rcpp::traits::input_parameter< double >::type level(levelSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_sbc_lower(n, level));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_assessment_scores", (DL_FUNC) &_BYOM_cpp_assessment_scores, 8},
     {"_BYOM_cpp_assessment_mask", (DL_FUNC) &_BYOM_cpp_assessment_mask, 3},
     {"_BYOM_cpp_loo", (DL_FUNC) &_BYOM_cpp_loo, 3},
     {"_BYOM_cpp_assessment_moments", (DL_FUNC) &_BYOM_cpp_assessment_moments, 4},
+    {"_BYOM_cpp_reporting_terms", (DL_FUNC) &_BYOM_cpp_reporting_terms, 1},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
-    {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 1},
+    {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 2},
     {"_BYOM_cpp_sampler_defaults", (DL_FUNC) &_BYOM_cpp_sampler_defaults, 0},
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
-    {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 4},
+    {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 5},
     {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 7},
     {"_BYOM_cpp_parameter_designs", (DL_FUNC) &_BYOM_cpp_parameter_designs, 2},
     {"_BYOM_cpp_coefficient_model", (DL_FUNC) &_BYOM_cpp_coefficient_model, 11},
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},
+    {"_BYOM_cpp_prior_design", (DL_FUNC) &_BYOM_cpp_prior_design, 1},
+    {"_BYOM_cpp_probit_moments", (DL_FUNC) &_BYOM_cpp_probit_moments, 2},
     {"_BYOM_cpp_hypothesis_normal", (DL_FUNC) &_BYOM_cpp_hypothesis_normal, 5},
+    {"_BYOM_cpp_hypothesis_covariance", (DL_FUNC) &_BYOM_cpp_hypothesis_covariance, 7},
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
-    {"_BYOM_cpp_covariance_draws", (DL_FUNC) &_BYOM_cpp_covariance_draws, 2},
+    {"_BYOM_cpp_pack_covariance", (DL_FUNC) &_BYOM_cpp_pack_covariance, 1},
+    {"_BYOM_cpp_covariance_parameters", (DL_FUNC) &_BYOM_cpp_covariance_parameters, 2},
     {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 9},
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
+    {"_BYOM_cpp_predict", (DL_FUNC) &_BYOM_cpp_predict, 7},
+    {"_BYOM_cpp_sbc_lower", (DL_FUNC) &_BYOM_cpp_sbc_lower, 2},
     {NULL, NULL, 0}
 };
 

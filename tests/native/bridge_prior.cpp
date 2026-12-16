@@ -47,7 +47,7 @@ Model make_model(bool crossed) {
 }
 Mat pack(const Model& model, const State& state) {
     Mat rows(state.fixed.rows(), model.fixed_dimension + model.effect_dimension + model.covariance_dimension);
-    rows << state.fixed, state.effects, state.covariance; return rows;
+    rows << state.fixed, state.effects, state.covariance_coordinates; return rows;
 }
 void normalization() {
     Model model = make_model(true);

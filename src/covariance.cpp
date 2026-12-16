@@ -108,10 +108,8 @@ Vec hw_auxiliary(RNG &rng, const Mat &L, double degrees, const Vec &scale) {
     const int d = L.rows();
     Mat inv = L.triangularView<Eigen::Lower>().solve(Mat::Identity(d, d));
     Vec aux(d);
-    for (int j = 0; j < d; ++j) {
-        double rate = degrees * inv.col(j).squaredNorm() + 1 / (scale[j] * scale[j]);
-        aux[j] = 1 / std::gamma_distribution<double>((degrees + d) / 2., 1 / rate)(rng);
-    }
+    for (int j = 0; j < d; ++j)
+        aux[j] = 1 / detail::hw_inverse_auxiliary(rng, d, degrees, scale[j], inv.col(j).squaredNorm());
     return aux;
 }
 Mat hw_conditional_factor(RNG &rng, const Mat &effects, const Vec &auxiliary, double degrees) {

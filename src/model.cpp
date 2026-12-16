@@ -422,6 +422,24 @@ void Model::compile() {
     names(shift_names, "invariant shifts");
 }
 
+FactorDesigns::FactorDesigns(const Model& m) : model(m), designs(m.factor_count()) {
+    for (const auto& b : m.fixed)
+        for (int f : b.affected) designs[f].push_back({b.offset, &b.design[f]});
+    for (const auto& t : m.terms)
+        for (int f : t.affected)
+            designs[f].push_back({m.fixed_dimension + t.effect_offset + t.membership[f] * t.dimension(),
+                                  &t.design[f]});
+}
+
+const Mat& FactorDesigns::inputs(int f, const Eigen::Ref<const Mat>& draws, Scratch& scratch) const {
+    Mat& rows = scratch.predictors;
+    rows.setZero(draws.rows(), model.response_count());
+    if (model.linear_offset.size()) rows.rowwise() += model.linear_offset.row(f);
+    for (const auto& d : designs[f])
+        rows.noalias() += draws.middleCols(d.offset, d.matrix->cols()) * d.matrix->transpose();
+    return model.factors[f].inputs(rows, scratch.selected);
+}
+
 std::vector<Mat> Model::predictors(const Mat &fixed_values, const Mat &effects) const {
     std::vector<Mat> result(factor_count(), Mat::Zero(fixed_values.rows(), response_count()));
     if (linear_offset.size())

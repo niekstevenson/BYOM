@@ -16,7 +16,7 @@ assess <- function(x, ...) UseMethod("assess")
 }
 
 .assessment_draws <- function(x) {
-  do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance")], function(a) {
+  do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance_coordinates")], function(a) {
     matrix(a, prod(dim(a)[1:2]), dim(a)[3L])
   }))
 }
@@ -215,11 +215,17 @@ assess <- function(x, ...) UseMethod("assess")
 
 .assessment_refits <- function(x, data, training, settings, seeds) {
   models <- lapply(training, function(rows) .assessment_refit_model(x, data, rows))
+  .sample_refits(models, settings, seeds)
+}
+
+.sample_refits <- function(models, settings, seeds, truth = NULL) {
   fitted <- cpp_sample_refits(lapply(models, `[[`, "graph"),
-    lapply(models, function(m) lapply(m$likelihoods, `[[`, "pointer")), settings, seeds)
+    lapply(models, function(m) lapply(m$likelihoods, `[[`, "pointer")), settings, seeds, truth)
   lapply(seq_along(fitted), function(i) {
     fit <- fitted[[i]]
     fit$model <- models[[i]]$graph
+    fit$reporting_graph <- models[[i]]$reporting_graph
+    fit$mapping <- models[[i]]$mapping
     fit$likelihoods <- models[[i]]$likelihoods
     fit$sampling <- settings
     class(fit) <- "byom_fit"
@@ -228,13 +234,13 @@ assess <- function(x, ...) UseMethod("assess")
 }
 
 .assessment_refit_diagnostics <- function(x) {
-  shape <- dim(x$draws$fixed)
-  values <- if (shape[1L] >= 2L && shape[2L] >= 6L) diagnostics(x) else
-    lapply(x$draws[c("fixed", "effects", "covariance", "log_likelihood")],
-           function(a) list(rhat = NA_real_, bulk_ess = NA_real_))
+  if (dim(x$draws$fixed)[2L] < 6L)
+    return(data.frame(family = names(.diagnostic_arrays(x)),
+                      max_rhat = NA_real_, min_bulk_ess = NA_real_))
+  values <- diagnostics(x)
   data.frame(family = names(values),
-    max_rhat = vapply(values, function(z) if (length(z$rhat)) max(z$rhat) else NA_real_, numeric(1)),
-    min_bulk_ess = vapply(values, function(z) if (length(z$bulk_ess)) min(z$bulk_ess) else NA_real_, numeric(1)))
+    max_rhat = vapply(values, function(z) max(z$rhat), numeric(1)),
+    min_bulk_ess = vapply(values, function(z) min(z$bulk_ess), numeric(1)))
 }
 
 #' @export

@@ -5,7 +5,7 @@
 \alias{half_t}
 \alias{normal}
 \alias{covariance_model}
-\alias{covariance_draws}
+\alias{covariance_parameters}
 \title{Priors for random-effect covariance matrices}
 \description{
 How much do participants differ in their baseline scores? Do those with
@@ -26,7 +26,7 @@ half_normal(scale = 1, dim = NULL)
 half_t(df, scale = 1, dim = NULL)
 normal(mean = 0, sd = 1, dim = NULL)
 covariance_model(parameters, covariance)
-covariance_draws(x)
+covariance_parameters(x)
 }
 \arguments{
 \item{df}{Positive degrees of freedom.}
@@ -61,7 +61,8 @@ of the standard deviations. With one coefficient only the scale prior matters.
 Use \code{\link{sample_prior}} and \code{\link{draws}} to see how much
 variation a prior allows. For example, \code{draws(p, "variance",
 "coefficient")} gives a variance for each random coefficient and each
-draw in \code{p}.
+draw in \code{p}. Use \code{\link{hypothesis}} to test a correlation,
+covariance, variance or ratio of standard deviations within one block.
 }
 \section{Custom covariance matrices}{
 \code{covariance_model()} compiles the expression once. The sampler evaluates
@@ -86,11 +87,15 @@ entries that contribute to the covariance matrix.
 \code{huang_wand()}, \code{lkj()} and \code{covariance_model()} return a
 covariance specification. The other constructors return parameter priors.
 
-\code{covariance_draws()} returns a list by custom term, then by parameter.
+\code{covariance_parameters()} returns draws of the named parameters in
+\code{covariance_model()}, grouped by term and then by parameter.
 Arrays have chain and iteration dimensions followed by rows and, for multiple
 columns, columns. Values include indexed assignments to the named parameters.
 Unused entries without an assigned value are \code{NA}. Use
-\code{draws(x, "covariance", "coefficient")} for the implied matrices.
+\code{\link{draws}(x, "covariance", "coefficient")} for the implied matrices
+under any covariance prior. For example, if the model uses a shared
+standard deviation \code{s}, \code{covariance_parameters()} gives
+\code{s} and the matrix diagonal contains \code{s^2}.
 }
 \examples{
 d <- expand.grid(subject = letters[1:4], item = LETTERS[1:3], x = c(-1, 1))
@@ -105,7 +110,7 @@ prior <- covariance_model(list(s = half_normal(1, dim = 1)),
                           function(s) s^2 * R)
 m <- byom_model(y ~ 1 + x + (1 + x | subject), d, covariance = prior)
 p <- sample_prior(m, 4)
-covariance_draws(p)[[1]]$s
+covariance_parameters(p)[[1]]$s
 draws(p, "covariance", "coefficient")[[1]]
 
 # Two factors with positive leading loadings and one fixed zero.
@@ -120,6 +125,6 @@ prior <- covariance_model(
 )
 d <- expand.grid(subject = letters[1:4], x = factor(1:5))
 m <- byom_model(y ~ 1 + (0 + x | subject), d, covariance = prior)
-covariance_draws(sample_prior(m, 4))[[1]]$Lambda[1, 1, , ]
+covariance_parameters(sample_prior(m, 4))[[1]]$Lambda[1, 1, , ]
 }
 \seealso{\code{\link{byom_model}}, \code{\link{coefficient_model}}, \code{\link{byom_graph}}}

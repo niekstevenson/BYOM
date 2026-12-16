@@ -75,9 +75,9 @@ interest directly, for example the difference between two condition means.
 }
 \section{When sampling stops}{
 BYOM checks each fixed effect, each random effect and each distinct
-entry of each random-effects covariance matrix. For a custom covariance
-model it checks the free parameters of that matrix, since some entries
-may be fixed by design.
+entry of each random-effects covariance matrix under Huang--Wand or LKJ.
+For a custom covariance model, some matrix entries may be fixed by design.
+BYOM checks the free sampler coordinates for that term.
 
 The first check uses all retained draws at the requested minimum, with
 at least six per chain. BYOM checks again after each 25\% increase in
@@ -116,6 +116,11 @@ to extract coefficients, model parameters or population summaries.
 reason for stopping. \code{"targets"} means all requested checks passed.
 \code{"max_iterations"} means the limit was reached first.
 \code{"iterations"} means sampling used a fixed draw count.}
+\item{\code{draws}}{Retained draws by chain and iteration.
+\code{fit$draws$covariance_coordinates} contains the sampler's internal
+coordinates. Use \code{draws(fit, "covariance", "coefficient")} for
+covariance matrices or \code{\link{covariance_parameters}(fit)} for the
+named parameters of a custom covariance model.}
 \item{\code{posterior_mean}}{Means of fixed effects, random effects and
 covariance matrices. These estimates also use intermediate states from
 the target posterior, giving each iteration equal weight. The draw
@@ -133,13 +138,17 @@ it uses for individual population means and scales.}
 iterations allocated to local Hamiltonian proposals and the number of
 updates in each of those iterations.}
 }
-\code{diagnostics(fit)} returns Rhat and bulk ESS for fixed effects,
-random effects, internal covariance parameters and log likelihoods.
-For a draw array, \code{diagnostics()} returns \code{rhat} and
-\code{bulk_ess} for each quantity. If a quantity stays constant in any
-half-chain, BYOM returns \code{Inf} for Rhat and zero for ESS because
-it cannot assess mixing for that quantity. To check covariance matrix entries
-on their reported scale, pass the corresponding array from \code{draws()}.
+\code{diagnostics(fit)} reports the same quantities BYOM checks when
+deciding whether to stop. Each group of quantities present in the model
+(\code{fixed}, \code{effects}, \code{covariance}) has named \code{rhat}
+and \code{bulk_ess} values.
+To check another quantity, pass its draw array directly, for example
+\code{diagnostics(fit$draws$log_likelihood)}.
+
+Diagnostics require at least six draws per chain. With a single chain,
+BYOM reports bulk ESS and returns \code{NA} for Rhat. If a quantity
+stays constant in any half-chain, BYOM reports zero ESS and, for
+multiple chains, \code{Inf} for Rhat.
 }
 \seealso{The \link[=BYOM-package]{worked example},
 \code{\link{plot_chains}} for trace plots and

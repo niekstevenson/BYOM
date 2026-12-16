@@ -13,20 +13,10 @@ public:
     Cost cost;
 
 private:
-    struct Design {
-        int offset;
-        const Mat* matrix;
-    };
-    struct FactorPlan {
-        std::vector<Design> designs;
-    };
-    struct Scratch {
-        Mat predictors, input;
-        Cost used;
-    };
+    struct Scratch : FactorDesigns::Scratch { Cost used; };
     const Model& model_;
     std::vector<Likelihood> providers_;
-    std::vector<FactorPlan> plans_;
+    FactorDesigns plans_;
     std::vector<int> native_, serial_;
     std::vector<Scratch> scratch_;
     Mat values_;

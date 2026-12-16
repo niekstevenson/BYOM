@@ -9,7 +9,7 @@ State sample_prior(const Model &model, int draws, std::uint64_t seed, bool effec
     RNG rng(seed);
     State result;
     result.fixed.resize(draws, model.fixed_dimension);
-    result.covariance.resize(draws, model.covariance_dimension);
+    result.covariance_coordinates.resize(draws, model.covariance_dimension);
     result.effects.resize(draws, effects ? model.effect_dimension : 0);
     result.loglik.resize(draws, 0);
     for (int i = 0; i < draws; ++i) {
@@ -18,14 +18,14 @@ State sample_prior(const Model &model, int draws, std::uint64_t seed, bool effec
                 (block.prior_mean + block.prior_cholesky * normal_vector(rng, block.dimension()))
                     .transpose();
         for (const auto &term : model.terms) {
-            result.covariance.row(i).segment(term.covariance_offset, term.covariance_dimension()) =
+            result.covariance_coordinates.row(i).segment(term.covariance_offset, term.covariance_dimension()) =
                 term.covariance.draw(rng).transpose();
         }
     }
     if (effects)
         for (int i = 0; i < draws; ++i)
             for (const auto &term : model.terms) {
-                Mat factor = term.covariance.factor(result.covariance.row(i)
+                Mat factor = term.covariance.factor(result.covariance_coordinates.row(i)
                                                    .segment(term.covariance_offset,
                                                             term.covariance_dimension())
                                                    .transpose());

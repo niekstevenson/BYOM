@@ -5,6 +5,7 @@
 #include "model.hpp"
 #include "parameters.hpp"
 #include "prior.hpp"
+#include <cstddef>
 
 // A provider exposes an owning external pointer to byom::Likelihood in its R
 // adapter. The callback receives a zero-based data index and candidate rows.
@@ -21,4 +22,26 @@
 
 namespace byom {
 inline constexpr char likelihood_pointer_tag[] = "BYOM::Likelihood/4";
+inline constexpr char simulator_pointer_tag[] = "BYOM::Simulator/1";
+
+// A factor writes its observations directly into the replicated datasets.
+// Index draws, observations and outcome columns from zero.
+struct Simulation {
+    int observations;
+    const std::vector<double*>& columns;
+    std::ptrdiff_t offset, stride;
+
+    double& operator()(int draw, int observation = 0, int outcome = 0) const {
+        return columns[outcome][offset + draw * stride + observation];
+    }
+};
+
+// Same data index and parameter rows as Likelihood. Use the supplied RNG and
+// keep trial history local to each draw. Different factors can run concurrently.
+struct Simulator {
+    std::vector<std::string> outcomes;
+    std::function<void(int, const Mat&, RNG&, const Simulation&)> simulate;
+    // Optional original observation counts by data index for compressed data.
+    std::vector<int> observations;
+};
 }

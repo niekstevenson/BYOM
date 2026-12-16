@@ -8,12 +8,15 @@ Description: Fit Bayesian mixed models with a user-supplied likelihood.
     parameters, allowing effects to vary across participants, items or other
     grouping factors. Estimate population means, variances and correlations
     on the scale of interest. Plot chains and compare posterior densities
-    with priors. Test hypotheses about population means, compare
+    with priors. Test effects, population means and variation across levels, compare
     models using predictive accuracy or model evidence, and average across
-    models. Sampling uses compiled likelihoods and requires only their values.
+    models. Check parameter recovery and simulation-based calibration
+    with a user-supplied simulator. Sampling uses compiled likelihoods and
+    requires only their values.
 License: GPL-3
 Encoding: UTF-8
-Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo
+Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo,
+    nleqslv, qrng
 Suggests: knitr, jsonlite
 VignetteBuilder: knitr
 LinkingTo: Rcpp, RcppEigen, BH, RcppParallel

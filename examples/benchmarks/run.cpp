@@ -26,11 +26,11 @@ static Families features(const Model& model, const SamplerRun& run) {
     for (std::size_t t = 0; t < run.draws.fixed.size(); ++t) {
         State state;
         state.fixed = run.draws.fixed[t]; state.effects = run.draws.effects[t];
-        state.covariance = run.draws.covariance[t]; state.loglik = run.draws.loglik[t];
+        state.covariance_coordinates = run.draws.covariance_coordinates[t]; state.loglik = run.draws.loglik[t];
         auto predictors = model.predictors(state.fixed, state.effects);
         Mat local(C, sites * d), native(C, model.fixed_dimension + model.covariance_dimension);
         for (int f = 0; f < sites; ++f) local.middleCols(f * d, d) = predictors[f];
-        native << state.fixed, state.covariance;
+        native << state.fixed, state.covariance_coordinates;
         Mat components = density_components(model, state), density(C, 4);
         density.col(0) = components.col(0) + components.col(2);
         density.col(1) = components.col(1); density.col(2) = components.col(3);
@@ -42,10 +42,10 @@ static Families features(const Model& model, const SamplerRun& run) {
                 out["fixed:" + block.name].push_back(state.fixed.middleCols(block.offset, block.dimension()));
             for (const auto& term : model.terms) {
                 out["effects:" + term.name].push_back(state.effects.middleCols(term.effect_offset, term.levels() * term.dimension()));
-                out["log_scales:" + term.name].push_back(state.covariance.middleCols(term.covariance_offset, term.dimension()));
+                out["log_scales:" + term.name].push_back(state.covariance_coordinates.middleCols(term.covariance_offset, term.dimension()));
                 Mat correlations(C, term.dimension() * (term.dimension() - 1) / 2);
                 for (int c = 0; c < C; ++c) {
-                    Mat L = unpack_covariance(state.covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()).transpose(), term.dimension());
+                    Mat L = unpack_covariance(state.covariance_coordinates.row(c).segment(term.covariance_offset, term.covariance_dimension()).transpose(), term.dimension());
                     Mat covariance = L * L.transpose();
                     int k = 0;
                     for (int i = 1; i < term.dimension(); ++i) for (int j = 0; j < i; ++j)
@@ -61,7 +61,7 @@ static Families features(const Model& model, const SamplerRun& run) {
         Mat scales(C, d), correlations(C, pairs);
         const auto& prior = model.fixed.front();
         for (int c = 0; c < C; ++c) {
-            Mat cholesky = unpack_covariance(state.covariance.row(c).transpose(), d);
+            Mat cholesky = unpack_covariance(state.covariance_coordinates.row(c).transpose(), d);
             Mat covariance = cholesky * cholesky.transpose();
             scales.row(c) = covariance.diagonal().array().sqrt().transpose();
             reporting.row(c).head(d) = state.fixed.row(c);

@@ -38,7 +38,9 @@ For a model average, specify extraction options inside those functions.}
 population summary. See the table above.}
 \item{scale}{\code{"coefficient"} returns the numbers that multiply the design columns.
 \code{"linear"} applies the design. \code{"natural"} also applies the
-parameter transformation specified in the model.}
+parameter transformation specified in the model. The default is
+\code{"natural"} except for \code{selection = "random"}, which defaults
+to \code{"coefficient"} without a formula and \code{"linear"} with one.}
 \item{formula}{Optional one-sided formula for averaging existing design rows.
 For example, \code{~ condition} keeps one result per condition. Available on
 the linear and natural scales.}
@@ -140,9 +142,10 @@ name if several parameters have an intercept. For population variation on
 the linear or natural scale, specify each term's \code{grouping_variables}
 when there are multiple grouping factors.
 
-Identity, exponential and probit transformations support population moments.
-Probit covariances use deterministic numerical integration. Logit supports
-fixed and combined natural parameters. With a custom observation mapping,
+Identity, exponential, probit and logit transformations support population
+moments, including covariances between parameters with different links.
+BYOM uses deterministic numerical integration for logit moments and
+probit pairs. With a custom observation mapping,
 fixed and combined draws follow its operations on the original rows. Linear
 outputs stop before the final transformation. For a custom mapping,
 extract random effects on the coefficient scale.
@@ -180,8 +183,9 @@ levels, and fixed effects and means have one list element named \code{all}.}
 }
 \seealso{\code{\link{BYOM}} for the glossary,
 \code{\link{plot_posterior}} to compare prior and posterior densities,
-\code{\link{coefficient_draws}}
-for complete coefficient vectors from a coefficient model.}
+\code{\link{coefficient_draws}} for complete coefficient vectors from a
+coefficient model and \code{\link{covariance_parameters}} for the named
+parameters of a custom covariance model.}
 \examples{
 d <- expand.grid(condition = 0:1, participant = c("P12", "P13"),
                  item = c("I5", "I6"))
@@ -191,7 +195,8 @@ p <- sample_prior(m, 4, seed = 7)
 coefs <- draws(p, "combined", "coefficient")
 coefs$participant[1, 1, "P12", ]
 coefs$item[1, 1, "I5", ]
-draws(p, "random", "linear")[1, 1, , "drift"]
+draws(p, "random")[[1]][1, 1, , ]
+draws(p, "random", formula = ~ condition | participant)[[1]][1, 1, , "drift"]
 draws(p, formula = ~ condition | participant)[[1]][1, 1, , "drift"]
 draws(p, "mean", formula = ~ condition)$all[1, 1, , "drift"]
 draws(p, "covariance", formula = ~ condition)$participant[1, 1, , 1, , 1]

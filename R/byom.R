@@ -1,3 +1,35 @@
+.formula_text <- function(formulas) {
+  if (inherits(formulas, "formula")) return(deparse1(formulas))
+  if (is.list(formulas)) return(vapply(formulas, function(x) {
+    if (inherits(x, "formula")) deparse1(x) else as.character(x)
+  }, character(1)))
+  formulas
+}
+
+# Use the same reference level for text predictors as the formula compiler.
+.design_levels <- function(data) {
+  for (name in names(data)) {
+    x <- data[[name]]
+    if (is.character(x)) data[[name]] <- factor(x, levels = unique(x))
+  }
+  data
+}
+
+# Explicit matrices already define the mapping. Retain the columns needed
+# to identify conditions and the comparisons declared for each parameter.
+.reporting_design <- function(formulas, parameters, data, grouping) {
+  if (!is.null(data)) data <- as.data.frame(data)
+  if (is.null(formulas)) return(list(data = .design_levels(data)))
+  terms <- cpp_reporting_terms(.formula_text(formulas))
+  if (anyDuplicated(names(terms)) || !setequal(names(terms), parameters))
+    stop("Supply one formula per parameter in ", paste(parameters, collapse = ", "))
+  predictors <- unlist(strsplit(unlist(terms, use.names = FALSE), ":", fixed = TRUE))
+  columns <- unique(c(grouping, predictors))
+  missing <- setdiff(columns, names(data))
+  if (length(missing)) stop("Missing design columns: ", paste(missing, collapse = ", "))
+  list(data = .design_levels(data[columns]), terms = terms[parameters])
+}
+
 #' Compile a factorized mixed model
 #'
 #' Formulas and all design matrices are compiled in C++. Each data row identifies
@@ -7,13 +39,11 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                        fixed_prior_scale = 10, huang_wand_df = 2,
                        huang_wand_scale = 1, observation_count = 1L,
                        target_id = "", contrasts = list(), links = character(),
-                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL) {
+                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL,
+                       simulator = NULL) {
   if (!is.null(covariance) && (!missing(huang_wand_df) || !missing(huang_wand_scale)))
     stop("specify the random-effect prior only in covariance")
-  if (inherits(formulas, "formula")) formulas <- paste(deparse(formulas), collapse = " ")
-  if (is.list(formulas)) formulas <- vapply(formulas, function(x) {
-    if (inherits(x, "formula")) paste(deparse(x), collapse = " ") else as.character(x)
-  }, character(1))
+  formulas <- .formula_text(formulas)
   data <- as.data.frame(data, stringsAsFactors = FALSE)
   if (!length(observation_count) %in% c(1L, nrow(data)) ||
       any(!is.finite(observation_count) | observation_count < 1 |
@@ -31,7 +61,7 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
                                        huang_wand_scale = huang_wand_scale,
                                        links = links, offset = offset, multiplier = multiplier), target_id)
   compiled$graph <- .observe_terms(compiled$graph, observed, fixed_prior_mean, fixed_prior_scale)
-  .set_covariance(structure(c(compiled, list(likelihoods = providers)), class = "byom_model"), covariance)
+  .byom_model(compiled, providers, covariance, simulator)
 }
 
 #' Construct a model from explicit numerical factor designs
@@ -39,17 +69,27 @@ byom_model <- function(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
 byom_graph <- function(response_names, factors, fixed = list(), random = list(),
                        likelihoods = list(), target_id = "", associations = list(), shifts = list(),
                        data = NULL, grouping = character(), links = character(),
-                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL) {
+                       offset = 0, multiplier = 1, covariance = NULL, observed = NULL,
+                       simulator = NULL, formulas = NULL) {
   if (inherits(likelihoods, "byom_likelihood")) likelihoods <- list(likelihoods)
   invisible(lapply(likelihoods, .check_provider))
+  if (!is.null(formulas) && is.null(data)) data <- data.frame(row.names = seq_along(factors))
+  reporting <- .reporting_design(formulas, response_names, data, grouping)
   graph <- cpp_compile_graph(list(response_names = response_names, factors = factors,
                                  fixed = fixed, random = random, associations = associations,
                                  shifts = shifts, target_id = target_id,
-                                 design_data = if (is.null(data)) NULL else as.data.frame(data),
+                                 design_data = reporting$data,
                                  grouping_variables = grouping),
                               list(links = links, offset = offset, multiplier = multiplier))
   graph <- .observe_terms(graph, observed)
-  .set_covariance(structure(list(graph = graph, likelihoods = likelihoods), class = "byom_model"), covariance)
+  .byom_model(list(graph = graph, fixed_terms = reporting$terms), likelihoods, covariance, simulator)
+}
+
+.byom_model <- function(compiled, likelihoods, covariance, simulator) {
+  compiled$likelihoods <- likelihoods
+  compiled$simulator <- simulator
+  class(compiled) <- "byom_model"
+  .set_covariance(compiled, covariance)
 }
 
 #' Construct an observation design using standard R formula semantics
@@ -61,6 +101,7 @@ design_matrix <- function(formula, data, contrasts = list()) {
   data <- as.data.frame(data, stringsAsFactors = FALSE)
   terms <- stats::delete.response(stats::terms(stats::as.formula(formula), data = data))
   frame <- stats::model.frame(terms, data, na.action = stats::na.fail)
+  frame <- .design_levels(frame)
   matrix <- stats::model.matrix(terms, frame,
                                 contrasts.arg = if (length(contrasts)) contrasts else NULL)
   if (any(!is.finite(matrix))) stop("Design values must be finite")
@@ -75,8 +116,9 @@ design_matrix <- function(formula, data, contrasts = list()) {
 
 #' Wrap a compiled likelihood callback
 #' @export
-native_likelihood <- function(pointer, observations = NULL) {
+native_likelihood <- function(pointer, observations = NULL, rebuild = NULL) {
   if (typeof(pointer) != "externalptr") stop("pointer must be an external pointer to byom::Likelihood")
+  if (!is.null(rebuild) && !is.function(rebuild)) stop("rebuild must be a function of simulated data")
   if (!is.null(observations)) {
     observations <- as.data.frame(observations)
     if (!all(c(".factor", ".observation") %in% names(observations)) ||
@@ -84,7 +126,7 @@ native_likelihood <- function(pointer, observations = NULL) {
           is.numeric(v) && all(is.finite(v) & v >= 1 & v == floor(v)), logical(1))))
       stop("observations needs positive integer .factor and .observation indices")
   }
-  structure(list(pointer = pointer, observations = observations), class = "byom_likelihood")
+  structure(list(pointer = pointer, observations = observations, rebuild = rebuild), class = "byom_likelihood")
 }
 
 #' Sample a BYOM mixed model
@@ -108,6 +150,7 @@ sample_mcmc <- function(model, iterations, chains, warmup, seed, adapt, store_pr
   result <- cpp_sample(model$graph, lapply(model$likelihoods, `[[`, "pointer"), options)
   result$model <- model$graph
   result$likelihoods <- model$likelihoods
+  result$simulator <- model$simulator
   result$reporting_graph <- model$reporting_graph
   result$mapping <- model$mapping
   result$sampling <- settings
@@ -121,21 +164,41 @@ sample_mcmc <- function(model, iterations, chains, warmup, seed, adapt, store_pr
   formals(sample_mcmc)[names(defaults)] <<- defaults
 }
 
+.diagnostic_arrays <- function(x) {
+  d <- x$draws
+  arrays <- list(fixed = d$fixed, effects = d$effects, covariance = d$covariance_coordinates)
+  arrays[lengths(arrays) > 0L]
+}
+
 #' Rank-normalized split Rhat and bulk ESS
 #' @export
 diagnostics <- function(x) {
   if (inherits(x, "byom_fit")) {
-    return(lapply(x$draws[c("fixed", "effects", "covariance", "log_likelihood")], diagnostics))
+    out <- .diagnostic_arrays(x)
+    for (name in names(out))
+      out[[name]] <- cpp_diagnostics(out[[name]], if (name == "covariance") x$model)
+    return(out)
   }
   dimensions <- dim(x)
   if (length(dimensions) < 3L) stop("draws must have chain, iteration and feature dimensions")
-  dim(x) <- c(dimensions[1:2], prod(dimensions[-(1:2)]))
+  if (length(dimensions) > 3L) dim(x) <- c(dimensions[1:2], prod(dimensions[-(1:2)]))
   cpp_diagnostics(x)
 }
 
 print.byom_model <- function(x, ...) {
   cat("BYOM model:", length(x$graph$factors), "factors,",
       length(x$graph$fixed), "fixed blocks,", length(x$graph$random), "random-effects terms\n")
+  if (length(x$prior_specs)) {
+    rows <- lapply(names(x$prior_specs), function(p) {
+      spec <- x$prior_specs[[p]]
+      raw <- vapply(spec, inherits, TRUE, "byom_coefficient")
+      data.frame(parameter = p, effect = attr(spec, "labels"),
+                 scale = ifelse(raw, "coefficient", "natural"),
+                 prior = vapply(spec, function(v) paste(names(v), v, collapse = ", "), ""),
+                 row.names = NULL)
+    })
+    print(do.call(rbind, rows), row.names = FALSE)
+  }
   invisible(x)
 }
 

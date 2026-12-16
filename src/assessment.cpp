@@ -51,30 +51,13 @@ std::vector<Unit> read_units(const Rcpp::List& input, const Model& model) {
     return units;
 }
 
-struct Scoring {
-    const Model& model;
+struct Scoring : FactorDesigns {
     std::vector<Likelihood> providers;
     std::vector<Cost> costs;
-    struct Design { int offset; const Mat* matrix; };
-    std::vector<std::vector<Design>> designs;
+    std::vector<Scratch> scratch;
     Scoring(const Model& m, std::vector<Likelihood> p, int cores)
-        : model(m), providers(std::move(p)), costs(cores), designs(m.factor_count()) {
-        for (const auto& b : m.fixed) for (int f : b.affected)
-            designs[f].push_back({b.offset,&b.design[f]});
-        for (const auto& t : m.terms) for (int f : t.affected)
-            designs[f].push_back({m.fixed_dimension+t.effect_offset+t.membership[f]*t.dimension(), &t.design[f]});
+        : FactorDesigns(m), providers(std::move(p)), costs(cores), scratch(cores) {
         for (auto& provider : providers) if (provider.prepare) provider.prepare(cores);
-    }
-    Mat inputs(int f, const Mat& packed) const {
-        Mat value = Mat::Zero(packed.rows(),model.response_count());
-        if (model.linear_offset.size()) value.rowwise() += model.linear_offset.row(f);
-        for (const auto& d : designs[f])
-            value.noalias() += packed.middleCols(d.offset,d.matrix->cols()) * d.matrix->transpose();
-        const auto& columns = model.factors[f].columns;
-        if (columns.empty()) return value;
-        Mat selected(value.rows(),columns.size());
-        for (int j=0;j<int(columns.size());++j) selected.col(j)=value.col(columns[j]);
-        return selected;
     }
     Mat evaluate_input(int f, const Mat& input, bool full, int worker) {
         const auto& factor = model.factors[f];
@@ -93,7 +76,7 @@ struct Scoring {
         return values;
     }
     Mat evaluate(int f, const Mat& packed, bool full, int worker) {
-        return evaluate_input(f,inputs(f,packed),full,worker);
+        return evaluate_input(f,inputs(f,packed,scratch[worker]),full,worker);
     }
     Cost cost() const { Cost out; for(const auto& c:costs) out+=c; return out; }
 };

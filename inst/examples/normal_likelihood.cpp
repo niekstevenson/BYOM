@@ -21,12 +21,29 @@ SEXP normal_likelihood_pointer(Rcpp::NumericVector observations, Rcpp::NumericVe
     return Rcpp::XPtr<byom::Likelihood>(callback, true, Rf_install(byom::likelihood_pointer_tag));
 }
 
+// [[Rcpp::export]]
+SEXP normal_simulator(double sd = 1) {
+    if (!std::isfinite(sd) || sd <= 0) Rcpp::stop("sd must be positive");
+    auto simulate = [sd](int, const byom::Mat& rows, byom::RNG& rng, const byom::Simulation& out) {
+        std::normal_distribution<double> noise(0, sd);
+        for (int i = 0; i < rows.rows(); ++i)
+            for (int j = 0; j < out.observations; ++j)
+                out(i, j) = rows(i, 0) + noise(rng);
+    };
+    auto callback = new byom::Simulator{{"score"}, simulate};
+    return Rcpp::XPtr<byom::Simulator>(callback, true, Rf_install(byom::simulator_pointer_tag));
+}
+
 /*** R
 normal_likelihood <- function(y, sd = 1) {
   if (!length(sd) %in% c(1L, length(y)))
     stop("sd must have length one or one value per observation")
   BYOM::native_likelihood(
     normal_likelihood_pointer(as.numeric(y), rep_len(as.numeric(sd), length(y))),
-    data.frame(.factor = seq_along(y), .observation = 1L, .response = y))
+    data.frame(.factor = seq_along(y), .observation = 1L, .response = y),
+    rebuild = function(data) {
+      if (any(data$.observation != 1L)) stop("This example uses one score per factor")
+      normal_likelihood(data$score, if (length(sd) == 1L) sd else sd[data$.data_index])
+    })
 }
 */

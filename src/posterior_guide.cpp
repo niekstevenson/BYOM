@@ -155,7 +155,7 @@ Vec MapTraining::population_gain() const {
     int families = 0;
     for (bool covariance : {false, true}) {
         auto values = [&](int i) -> const Mat& {
-            return covariance ? states[i]->covariance : states[i]->fixed;
+            return covariance ? states[i]->covariance_coordinates : states[i]->fixed;
         };
         const int p = values(0).cols();
         if (!p)

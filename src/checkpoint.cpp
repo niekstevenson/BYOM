@@ -34,7 +34,7 @@ void continuation(Archive& a, SamplerRun& run) {
 
 template<class Archive>
 void draw(Archive& a, Draws& d, size_t i) {
-    a(d.fixed[i], d.effects[i], d.covariance[i], d.loglik[i]);
+    a(d.fixed[i], d.effects[i], d.covariance_coordinates[i], d.loglik[i]);
     if (!d.predictors.empty()) a(d.predictors[i]);
 }
 
@@ -95,7 +95,7 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, bool bl
         if (!count || count > size / 64) throw std::runtime_error("invalid checkpoint draw count");
         d.fixed.resize(end);
         d.effects.resize(end);
-        d.covariance.resize(end);
+        d.covariance_coordinates.resize(end);
         d.loglik.resize(end);
         if (predictors) d.predictors.resize(end);
         for (size_t i = first; i < end; ++i) draw(archive, d, i);

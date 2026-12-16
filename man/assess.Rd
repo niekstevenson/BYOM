@@ -78,7 +78,7 @@ BYOM estimates the evidence for any remaining models.}
 evidence. Omit when supplying a saved bridge result to \code{assess()}.}
 \item{weights}{Nonnegative weights for predictive comparisons, one per
 scored unit. The default gives each unit weight one.}
-\item{prior}{Positive prior model weights for Bayesian model averaging.
+\item{prior}{Positive prior model weights for \code{method = "bma"} only.
 The default gives each model equal prior probability.}
 \item{quantity}{For \code{\link{draws}} on a model average, supply a named
 list of functions, one per model. Each returns an array with chain and
@@ -137,7 +137,7 @@ density and the variation in log likelihood across posterior draws.}
 \item{\code{"dic"}, \code{"bpic_approx"}}{DIC adds a complexity penalty to
 the mean deviance. The penalty is the mean deviance minus the deviance
 at the posterior mean. BYOM computes means of fixed effects, random
-effects and internal covariance parameters. \code{"bpic_approx"} uses
+effects and internal covariance coordinates. \code{"bpic_approx"} uses
 twice this penalty, a simplified approximation to BPIC.}
 \item{\code{"kfold"}}{Divide the units into folds. Fit the model to the
 training folds and score the remaining fold. With two crossed grouping
@@ -181,7 +181,8 @@ Bayesian model averaging combines model evidence with prior model weights.
 \code{model_average(comparison, method = "bma")} reuses evidence from the
 comparison where available.
 
-\code{predict()} selects one model for each complete simulated dataset.
+\code{\link[=predict.byom_fit]{predict()}} selects one model for each complete
+simulated dataset and uses that model's simulator.
 \code{draws()} selects complete draws of the common quantity defined by
 \code{quantity}. For example, two models with different predictors can
 both estimate the mean score for the same set of conditions.

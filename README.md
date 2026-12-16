@@ -56,7 +56,8 @@ let each participant and each item have their own baseline.
 ```r
 model <- byom_model(
   location ~ condition + (1 | participant) + (1 | item),
-  dat, likelihood = lik, fixed_prior_scale = 2,
+  dat, likelihood = lik, simulator = normal_simulator(sd = 0.5),
+  fixed_prior_scale = 2,
   covariance = huang_wand(scale = 0.5), target_id = "crossed-condition"
 )
 fit <- sample_mcmc(model, iterations = 1000, cores = 4,
@@ -71,8 +72,9 @@ whether the chains met the default target of Rhat below 1.1. Rhat measures
 agreement across chains. Values close to 1 indicate better agreement.
 Bulk effective sample size (ESS) tells you how much information the
 draws provide about the center of the posterior distribution. Read the
-bulk ESS from `diagnostics(fit)`. The stopping summary reports it when
-you set an ESS target.
+bulk ESS from `diagnostics(fit)` for the same quantities BYOM checks when
+deciding whether to stop. The stopping summary reports the minimum bulk
+ESS when you set an ESS target.
 
 Use a trace plot to see whether the chains explore the same range of
 values. A density plot shows which values are most plausible after
@@ -81,6 +83,16 @@ observing the data. The dashed curve shows the prior.
 ```r
 plot_chains(fit)
 plot_posterior(fit, prior = TRUE)
+```
+
+### Predict new scores
+
+Each replicate uses one joint draw for the whole experiment. To simulate
+new participants seeing the same items, regenerate the participant effects.
+
+```r
+scores <- predict(fit, n_post = 50, regenerate = "participant", seed = 42)
+head(scores)
 ```
 
 ### Estimate the difference
@@ -105,6 +117,24 @@ assumes the same mean in both conditions.
 
 ## Prior and posterior draws
 
+Use `prior_template(model)` to see the comparisons available in your
+design. You can set priors in the units of the model parameter before
+fitting. Here the prior SD of the condition difference is half a point.
+
+```r
+model <- prior(model, location = list(
+  average = c(mean = 0, sd = 2),
+  condition = c(mean = 0, sd = .5)
+))
+```
+
+Here `average` is the average across the two conditions. To specify the
+intercept directly, replace that line with `intercept = coefficient(0, 2),`
+in the list. With this 0/1 coding the intercept is the value in condition 0.
+
+After fitting, `hypothesis(fit, location ~ condition)` tests a zero
+condition difference. See `?prior` for quantiles and transformed parameters.
+
 Use `selection` to choose a quantity and `scale` to choose how to express
 it. `draws(fit)` returns the combined model parameters on the natural scale
 for every trial. Use `draws(sample_prior(model))` to see what the priors
@@ -119,6 +149,9 @@ imply for those parameters.
 | `variance` | Random-effect variances | Predictor variances | Parameter variances |
 | `covariance` | Random-effect covariances | Predictor covariances | Parameter covariances |
 | `correlation` | Random-effect correlations | Predictor correlations | Parameter correlations |
+
+`draws(fit, "random")` returns the deviations for each level. With a formula,
+it returns their contributions on the linear scale.
 
 To estimate a mean score for each participant in each condition, average
 their expected scores across the items they saw.
@@ -139,6 +172,7 @@ setting all random effects to zero. See `?draws` for a numerical example.
 | How do I let a condition effect vary across participants? | `?byom_model` |
 | How do I set priors on the size and correlation of random effects? | `?huang_wand`, `?lkj` |
 | How do I check convergence or continue a fit? | `?sample_mcmc` |
+| Can I recover known values, and are the posterior intervals calibrated? | `?recovery`, `?sbc` |
 | How much evidence is there for a particular difference? | `?hypothesis` |
 | Which model predicts new trials or new participants better? | `?assess`, `?compare` |
 | How do I compare models using their full priors? | `?bridge_sampling` |

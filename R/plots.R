@@ -2,8 +2,9 @@ plot_chains <- function(x, ...) UseMethod("plot_chains")
 
 plot_posterior <- function(x, ...) UseMethod("plot_posterior")
 
-plot_chains.byom_fit <- function(x, selection = "mean", scale = "coefficient",
+plot_chains.byom_fit <- function(x, selection = "fixed", scale = NULL,
                                  formula = NULL, parameters = NULL, page = 1L, ...) {
+  scale <- .reporting_scale(scale, formula)
   chains <- seq_len(dim(x$draws$fixed)[1L])
   args <- list(...)
   if (is.null(args$col)) args$col <- if (length(chains) <= 4L)
@@ -18,10 +19,10 @@ plot_chains.byom_fit <- function(x, selection = "mean", scale = "coefficient",
   .plot_draws(x, selection, scale, formula, parameters, page, key, trace)
 }
 
-plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient",
+plot_posterior.byom_fit <- function(x, selection = "fixed", scale = NULL,
                                     formula = NULL, parameters = NULL, prior = FALSE,
                                     xlim = NULL, page = 1L, ...) {
-  scale <- match.arg(scale, eval(formals(draws)$scale))
+  scale <- .reporting_scale(scale, formula)
   if (!is.null(xlim) && (!is.numeric(xlim) || length(xlim) != 2L ||
       any(!is.finite(xlim)) || xlim[1L] >= xlim[2L]))
     stop("Supply two increasing finite values for xlim.")
@@ -92,9 +93,10 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
     titles <- titles[ids]
   }
   pages <- ceiling(nrow(index) / 6)
-  if (!is.numeric(page) || length(page) != 1L || !page %in% seq_len(pages))
+  if (!is.null(page) && (!is.numeric(page) || length(page) != 1L || !page %in% seq_len(pages)))
     stop("Choose a page from 1 to ", pages, ".")
-  rows <- seq.int(6 * (page - 1) + 1, min(6 * page, nrow(index)))
+  rows <- if (is.null(page)) seq_len(nrow(index)) else
+    seq.int(6 * (page - 1) + 1, min(6 * page, nrow(index)))
   index <- index[rows, , drop = FALSE]
   columns <- lapply(seq_along(axes), function(b) index$column[index$block == b])
   index$column <- stats::ave(index$column, index$block, FUN = seq_along)
@@ -104,7 +106,6 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
 .plot_draws <- function(x, selection, scale, formula, parameters, page, key, panel,
                         prior = FALSE) {
   selection <- match.arg(selection, eval(formals(draws)$selection))
-  scale <- match.arg(scale, eval(formals(draws)$scale))
   view <- NULL
   select <- function(axes) {
     if (is.null(view)) view <<- .plot_page(axes, selection, parameters, page)
@@ -124,14 +125,8 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
     matrix(a[, , index$column[k]], dim(a)[1L], dim(a)[2L])
   }
 
-  cols <- if (length(rows) > 2L) 2L else 1L
-  settings <- list(mfrow = c(ceiling(length(rows) / cols), cols),
-                   mar = c(3.1, 3.8, 2, 1), oma = c(0, 0, 1.8, 0),
-                   mgp = c(2.25, 0.55, 0), tcl = -0.25, las = 0,
-                   col.axis = "#405363", fg = "#677887")
-  old <- graphics::par(c(names(settings), "col", "cex", "mex"))
+  old <- .panel_layout(length(rows))
   on.exit(graphics::par(old))
-  graphics::par(settings)
   for (k in rows) {
     a <- values(post, k)
     if (any(is.finite(a))) {
@@ -140,15 +135,30 @@ plot_posterior.byom_fit <- function(x, selection = "mean", scale = "coefficient"
       graphics::plot.new()
       graphics::text(0.5, 0.5, "Undefined", col = "#677887")
     }
-    width <- graphics::strwidth(titles[k], units = "inches", font = 2)
-    graphics::title(main = titles[k], col.main = "#203B46",
-                    cex.main = min(1, graphics::par("pin")[1L] / width))
+    .panel_title(titles[k])
   }
   if (view$pages > 1L) graphics::mtext(paste(page, "/", view$pages), outer = TRUE, adj = 0.97, col = "#405363")
   graphics::legend(x = graphics::grconvertX(0.5, "ndc"), y = graphics::grconvertY(0.975, "ndc"),
                    xjust = 0.5, yjust = 0.5, legend = names(key), col = key, lwd = 2,
                    lty = if (overlay) c(1, 2) else 1, horiz = TRUE, bty = "n", xpd = NA)
   invisible(view$titles)
+}
+
+.panel_layout <- function(n) {
+  cols <- if (n > 2L) 2L else 1L
+  settings <- list(mfrow = c(ceiling(n / cols), cols),
+                   mar = c(3.1, 3.8, 2, 1), oma = c(0, 0, 1.8, 0),
+                   mgp = c(2.25, 0.55, 0), tcl = -0.25, las = 0,
+                   col.axis = "#405363", fg = "#677887")
+  old <- graphics::par(c(names(settings), "col", "cex", "mex"))
+  graphics::par(settings)
+  old
+}
+
+.panel_title <- function(title) {
+  width <- graphics::strwidth(title, units = "inches", font = 2)
+  graphics::title(main = title, col.main = "#203B46",
+                  cex.main = min(1, graphics::par("pin")[1L] / width))
 }
 
 .density_bounds <- function(info, scale, graph) {

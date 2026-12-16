@@ -52,7 +52,7 @@ void projected_callbacks() {
     state.fixed.resize(rows, 3);
     for (int i = 0; i < rows; ++i) state.fixed.row(i) << i * .1, i * -.3, i * .7;
     state.effects.resize(rows, 0);
-    state.covariance.resize(rows, 0);
+    state.covariance_coordinates.resize(rows, 0);
     state.predictors = m.predictors(state.fixed, state.effects);
     Scorer serial(m, {provider}), native(m, {provider}, 8, 0);
     state.loglik = serial.panel(state.predictors, "projection", Stage::production);
@@ -164,9 +164,9 @@ State gaussian_starts(const Model &m, int chains) {
     State state;
     state.fixed.resize(chains, 0);
     state.effects.resize(chains, 4);
-    state.covariance.resize(chains, 3);
+    state.covariance_coordinates.resize(chains, 3);
     for (int c = 0; c < chains; ++c) {
-        state.covariance.row(c) = covariance.transpose();
+        state.covariance_coordinates.row(c) = covariance.transpose();
         for (int g = 0; g < 2; ++g)
             state.effects.row(c).segment(2 * g, 2) =
                 (mean + lower * normal_vector(rng, 2)).transpose();
@@ -183,7 +183,7 @@ State hierarchical_starts(const Model &m, int chains) {
     State state;
     state.fixed.resize(chains, 0);
     state.effects.resize(chains, 4);
-    state.covariance.resize(chains, 3);
+    state.covariance_coordinates.resize(chains, 3);
     for (int c = 0; c < chains; ++c) {
         for (;;) {
             const Mat lower = hw_prior_factor(rng, 2, term.covariance.df, term.covariance.scale);
@@ -195,7 +195,7 @@ State hierarchical_starts(const Model &m, int chains) {
                                 5. * std::pow(value[1] + .35, 2));
             }
             if (std::log(uniform(rng)) < loglik) {
-                state.covariance.row(c) = pack_covariance(lower).transpose();
+                state.covariance_coordinates.row(c) = pack_covariance(lower).transpose();
                 break;
             }
         }
@@ -212,7 +212,7 @@ Mat features(const State &state, bool covariance) {
         result(c, 8) = state.effects(c, 0) * state.effects(c, 1);
         result(c, 9) = state.effects(c, 2) * state.effects(c, 3);
         if (covariance) {
-            Mat lower = unpack_covariance(state.covariance.row(c).transpose(), 2);
+            Mat lower = unpack_covariance(state.covariance_coordinates.row(c).transpose(), 2);
             Mat sigma = lower * lower.transpose();
             result(c, 10) = std::log(sigma(0, 0));
             result(c, 11) = std::log(sigma(1, 1));
@@ -353,7 +353,7 @@ int main() {
             require(discovery.brackets.size() == 8,
                     "population discovery did not update every participant-task block separately");
             population.effects.middleRows(first, ensemble_size) = ensemble.effects;
-            population.covariance.middleRows(first, ensemble_size) = ensemble.covariance;
+            population.covariance_coordinates.middleRows(first, ensemble_size) = ensemble.covariance_coordinates;
             population.loglik.middleRows(first, ensemble_size) = ensemble.loglik;
             for (int f = 0; f < m.factor_count(); ++f)
                 population.predictors[f].middleRows(first, ensemble_size) = ensemble.predictors[f];

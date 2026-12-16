@@ -130,7 +130,8 @@ model_average <- function(x, method = c("stacking", "bma"), prior = NULL,
                           bridge = NULL, repetitions = 1L) {
   method <- match.arg(method)
   if (method == "stacking") {
-    if (!is.null(bridge) || !missing(repetitions)) stop("bridge and repetitions require method = 'bma'")
+    if (!is.null(prior) || !is.null(bridge) || !missing(repetitions))
+      stop("prior, bridge and repetitions require method = 'bma'")
     if (!inherits(x, "byom_comparison")) stop("Stacking needs a compare() result")
     first <- x$assessments[[1L]]
     criterion <- intersect(c("loo", "kfold", "lfo"), names(first$pointwise))[1L]
@@ -228,19 +229,17 @@ print.byom_average <- function(x, ...) {
 # One model per complete predictive replicate preserves within-replicate dependence.
 #' @export
 predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, ...) {
-  if (length(n_post) != 1L || n_post < 1L || n_post != as.integer(n_post)) stop("n_post must be a positive integer")
+  n_post <- .replicate_count(n_post)
   if (!is.null(seed)) set.seed(seed)
   selected <- sample.int(length(object$models), n_post, replace = TRUE, prob = object$weights)
   output <- vector("list", n_post)
   fields <- c("pars", "draw_indices", "trialwise_parameters", "trialwise_feedback")
   metadata <- list()
+  generate <- if (is.null(fun)) stats::predict else fun
   for (k in unique(selected)) {
     indices <- which(selected == k)
     model <- object$models[[k]]
-    if (is.null(fun)) {
-      if (inherits(model, "byom_fit")) stop("Supply fun(model, n_post, ...) to simulate a custom BYOM likelihood")
-      value <- stats::predict(model, n_post = length(indices), ...)
-    } else value <- fun(model, n_post = length(indices), ...)
+    value <- generate(model, n_post = length(indices), ...)
     if (is.data.frame(value) && "postn" %in% names(value)) {
       for (name in fields) {
         extra <- attr(value, name)
@@ -252,8 +251,9 @@ predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, 
           lapply(seq_along(indices), function(j) extra[j, , drop = FALSE]) else as.list(extra)
         attr(value, name) <- NULL
       }
+      rows <- split(seq_len(nrow(value)), factor(value$postn, levels = seq_along(indices)))
       for (j in seq_along(indices)) {
-        item <- value[value$postn == j, , drop = FALSE]
+        item <- value[rows[[j]], , drop = FALSE]
         item$postn <- indices[j]
         item$.model <- names(object$models)[k]
         output[[indices[j]]] <- item

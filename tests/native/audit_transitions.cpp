@@ -117,13 +117,13 @@ State stationary_starts(const Model &m, int chains, uint64_t seed = 7751) {
     State state;
     state.fixed.resize(chains, 0);
     state.effects.resize(chains, G);
-    state.covariance.resize(chains, 1);
+    state.covariance_coordinates.resize(chains, 1);
     for (int c = 0; c < chains; ++c) {
         double tau;
         do {
             tau = .7 * std::sqrt(2.3 * gamma(rng, .5) / gamma(rng, 1.15));
         } while (uniform(rng) > std::pow(1. + 4. * tau * tau, -.5 * G));
-        state.covariance(c, 0) = std::log(tau);
+        state.covariance_coordinates(c, 0) = std::log(tau);
         for (int g = 0; g < G; ++g)
             state.effects(c, g) = normal(rng) / std::sqrt(1. / (tau * tau) + 4.);
     }
@@ -136,7 +136,7 @@ State stationary_starts(const Model &m, int chains, uint64_t seed = 7751) {
 Mat features(const State &state) {
     Mat result(state.chains(), 4 + 2 * state.effects.cols());
     for (int c = 0; c < state.chains(); ++c) {
-        double tau = std::exp(state.covariance(c, 0));
+        double tau = std::exp(state.covariance_coordinates(c, 0));
         Vec z = state.effects.row(c).transpose() * std::sqrt(1. / (tau * tau) + 4.);
         result.row(c).head(4) << double(tau < .1), double(tau < .25), double(tau < .5), z[0] * z[1];
         result.row(c).segment(4, z.size()) = z.transpose();
@@ -205,7 +205,7 @@ void directional_stationarity() {
     prepare_direction(m, r);
     auto features = [](const State &s) {
         Vec v(9);
-        const Mat L = unpack_covariance(s.covariance.row(0).transpose(), 2);
+        const Mat L = unpack_covariance(s.covariance_coordinates.row(0).transpose(), 2);
         v << s.fixed(0, 0), s.fixed(0, 1), s.effects.row(0).transpose(), std::log(L(0, 0)),
             std::log(L.row(1).norm()), L(1, 0) / L.row(1).norm();
         return v.array().atan().matrix().eval();
@@ -275,7 +275,7 @@ void population_axes_audit() {
     State start;
     start.fixed.resize(C, 2);
     start.effects.resize(C, 2);
-    start.covariance.resize(C, 1);
+    start.covariance_coordinates.resize(C, 1);
     for (int c = 0; c < C;) {
         Vec mu = m.fixed[0].prior_cholesky * normal_vector(exact, 2);
         double sd = .7 * std::sqrt(2.3 * gamma(exact, .5) / gamma(exact, 1.15));
@@ -284,7 +284,7 @@ void population_axes_audit() {
         if (std::log(uniform(exact)) > -2 * (x * x + y * y)) continue;
         start.fixed.row(c) = mu.transpose();
         start.effects.row(c) = u.transpose();
-        start.covariance(c++, 0) = std::log(sd);
+        start.covariance_coordinates(c++, 0) = std::log(sd);
     }
     start.predictors = m.predictors(start.fixed, start.effects);
     Scorer scorer(m, {{likelihood, {}}});
@@ -373,7 +373,7 @@ void batched_transitions() {
                 serial_levels.update(serial_next, rngs, 0, Vec::Constant(G, .7),
                     std::vector<int>(G, 2), guide, guide, Stage::production, {}, &transport, batch);
                 require((next.effects.array() == serial_next.effects.array()).all() &&
-                        (next.covariance.array() == serial_next.covariance.array()).all() &&
+                        (next.covariance_coordinates.array() == serial_next.covariance_coordinates.array()).all() &&
                         serial.cost.factor_rows == paid,
                         "parallel batch execution changed draws or likelihood cost");
             }

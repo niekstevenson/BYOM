@@ -70,7 +70,7 @@ double propose(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, cons
     for (int c = 0; c < C; ++c) {
         if (row) {
             const Mat L = t.covariance.factor(
-                s.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
+                s.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
             Mat next;
             const Vec change = redraw(t, r, rng[c], L, next);
             packed.row(c) = pack_covariance(next).transpose();
@@ -103,7 +103,7 @@ double propose(const Model &m, Scorer &sc, State &s, std::vector<RNG> &rng, cons
                 gain += std::exp(std::min(0., ratio[c])) * jump[c] * jump[c];
         } else if (std::log(uniform(rng[c])) < ratio[c]) {
             if (row) {
-                s.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) = packed.row(c);
+                s.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension()) = packed.row(c);
                 for (int g = 0; g < G; ++g)
                     s.effects.row(c).segment(t.effect_offset + g * d, d) +=
                         shifts(c, g) * r.effects.transpose();
@@ -168,7 +168,7 @@ std::vector<Pair> candidates(const Model &m, const SamplerRun &run) {
                 for (int g = 0; g < t.levels(); ++g)
                     x.row(j) += h[j]->effects.row(c).segment(t.effect_offset + g * d, d) / t.levels();
                 const Mat L = t.covariance.factor(
-                    h[j]->covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
+                    h[j]->covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
                 sd.row(j) = L.rowwise().norm().array().log().transpose();
             }
             Mat blocks(2 * batches, 2 * d);
@@ -230,13 +230,13 @@ void learn_direction(const Model &m, Scorer &sc, SamplerRun &run) {
     State pilot;
     pilot.fixed.resize(samples, m.fixed_dimension);
     pilot.effects.resize(samples, m.effect_dimension);
-    pilot.covariance.resize(samples, m.covariance_dimension);
+    pilot.covariance_coordinates.resize(samples, m.covariance_dimension);
     for (int j = 0; j < samples; ++j) {
         const auto &h = *run.training.recent[int((j + .5) * n / samples)];
         const int c = j % C;
         pilot.fixed.row(j) = h.fixed.row(c);
         pilot.effects.row(j) = h.effects.row(c);
-        pilot.covariance.row(j) = h.covariance.row(c);
+        pilot.covariance_coordinates.row(j) = h.covariance_coordinates.row(c);
     }
     pilot.predictors = m.predictors(pilot.fixed, pilot.effects);
     pilot.loglik = sc.panel(pilot.predictors, "directional_reference", Stage::direction_calibration);
@@ -312,7 +312,7 @@ void score_direction(const Model &m, SamplerRun &run, double rows, int cores) {
             state.effects.middleCols(t.effect_offset, t.levels() * d);
         for (int c = 0; c < C; ++c) {
             const Mat L =
-                t.covariance.factor(state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
+                t.covariance.factor(state.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension()).transpose());
             const Mat V = L * L.transpose();
             int col = x.cols() - q;
             for (int j = 0; j < d; ++j)

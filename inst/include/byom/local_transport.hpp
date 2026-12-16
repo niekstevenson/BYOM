@@ -6,11 +6,11 @@
 
 namespace byom {
 struct TransportState {
-    Mat fixed, effects, covariance;
+    Mat fixed, effects, covariance_coordinates;
     TransportState() = default;
     explicit TransportState(const State& state)
-        : fixed(state.fixed), effects(state.effects), covariance(state.covariance) {}
-    template<class A> void serialize(A& a) { a(fixed, effects, covariance); }
+        : fixed(state.fixed), effects(state.effects), covariance_coordinates(state.covariance_coordinates) {}
+    template<class A> void serialize(A& a) { a(fixed, effects, covariance_coordinates); }
 };
 
 // A snapshot can belong to both the rolling window and the thinned training sample.

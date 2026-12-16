@@ -193,13 +193,13 @@ KernelStats finish_transport(Scorer &scorer, State &state,
         if (!(std::log(uniform(rngs[c])) < std::min(ratio, 0.)))
             continue;
         out.accepted(c, 0) = 1;
-        Vec old = state.covariance.row(c)
+        Vec old = state.covariance_coordinates.row(c)
                       .segment(t.covariance_offset, t.covariance_dimension())
                       .transpose(),
             next = covariance.row(c).transpose();
         const int width = t.covariance.slice_dimension();
         out.squared_jump(c, 0) = (next.head(width) - old.head(width)).squaredNorm();
-        state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
+        state.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension()) =
             covariance.row(c);
         for (int g = 0; g < t.levels(); ++g)
             state.effects.row(c).segment(t.effect_offset + g * t.dimension(), t.dimension()) =
@@ -278,7 +278,7 @@ KernelStats scalar_transport(const Model &model, Scorer &scorer, State &state,
     const int C = state.chains();
     auto before = scorer.cost.factor_rows;
     std::vector<Mat> candidate(C);
-    Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
+    Mat covariance = state.covariance_coordinates.middleCols(t.covariance_offset, t.covariance_dimension());
     std::vector<std::uint64_t> cheap(C, 0);
     Vec invalid = Vec::Zero(C), target_change = Vec::Zero(C);
     parallel_for(cores, C, [&](int c) {
@@ -336,7 +336,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
     auto before = scorer.cost.factor_rows;
     const auto &chart = guide.first_chart();
     std::vector<Mat> candidate(C);
-    Mat covariance = state.covariance.middleCols(t.covariance_offset, t.covariance_dimension());
+    Mat covariance = state.covariance_coordinates.middleCols(t.covariance_offset, t.covariance_dimension());
     Vec invalid = Vec::Zero(C), target_change = Vec::Zero(C);
     std::vector<std::uint64_t> evaluations(C, 0);
     parallel_for(cores, C, [&](int c) {
@@ -423,7 +423,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     const int visits = scan.width ? scan.width : D;
     stats.accepted = Mat::Zero(C, visits); stats.invalid = Vec::Zero(C);
     for (int j = 0; j < p; ++j) origin.col(j) = state.fixed.col(columns[j]);
-    origin.rightCols(q) = state.covariance.middleCols(t.covariance_offset, q);
+    origin.rightCols(q) = state.covariance_coordinates.middleCols(t.covariance_offset, q);
     for (int j = 0; j < F; ++j) base[j] = state.predictors[factors[j]];
     auto prior = [&](const Vec& population, const Mat& effects, const Mat& L, double log_prior) {
         double value = log_prior - G * L.diagonal().array().log().sum();
@@ -529,7 +529,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
             // Full scans tune named coordinates. Frozen subsets count visits.
             ++stats.accepted(c, visits == D ? j : slot);
             for (int b = 0; b < p; ++b) state.fixed(c, columns[b]) = theta(c, b);
-            state.covariance.row(c).segment(t.covariance_offset, q) = theta.row(c).tail(q);
+            state.covariance_coordinates.row(c).segment(t.covariance_offset, q) = theta.row(c).tail(q);
             for (int g = 0; g < G; ++g)
                 state.effects.row(c).segment(t.effect_offset + g * d, d) = candidate[c].row(g);
             for (int f = 0; f < F; ++f) {

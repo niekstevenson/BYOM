@@ -280,7 +280,7 @@ LocalTransport::LocalTransport(const Model& model, const Guide& guide,
         }
         for (int c = 0; c < C; ++c)
             for (int i = 0; i < N; ++i) {
-                const Mat factor = term.covariance.factor(history[i]->covariance.row(c)
+                const Mat factor = term.covariance.factor(history[i]->covariance_coordinates.row(c)
                     .segment(term.covariance_offset, term.covariance_dimension()).transpose());
                 if (std::floor((i + 1) * collapsed[t]) > std::floor(i * collapsed[t])) {
                     // Re-augment each saved posterior state before discarding its covariance.

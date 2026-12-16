@@ -12,6 +12,12 @@
   paste0(labels[[2L]][(k - 1) %/% rows + 1], "[", labels[[1L]][(k - 1) %% rows + 1], "]")
 }
 
+# Plots and hypotheses apply the design when a formula is supplied.
+.reporting_scale <- function(scale, formula) {
+  if (!is.null(scale)) return(match.arg(scale, eval(formals(draws)$scale)))
+  if (is.null(formula)) "coefficient" else "linear"
+}
+
 # Every selection retains joint chain/iteration alignment.
 draws <- function(x, selection = c("combined", "fixed", "random", "mean",
                                   "variance", "covariance", "correlation"),
@@ -25,7 +31,9 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
   }
   if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior"))
     stop("x must contain posterior or prior draws")
-  .extract_draws(x, match.arg(selection), match.arg(scale), formula, regenerate, seed)
+  selection <- match.arg(selection)
+  if (missing(scale) && selection == "random") scale <- .reporting_scale(NULL, formula)
+  .extract_draws(x, selection, match.arg(scale), formula, regenerate, seed)
 }
 
 .extract_draws <- function(x, selection, scale, formula, regenerate = NULL, seed = NULL,
@@ -62,17 +70,21 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
 }
 
 # Shared by mapped extraction and provider-level response simulation.
-.regenerated_draws <- function(x, regenerate, seed) {
-  values <- x$draws
-  if (is.null(regenerate)) return(values)
+.regenerate_terms <- function(x, regenerate) {
+  if (is.null(regenerate)) return(integer())
   keys <- vapply(x$model$random, function(term) {
     if (length(term$grouping_variables)) paste(term$grouping_variables, collapse = ":") else term$name
   }, character(1))
   if (!is.character(regenerate) || anyNA(regenerate) || any(!regenerate %in% keys))
     stop("regenerate must select from: ", paste(unique(keys), collapse = ", "))
-  selected <- which(keys %in% regenerate)
+  which(keys %in% regenerate)
+}
+
+.regenerated_draws <- function(x, regenerate, seed) {
+  values <- x$draws
+  selected <- .regenerate_terms(x, regenerate)
   if (length(selected))
-    values$effects <- cpp_new_effects(x$model, values$covariance, values$effects, selected, seed)
+    values$effects <- cpp_new_effects(x$model, values$covariance_coordinates, values$effects, selected, seed)
   values
 }
 
@@ -84,6 +96,7 @@ sample_prior <- function(model, iterations = 1000L, seed = 20260812, effects = T
     stop("iterations must be a positive integer")
   structure(list(draws = cpp_prior(graph, iterations, seed, effects), model = graph,
                  reporting_graph = model$reporting_graph, mapping = model$mapping,
+                 simulator = model$simulator, provider_names = names(model$likelihoods),
                  cost = list(factor_rows = 0, observation_rows = 0, physical_callbacks = 0)),
             class = "byom_prior")
 }

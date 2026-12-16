@@ -11,15 +11,19 @@ uncertainty about that quantity.
 }
 \usage{
 plot_posterior(x, ...)
-\method{plot_posterior}{byom_fit}(x, selection = "mean", scale = "coefficient",
+\method{plot_posterior}{byom_fit}(x, selection = "fixed", scale = NULL,
   formula = NULL, parameters = NULL, prior = FALSE, xlim = NULL,
   page = 1L, ...)
 }
 \arguments{
 \item{x}{A fitted model from \code{\link{sample_mcmc}}.}
-\item{selection, scale, formula}{Choose a quantity, scale and optional
-averaging formula as in \code{\link{draws}}. The default shows the
-population coefficients. The same choices apply to the prior.}
+\item{selection}{The default, \code{"fixed"}, sets random deviations to
+zero. See \code{\link{draws}} for other quantities. Both curves show
+the same quantity on the same scale.}
+\item{scale}{The default is \code{"coefficient"} without a formula and
+\code{"linear"} with a formula. Use \code{"natural"} for transformed values.}
+\item{formula}{Optional averaging formula. For example, \code{~ condition}
+shows one distribution per condition.}
 \item{parameters}{Panel names or positions to display, in the requested order.}
 \item{prior}{Use \code{TRUE} to generate 1,000 draws from the fitted
 model's prior, or supply draws from \code{\link{sample_prior}} for the
@@ -49,6 +53,9 @@ for all pages. Use these names in \code{parameters} to select panels.}
 \dontrun{
 # Use the fit from the worked example in ?BYOM.
 plot_posterior(fit, prior = TRUE)
+
+# Inspect the average specified in prior() in the original units.
+plot_posterior(fit, formula = ~ 1, scale = "natural", prior = TRUE)
 
 # Compare the prior and posterior for the average score in each condition.
 p <- sample_prior(fit, 4000, effects = FALSE)

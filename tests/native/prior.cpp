@@ -42,7 +42,7 @@ int main() {
     State draws = sample_prior(model, n, 61823);
     State population = sample_prior(model, 64, 61823, false);
     require((draws.fixed.topRows(64).array() == population.fixed.array()).all() &&
-                (draws.covariance.topRows(64).array() == population.covariance.array()).all(),
+                (draws.covariance_coordinates.topRows(64).array() == population.covariance_coordinates.array()).all(),
             "omitting effects changed population prior draws");
     require(population.effects.rows() == 64 && population.effects.cols() == 0 &&
                 draws.loglik.size() == 0 && draws.predictors.empty(),
@@ -57,7 +57,7 @@ int main() {
     Mat white(n, 6);
     Vec conditional_product(n);
     for (int i = 0; i < n; ++i) {
-        Mat factor = unpack_covariance(draws.covariance.row(i).transpose(), 3);
+        Mat factor = unpack_covariance(draws.covariance_coordinates.row(i).transpose(), 3);
         for (int level = 0; level < 2; ++level)
             white.row(i).segment(3 * level, 3) =
                 factor.triangularView<Eigen::Lower>()
@@ -87,7 +87,7 @@ int main() {
         for (double p : {.2, .5, .8}) {
             double quantile = model.terms[0].covariance.scale[j] * std::sqrt(2 * p * p / (1 - p * p));
             double observed =
-                (draws.covariance.col(j).array() <= std::log(quantile)).cast<double>().mean();
+                (draws.covariance_coordinates.col(j).array() <= std::log(quantile)).cast<double>().mean();
             maximum = std::max(maximum, std::abs(observed - p) / std::sqrt(p * (1 - p) / n));
         }
     // Given Sigma, E[u_0 u_1/(tau_0 tau_1)] = rho. Multiplying by rho

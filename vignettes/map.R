@@ -1,9 +1,9 @@
 # Navigation and source symbols only. The reference text lives in man/.
 branches <- list(
   Models = "byom_model coefficient_model byom_graph design_matrix parameter_designs native_likelihood",
-  Priors = "huang_wand lkj covariance_model normal half_normal half_t",
-  Sampling = "sample_mcmc sample_prior diagnostics plot_chains",
-  Parameters = "draws coefficient_draws covariance_draws plot_posterior",
+  Priors = "prior_template prior coefficient huang_wand lkj covariance_model normal half_normal half_t",
+  Sampling = "sample_mcmc sample_prior predict recovery sbc diagnostics plot_chains",
+  Parameters = "draws coefficient_draws covariance_parameters plot_posterior",
   Evidence = "bridge_sampling hypothesis",
   Comparison = "assess compare model_average")
 
@@ -21,13 +21,22 @@ stages <- list(
     "Compile the graph" = "Model::compile Model::predictors",
     "Inspect the model" = "print.byom_model"),
   coefficient_model = c(
+    "Identify conditions" = ".reporting_design cpp_reporting_terms reporting_terms",
     "Compile both graphs" = "cpp_parameter_designs compose_parameter_designs cpp_coefficient_model compile_coefficient_model",
     "Native observation mapping" = "coefficient_mapping mapping_api MappingPlan::compile MappingPlan::evaluate_into",
     "Sequential mapping" = "MappingPlan::evaluate_row MappingPlan::advance_row",
     "Inspect the model" = "print.byom_model"),
   byom_graph = c(
+    "Identify conditions" = ".reporting_design cpp_reporting_terms reporting_terms",
     "Explicit graph" = ".check_provider cpp_compile_graph Model::compile Model::predictors",
     "Inspect the model" = "print.byom_model"),
+  prior_template = c(
+    "Read the design" = ".prior_layout cpp_prior_design .effect_contrast .prior_basis",
+    "Print the template" = "print.byom_prior_template"),
+  prior = c(
+    "Match prior summaries" = ".prior_target .calibrate_prior .link_moments cpp_probit_moments",
+    "Set fixed priors" = ".set_fixed_prior"),
+  coefficient = c("Coefficient prior" = ".calibrate_prior"),
   huang_wand = c(
     "Scale prior" = "half_t .set_covariance",
     "Covariance draws" = "hw_prior_factor hw_conditional_factor"),
@@ -53,8 +62,20 @@ stages <- list(
   sample_prior = c(
     "Prior simulation" = ".model_graph cpp_prior byom::sample_prior hw_prior_factor",
     "Inspect prior draws" = "print.byom_prior"),
+  predict = c(
+    "Select joint draws" = "predict.byom_fit predict.byom_prior .regenerate_terms",
+    "Simulate observations" = "cpp_predict FactorDesigns::inputs normal_simulator",
+    "Average predictions" = "predict.byom_average"),
+  recovery = c(
+    "Generating values" = ".generating_values .generating_draw sample_prior",
+    "Simulate and refit" = ".replications .replication_design predict.byom_prior .sample_refits cpp_sample_refits",
+    "Recovery summaries" = ".study_quantities .recovery_stats summary.byom_recovery print.byom_recovery plot.byom_recovery"),
+  sbc = c(
+    "Simulate under the prior" = ".replications .generating_draw .replication_design",
+    "Refit and rank" = ".sample_refits cpp_sample_refits .recovery_stats .sbc_rank",
+    "Check calibration" = "summary.byom_recovery plot.byom_recovery cpp_sbc_lower"),
   diagnostics = c(
-    "Split-chain diagnostics" = "cpp_diagnostics rank_rhat ess",
+    "Split-chain diagnostics" = ".diagnostic_arrays cpp_diagnostics sampling_diagnostics covariance_diagnostics split_rhat ess",
     "Automatic stopping" = "check_sampling"),
   plot_chains = c(
     "Traces by chain" = "plot_chains.byom_fit .plot_draws .plot_page .plot_index .draw_labels"),
@@ -68,17 +89,18 @@ stages <- list(
     "Model averages" = ".average_draws"),
   coefficient_draws = c(
     "Combined coefficients" = ".regenerated_draws cpp_new_effects cpp_draws combine_blocks"),
-  covariance_draws = c(
-    "Custom covariance parameters" = "cpp_covariance_draws CovarianceModel::evaluate"),
+  covariance_parameters = c(
+    "Custom covariance parameters" = "cpp_covariance_parameters CovarianceModel::evaluate"),
   bridge_sampling = c(
     "Fit a bridge" = "bridge_sampling.byom_fit cpp_bridge warp_bridge select_representation CollapsedPrior::evaluate bridge_detail::fit_warp",
     "Annealed bridge" = "path_bridge BatchLikelihood::factors",
     "Estimate the integral" = "BatchLikelihood::evaluate bridge_detail::estimate_bridge solve",
     "Inspect or reuse" = "print.byom_bridge .bridge_check"),
   hypothesis = c(
-    "Define a contrast" = ".hypothesis_means .hypothesis_values .hypothesis_mean_design cpp_hypothesis_design",
+    "Define a contrast" = ".formula_contrast .effect_contrast .hypothesis_means .hypothesis_mean_design cpp_hypothesis_design",
     "Calculate densities" = ".hypothesis_coordinate .hypothesis_affine cpp_hypothesis_normal .hypothesis_log_density",
-    "Read the result" = "print.byom_hypothesis"),
+    "Random coefficient tests" = ".hypothesis_covariance .covariance_log_prior cpp_hypothesis_covariance .covariance_log_spline",
+    "Read the result" = ".hypothesis_result print.byom_hypothesis"),
   assess = c(
     "Holdout units" = "assess.byom_fit .assessment_observations .assessment_target .assessment_key .assessment_units .assessment_plan",
     "Likelihood scoring" = ".assessment_draws .assessment_call cpp_assessment_scores score_group integration",
@@ -168,9 +190,11 @@ build_map <- function() {
     cat(readLines(tmp, encoding = "UTF-8"), sep = "\n")
     cat('</template>\n')
   }
-  data <- list(version = unname(pkg["Version"]), exports = I(ns$exports),
+  # predict is the stats generic. Show its fitted-model method in the tree.
+  definitions$predict <- definitions$predict.byom_fit
+  data <- list(version = unname(pkg["Version"]), exports = I(c(ns$exports, "predict")),
                methods = I(methods),
-               branches = branches, groups = groups, refs = definitions[symbols])
+               branches = branches, groups = groups, refs = definitions[c(symbols, "predict")])
   cat('<script id="index" type="application/json">',
       jsonlite::toJSON(data, auto_unbox = TRUE), '</script>\n', sep = "")
 }

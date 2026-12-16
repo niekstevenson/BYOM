@@ -1,56 +1,100 @@
 # A scalar equality restricts the fitted joint prior by conditioning on its
 # contrast. The nuisance prior is inherited, not replaced by a reduced model.
 hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
-                       scale = c("coefficient", "linear", "natural"), formula = NULL,
-                       prior_draws = 10000L, seed = 20261006) {
+                       scale = NULL, formula = NULL,
+                       prior_draws = 10000L, seed = 20261006, from = NULL, to = NULL,
+                       selection = c("fixed", "mean", "variance", "covariance",
+                                     "correlation", "sd_ratio"), block = NULL) {
   if (!inherits(x, "byom_fit")) stop("x must be a BYOM posterior fit")
+  selection <- match.arg(selection)
+  if (missing(H0) && selection == "sd_ratio") H0 <- 1
   if (!is.numeric(H0) || is.complex(H0) || length(H0) != 1L || !is.finite(H0))
     stop("H0 must be one finite real number")
-  if (is.null(parameter) == is.null(fun)) stop("Supply exactly one of parameter or fun")
-  scale <- match.arg(scale)
-  means <- .hypothesis_means(x, scale, formula)
-  if (!is.null(parameter)) {
-    if (!is.character(parameter) || length(parameter) != 1L || !parameter %in% colnames(means))
-      stop("parameter must match one population mean: ", paste(colnames(means), collapse = ", "))
-    if (scale == "natural") {
-      graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
-      rows <- ncol(means) / length(graph$response_names)
-      link <- graph$parameter_links[[ceiling(match(parameter, colnames(means)) / rows)]]
-      point <- (H0 - link$offset) / link$multiplier
-      if (link$multiplier == 0 || (link$link == 1L && point <= 0) ||
-          (link$link %in% 2:3 && (point <= 0 || point >= 1)))
-        stop("H0 must be inside the support of this transformed population mean")
+  if (inherits(parameter, "formula")) {
+    if (!is.null(formula)) stop("Supply one hypothesis formula")
+    formula <- parameter
+    parameter <- NULL
+  }
+  scale <- .reporting_scale(scale, formula)
+  if (!selection %in% c("fixed", "mean")) {
+    if (scale != "coefficient" || !is.null(formula) || !is.null(fun) ||
+        !is.null(from) || !is.null(to))
+      stop("For ", selection, ", use random coefficient names on the coefficient scale.")
+    return(.hypothesis_covariance(x, parameter, H0, selection, block, seed))
+  }
+  if (!is.null(block)) stop("block selects a random-effect covariance block.")
+  if (inherits(formula, "formula") && length(formula) == 3L) {
+    if (!is.null(parameter) || !is.null(fun)) stop("Supply the hypothesis formula on its own")
+    effect <- .formula_contrast(x, formula, from, to, scale, selection, H0)
+    parameter <- effect$label
+    contrast <- effect$contrast
+    evaluate <- effect$evaluate
+    posterior <- density_values <- evaluate(x)
+    point <- H0
+    log_jacobian <- 0
+  } else {
+    if (!is.null(from) || !is.null(to)) stop("Use from and to with a two-sided formula")
+    if (is.null(parameter) == is.null(fun)) stop("Supply exactly one of parameter or fun")
+    means <- .hypothesis_means(x, scale, formula, selection)
+    if (!is.null(parameter)) {
+      if (!is.character(parameter) || length(parameter) != 1L || !parameter %in% colnames(means))
+        stop("Choose one name from ", paste(colnames(means), collapse = ", "))
+      if (scale == "natural") {
+        graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
+        rows <- ncol(means) / length(graph$response_names)
+        link <- graph$parameter_links[[ceiling(match(parameter, colnames(means)) / rows)]]
+        .check_natural_null(link, H0)
+      }
+      fun <- function(p) p[[parameter]]
     }
-    fun <- function(p) p[[parameter]]
+    if (!is.function(fun)) stop("fun must be a function of one named vector")
+    design <- .hypothesis_mean_design(x, scale, formula)
+    coordinate <- .hypothesis_coordinate(fun, colnames(means), H0, design)
+    point <- coordinate$point
+    log_jacobian <- coordinate$log_jacobian
+    contrast <- NULL
+    affine <- coordinate$affine
+    if (!is.null(design) && !is.null(affine)) {
+      contrast <- drop(affine[-1L] %*% design)
+      contrast[1L] <- contrast[1L] + affine[1L]
+    }
+    density_values <- if (is.null(contrast)) .hypothesis_values(coordinate$fun, means) else
+      .linear_contrast(x, contrast)
+    posterior <- if (identical(fun, coordinate$fun)) density_values else .hypothesis_values(fun, means)
+    evaluate <- function(object)
+      .hypothesis_values(coordinate$fun, .hypothesis_means(object, scale, formula, selection))
   }
-  if (!is.function(fun)) stop("fun must be a function of one named population-mean vector")
-  posterior <- .hypothesis_values(fun, means)
-  design <- .hypothesis_mean_design(x, scale, formula)
-  coordinate <- .hypothesis_coordinate(fun, colnames(means), H0, design)
-  affine <- coordinate$affine
   normal <- NULL
-  if (!is.null(design) && !is.null(affine)) {
-    contrast <- drop(affine[-1L] %*% design)
-    contrast[1L] <- contrast[1L] + affine[1L]
-    normal <- cpp_hypothesis_normal(x$model, x$draws, contrast[-1L], contrast[1L], coordinate$point)
-  }
+  if (!is.null(contrast))
+    normal <- cpp_hypothesis_normal(x$model, x$draws, contrast[-1L], contrast[1L], point)
+  ties <- NULL
   prior_log_density <- if (is.null(normal)) {
     prior <- sample_prior(x, prior_draws, seed, effects = FALSE)
-    prior_means <- .hypothesis_means(prior, scale, formula)
-    values <- .hypothesis_values(coordinate$fun, prior_means)
-    if (anyDuplicated(values))
-      stop("The independent prior contrast draws contain exact ties; a continuous point density is not established. Check rounding, thresholds or numerical saturation.")
-    .hypothesis_log_density(values, coordinate$point, "prior")
+    values <- evaluate(prior)
+    # Only independent draws can identify ties. A chain can repeat after rejection.
+    ties <- values[duplicated(values)]
+    if (point %in% ties)
+      stop("Repeated prior values at H0 prevent a continuous density test. Check rounding or saturation.")
+    .hypothesis_log_density(values, point, "prior", ties)
   } else normal$prior_log_density
   conditional <- !is.null(normal) && normal$method == "conditional Gaussian"
   posterior_log_density <- if (conditional) normal$posterior_log_density else
-    .hypothesis_log_density(.hypothesis_values(coordinate$fun, means), coordinate$point, "posterior")
+    .hypothesis_log_density(density_values, point, "posterior", ties)
+  .hypothesis_result(H0, parameter, selection, scale, formula, posterior,
+                     prior_log_density + log_jacobian, posterior_log_density + log_jacobian,
+                     if (is.null(normal)) "logspline" else "analytic Gaussian",
+                     if (conditional) "conditional Gaussian" else "logspline",
+                     normal$conditional_log_density)
+}
+
+.hypothesis_result <- function(H0, parameter, selection, scale, formula, posterior,
+                               prior_log_density, posterior_log_density, prior_method,
+                               posterior_method, logs = NULL, block = NULL) {
   if (!is.na(prior_log_density) && !is.finite(prior_log_density))
     stop("The prior density at H0 must be finite and positive, and numerically representable")
   mcse <- NA_real_
-  if (conditional) {
+  if (!is.null(logs)) {
     # Nonoverlapping within-chain batch means, on a stable relative-density scale.
-    logs <- normal$conditional_log_density
     size <- floor(sqrt(ncol(logs)))
     batches <- if (size > 0L) ncol(logs) %/% size else 0L
     if (batches >= 2L && all(is.finite(logs))) {
@@ -61,14 +105,14 @@ hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
     }
   }
   log_BF01 <- posterior_log_density - prior_log_density
-  structure(list(H0 = H0, parameter = parameter, scale = scale, formula = formula,
-                 estimate = mean(posterior), interval = stats::quantile(posterior, c(.025, .975)),
+  structure(list(H0 = H0, parameter = parameter, selection = selection, scale = scale, formula = formula,
+                 estimate = if (selection == "sd_ratio") stats::median(posterior) else mean(posterior),
+                 interval = stats::quantile(posterior, c(.025, .975)),
                  BF01 = exp(log_BF01), BF10 = exp(-log_BF01), log_BF01 = log_BF01,
-                 prior_density = exp(prior_log_density + coordinate$log_jacobian),
-                 posterior_density = exp(posterior_log_density + coordinate$log_jacobian),
-                 method = c(prior = if (is.null(normal)) "logspline" else "analytic Gaussian",
-                            posterior = if (conditional) "conditional Gaussian" else "logspline"),
-                 mcse_log_BF01 = mcse), class = "byom_hypothesis")
+                 prior_density = exp(prior_log_density),
+                 posterior_density = exp(posterior_log_density),
+                 method = c(prior = prior_method, posterior = posterior_method),
+                 mcse_log_BF01 = mcse, block = block), class = "byom_hypothesis")
 }
 
 .hypothesis_values <- function(fun, means) {
@@ -80,11 +124,36 @@ hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
   }, numeric(1))
 }
 
-.hypothesis_log_density <- function(values, point, label) {
-  if (length(unique(values)) < 2L) stop("The ", label, " contrast is constant; no continuous density can be estimated")
-  if (point <= min(values) || point >= max(values)) {
+.hypothesis_log_density <- function(values, point, label, ties = NULL) {
+  limits <- range(values)
+  if (limits[1L] == limits[2L]) stop("The ", label, " contrast is constant; no continuous density can be estimated")
+  if (point <= limits[1L] || point >= limits[2L]) {
     warning("H0 is outside the sampled ", label, " interior; returning NA instead of extrapolating a point density. This alone does not establish that the hypothesis is invalid.", call. = FALSE)
     return(NA_real_)
+  }
+  correction <- 0
+  if (length(ties)) {
+    # Fit inside the interval around H0 free of point masses. Transform its
+    # endpoints to infinity and restore both the interval mass and Jacobian.
+    lo <- max(limits[1L], ties[ties < point])
+    hi <- min(limits[2L], ties[ties > point])
+    keep <- values > lo & values < hi
+    local <- values[keep]
+    if (length(local) < 10L || min(local) >= point || max(local) <= point)
+      stop("Too few distinct ", label, " values around H0 for a continuous density test.")
+    probit <- function(x) {
+      lower <- x - lo
+      upper <- hi - x
+      sign(upper - lower) * stats::qnorm(pmin(lower, upper) / (hi - lo))
+    }
+    values <- probit(local)
+    point <- probit(point)
+    correction <- log(mean(keep)) - log(hi - lo) - stats::dnorm(point, log = TRUE)
+  }
+  # Use the same spline knots for a contrast and its reverse.
+  if (values[which.max(abs(values - point))] < point) {
+    values <- -values
+    point <- -point
   }
   center <- stats::median(values)
   width <- stats::IQR(values) / 1.349
@@ -95,7 +164,7 @@ hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
     warning("The ", label, " point density could not be estimated; returning NA", call. = FALSE)
     return(NA_real_)
   }
-  value
+  value + correction
 }
 
 # Smooth one-to-one scalar re-expressions share a Jacobian in both ordinates.
@@ -192,8 +261,16 @@ hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
 }
 
 print.byom_hypothesis <- function(x, ...) {
-  print(data.frame(H0 = x$H0, estimate = x$estimate, lower = x$interval[1L], upper = x$interval[2L],
-                   BF01 = x$BF01, BF10 = x$BF10), row.names = FALSE)
-  cat("Prior:", x$method[["prior"]], "; posterior:", x$method[["posterior"]], "\n")
+  if (!is.null(x$block)) {
+    label <- if (x$selection == "sd_ratio") "SD ratio" else x$selection
+    pair <- paste(x$parameter, collapse = if (x$selection == "sd_ratio") " / " else ", ")
+    cat(label, " of ", pair, " in ", x$block, "\n", sep = "")
+  }
+  if (length(x$formula) == 3L) cat(x$parameter, " (", x$selection, ", ", x$scale, ")\n", sep = "")
+  result <- data.frame(H0 = x$H0, estimate = x$estimate, lower = x$interval[1L],
+                       upper = x$interval[2L], BF01 = x$BF01, BF10 = x$BF10)
+  if (x$selection == "sd_ratio") names(result)[2L] <- "median"
+  print(result, row.names = FALSE)
+  cat("Prior (", x$method[["prior"]], "), posterior (", x$method[["posterior"]], ")\n", sep = "")
   invisible(x)
 }

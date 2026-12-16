@@ -71,7 +71,7 @@ void scale_probabilities(const Model &m, SamplerRun &run, int phase_length) {
             std::vector<Mat> trace;
             trace.reserve(count);
             for (int i = begin; i < int(run.training.recent.size()); ++i)
-                trace.push_back(run.training.recent[i]->covariance.middleCols(t.covariance_offset, width));
+                trace.push_back(run.training.recent[i]->covariance_coordinates.middleCols(t.covariance_offset, width));
             Vec ess = bulk_ess(trace);
             for (int j = 0; j < ess.size(); ++j)
                 p[j] = 1 / std::max(ess[j], 1.0);
@@ -88,7 +88,7 @@ Mat transport_history(const SamplerRun& run, const RandomTerm& term, const Trans
     Mat rows(std::max(n, 1) * C, p + q);
     for (int k = 0; k < std::max(n, 1); ++k) {
         const Mat& fixed = n ? run.training.recent[k]->fixed : run.state.fixed;
-        const Mat& covariance = n ? run.training.recent[k]->covariance : run.state.covariance;
+        const Mat& covariance = n ? run.training.recent[k]->covariance_coordinates : run.state.covariance_coordinates;
         for (int j = 0; j < p; ++j) rows.block(k * C, j, C, 1) = fixed.col(g.columns[j]);
         rows.block(k * C, p, C, q) = covariance.middleCols(term.covariance_offset, q);
     }
@@ -620,7 +620,7 @@ bool learning_stable(const Model& m, SamplerRun& run, PhaseLearning& phase,
     Mat lower = Mat::Constant(run.state.chains(), width, std::numeric_limits<double>::infinity()), upper = -lower;
     for (int i = 0; i < count; ++i) {
         const auto& state = *run.training.recent[run.training.recent.size() - count + i];
-        trace[i] << state.fixed, state.effects, state.covariance;
+        trace[i] << state.fixed, state.effects, state.covariance_coordinates;
         lower = lower.cwiseMin(trace[i]);
         upper = upper.cwiseMax(trace[i]);
     }
@@ -645,7 +645,7 @@ bool learning_stable(const Model& m, SamplerRun& run, PhaseLearning& phase,
 void copy_chain(State& to, int destination, const State& from, int source) {
     to.fixed.row(destination) = from.fixed.row(source);
     to.effects.row(destination) = from.effects.row(source);
-    to.covariance.row(destination) = from.covariance.row(source);
+    to.covariance_coordinates.row(destination) = from.covariance_coordinates.row(source);
     to.loglik.row(destination) = from.loglik.row(source);
     for (size_t f = 0; f < from.predictors.size(); ++f)
         to.predictors[f].row(destination) = from.predictors[f].row(source);
@@ -667,7 +667,7 @@ struct ChainExecutor {
             : scorer(parent, cores, first), levels(scorer, 1, cores) {
             const auto& m = parent.model;
             state.fixed.resize(1, m.fixed_dimension); state.effects.resize(1, m.effect_dimension);
-            state.covariance.resize(1, m.covariance_dimension); state.loglik.resize(1, m.factor_count());
+            state.covariance_coordinates.resize(1, m.covariance_dimension); state.loglik.resize(1, m.factor_count());
             state.predictors.assign(m.factor_count(), Mat(1, m.response_count()));
         }
     };
@@ -725,7 +725,7 @@ struct ChainExecutor {
                         if (i + 1 < count) {
                             step.state.fixed = chain.state.fixed;
                             step.state.effects = chain.state.effects;
-                            step.state.covariance = chain.state.covariance;
+                            step.state.covariance_coordinates = chain.state.covariance_coordinates;
                             step.state.loglik = chain.state.loglik;
                             if (predictors)
                                 step.state.predictors = chain.state.predictors;
@@ -847,7 +847,7 @@ void PosteriorMeans::add(const Model& m, const State& state, double weight) {
     for (size_t j = 0; j < m.terms.size(); ++j) {
         const auto& t = m.terms[j];
         for (int c = 0; c < state.chains(); ++c) {
-            const Mat L = t.covariance.factor(state.covariance.row(c)
+            const Mat L = t.covariance.factor(state.covariance_coordinates.row(c)
                 .segment(t.covariance_offset, t.covariance_dimension()).transpose());
             covariance[j].noalias() += weight * L * L.transpose();
         }
@@ -873,6 +873,8 @@ void validate_options(const Model& m, const SamplerOptions& o) {
         throw std::invalid_argument("coordinate_acceptance must be between zero and one");
     if (o.collapsed_batch < 1)
         throw std::invalid_argument("collapsed_batch must be positive");
+    if (!o.checkpoint.empty() && o.log_likelihood != SamplerOptions::LogLikelihood::Factors)
+        throw std::invalid_argument("checkpoints require factor log likelihoods");
     if (!o.checkpoint.empty() && m.target_id.empty())
         throw std::invalid_argument("checkpointing requires target_id");
     if (o.resume && o.checkpoint.empty())
@@ -971,10 +973,10 @@ void Sampler::resume() {
         throw std::invalid_argument("checkpoint exceeds requested horizon");
     if (run.state.fixed.cols() != m.fixed_dimension ||
         run.state.effects.cols() != m.effect_dimension ||
-        run.state.covariance.cols() != m.covariance_dimension ||
+        run.state.covariance_coordinates.cols() != m.covariance_dimension ||
         run.state.fixed.rows() != static_cast<int>(run.rngs.size()) ||
         run.state.effects.rows() != run.state.fixed.rows() ||
-        run.state.covariance.rows() != run.state.fixed.rows())
+        run.state.covariance_coordinates.rows() != run.state.fixed.rows())
         throw std::runtime_error("checkpoint coefficient dimensions differ");
     auto rebuilt = m.predictors(run.state.fixed, run.state.effects);
     if (rebuilt.size() != run.state.predictors.size())
@@ -1308,8 +1310,11 @@ void Sampler::sample() {
             run.sums.intermediate += steps - 1;
             run.draws.fixed.push_back(run.state.fixed);
             run.draws.effects.push_back(run.state.effects);
-            run.draws.covariance.push_back(run.state.covariance);
-            run.draws.loglik.push_back(run.state.loglik);
+            run.draws.covariance_coordinates.push_back(run.state.covariance_coordinates);
+            if (o.log_likelihood == SamplerOptions::LogLikelihood::Factors)
+                run.draws.loglik.push_back(run.state.loglik);
+            else if (o.log_likelihood == SamplerOptions::LogLikelihood::Total)
+                run.draws.loglik.emplace_back(run.state.loglik.rowwise().sum());
             if (o.store_predictors)
                 run.draws.predictors.push_back(run.state.predictors);
         });

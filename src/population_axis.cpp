@@ -23,7 +23,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
         if (axis.scale) {
             const auto &t = m.terms[axis.block];
             const auto packed =
-                state.covariance.row(c).segment(t.covariance_offset, t.covariance_dimension());
+                state.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension());
             multiplier[c] = std::exp(delta[c]);
             const double sd = std::exp(packed[j] + delta[c]);
             ratio[c] = sd > 0 && std::isfinite(sd) && multiplier[c] > 0 && std::isfinite(multiplier[c])
@@ -64,7 +64,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
         if (!(std::log(uniform((*rng)[c])) < ratio[c])) continue;
         if (axis.scale) {
             const auto &t = m.terms[axis.block];
-            state.covariance(c, t.covariance_offset + j) += delta[c];
+            state.covariance_coordinates(c, t.covariance_offset + j) += delta[c];
             for (int g = 0; g < t.levels(); ++g) {
                 auto &b = state.effects(c, t.effect_offset + g * t.dimension() + j);
                 b *= multiplier[c];
@@ -105,7 +105,7 @@ Mat features(const Model &m, const TransportState &s, const std::vector<Populati
                 ss += diff * (b - mean);
             }
             x(c, k) = ss > 0 ? .5 * std::log(ss / t.levels())
-                             : s.covariance(c, t.covariance_offset + a.column);
+                             : s.covariance_coordinates(c, t.covariance_offset + a.column);
         }
     }
     return x;
@@ -186,13 +186,13 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
     State pilot;
     pilot.fixed.resize(samples, m.fixed_dimension);
     pilot.effects.resize(samples, m.effect_dimension);
-    pilot.covariance.resize(samples, m.covariance_dimension);
+    pilot.covariance_coordinates.resize(samples, m.covariance_dimension);
     for (int r = 0; r < samples; ++r) {
         const int c = C <= samples ? r % C : int((r + .5) * C / samples);
         const int i = int((r + .5) * n / samples);
         pilot.fixed.row(r) = history[i]->fixed.row(c);
         pilot.effects.row(r) = history[i]->effects.row(c);
-        pilot.covariance.row(r) = history[i]->covariance.row(c);
+        pilot.covariance_coordinates.row(r) = history[i]->covariance_coordinates.row(c);
     }
     pilot.predictors = m.predictors(pilot.fixed, pilot.effects);
     pilot.loglik = scorer.panel(pilot.predictors, "population_axis_reference", Stage::axis_calibration);
@@ -219,7 +219,7 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
                 : "mean:" + m.fixed[a.block].name + ":" + m.fixed[a.block].coefficient_names[a.column]);
         const int col =
             a.scale ? m.terms[a.block].covariance_offset + a.column : m.fixed[a.block].offset + a.column;
-        const Vec values = a.scale ? Vec(pilot.covariance.col(col)) : Vec(pilot.fixed.col(col));
+        const Vec values = a.scale ? Vec(pilot.covariance_coordinates.col(col)) : Vec(pilot.fixed.col(col));
         double precision = a.scale ? m.terms[a.block].levels() : a.precision_column[a.column];
         if (!a.scale) {
             const auto &design = m.fixed[a.block].design;

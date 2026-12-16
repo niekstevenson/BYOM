@@ -53,7 +53,7 @@ std::vector<FittingBlock> fitting_blocks(const Model &model, const State &state)
     const auto offsets = centered_offsets(model, state, ti);
     Mat covariance = Mat::Zero(term.dimension(), term.dimension());
     for (int c = 0; c < state.chains(); ++c) {
-      Mat l = term.covariance.factor(state.covariance.row(c)
+      Mat l = term.covariance.factor(state.covariance_coordinates.row(c)
                                     .segment(term.covariance_offset, term.covariance_dimension())
                                     .transpose());
       covariance.noalias() += l * l.transpose();
@@ -87,7 +87,7 @@ void replace_members(State &state, const std::vector<int> &selected, const State
     const int c = selected[j];
     state.fixed.row(c) = sub.fixed.row(j);
     state.effects.row(c) = sub.effects.row(j);
-    state.covariance.row(c) = sub.covariance.row(j);
+    state.covariance_coordinates.row(c) = sub.covariance_coordinates.row(j);
     state.loglik.row(c) = sub.loglik.row(j);
     for (size_t f = 0; f < state.predictors.size(); ++f)
       state.predictors[f].row(c) = sub.predictors[f].row(j);
@@ -270,7 +270,7 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
     std::vector<detail::ScatterScan> scatter_scans;
     scatter_scans.reserve(state.chains());
     for (int c = 0; c < state.chains(); ++c) {
-      Mat l = term.covariance.factor(state.covariance.row(c)
+      Mat l = term.covariance.factor(state.covariance_coordinates.row(c)
                                     .segment(term.covariance_offset, term.covariance_dimension())
                                     .transpose());
       if (!degrees) {
@@ -325,7 +325,7 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
         scatter_scans[c].advance(state.effects.row(c).segment(offset, term.dimension()).transpose());
     }
     for (size_t c = 0; c < scatter_scans.size(); ++c)
-      state.covariance.row(c).segment(term.covariance_offset, term.covariance_dimension()) =
+      state.covariance_coordinates.row(c).segment(term.covariance_offset, term.covariance_dimension()) =
           pack_covariance(
               hw_conditional_factor(rngs[c], effect_rows(state, term, c), auxiliary[c], term.covariance.df))
               .transpose();
@@ -449,7 +449,7 @@ State subset_state(const State &state, const std::vector<int> &indices) {
   State out;
   out.fixed.resize(indices.size(), state.fixed.cols());
   out.effects.resize(indices.size(), state.effects.cols());
-  out.covariance.resize(indices.size(), state.covariance.cols());
+  out.covariance_coordinates.resize(indices.size(), state.covariance_coordinates.cols());
   out.loglik.resize(indices.size(), state.loglik.cols());
   for (const auto &eta : state.predictors)
     out.predictors.push_back(Mat(indices.size(), eta.cols()));
@@ -457,7 +457,7 @@ State subset_state(const State &state, const std::vector<int> &indices) {
     int i = indices[j];
     out.fixed.row(j) = state.fixed.row(i);
     out.effects.row(j) = state.effects.row(i);
-    out.covariance.row(j) = state.covariance.row(i);
+    out.covariance_coordinates.row(j) = state.covariance_coordinates.row(i);
     out.loglik.row(j) = state.loglik.row(i);
     for (size_t f = 0; f < state.predictors.size(); ++f)
       out.predictors[f].row(j) = state.predictors[f].row(i);
@@ -520,7 +520,7 @@ PopulationReduction reduce_population(const Model &model, const State &state,
     std::vector<Mat> precision;
     for (int c = 0; c < population; ++c)
       precision.push_back(precision_from_cholesky(
-          term.covariance.factor(state.covariance.row(c)
+          term.covariance.factor(state.covariance_coordinates.row(c)
                                 .segment(term.covariance_offset, term.covariance_dimension())
                                 .transpose())));
     for (int l = 0; l < term.levels(); ++l)

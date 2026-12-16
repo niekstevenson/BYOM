@@ -68,6 +68,7 @@ byom::DataFrame data_frame(SEXP value) {
             }
         } else if (TYPEOF(item) == LGLSXP) {
             column.categorical = true;
+            column.levels = {"FALSE", "TRUE"};
             LogicalVector values(item);
             column.values.resize(out.rows);
             for (int i = 0; i < out.rows; ++i) {
@@ -444,14 +445,22 @@ std::vector<std::string> effect_names(const Model &m) {
                 out.push_back(t.name + ":" + g + ":" + n);
     return out;
 }
-std::vector<std::string> covariance_names(const Model &m) {
+std::vector<std::string> covariance_names(const Model &m, bool coordinates) {
     std::vector<std::string> out;
     for (const auto &t : m.terms) {
         if (t.covariance.custom()) {
             for (const auto& p : t.covariance.model.parameters)
                 for (int index : p.active)
-                    out.push_back(t.name + ":" + p.name + "[" + std::to_string(index % p.rows + 1) +
+                    out.push_back(t.name + ":coordinate:" + p.name + "[" + std::to_string(index % p.rows + 1) +
                         (p.cols == 1 ? "" : "," + std::to_string(index / p.rows + 1)) + "]");
+            continue;
+        }
+        if (!coordinates) {
+            const auto& names = t.coefficient_names;
+            for (int i = 0; i < t.dimension(); ++i)
+                for (int j = 0; j <= i; ++j)
+                    out.push_back(t.name + (i == j ? ":variance:" + names[i] :
+                                  ":covariance:" + names[i] + ":" + names[j]));
             continue;
         }
         for (const auto &n : t.coefficient_names)
@@ -507,16 +516,34 @@ List controller_list(const Model &m, const SamplerRun &run) {
 } // namespace byom_r
 using namespace byom_r;
 
-// [[Rcpp::export]]
-Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
-                               Rcpp::IntegerVector observations, Rcpp::List options,
-                               std::string target_id) {
-    auto frame = data_frame(data);
+static auto formula_inputs(const CharacterVector& formulas) {
     std::vector<std::pair<std::string, std::string>> f;
     SEXP raw_names = Rf_getAttrib(formulas, R_NamesSymbol);
     CharacterVector names = Rf_isNull(raw_names) ? CharacterVector(0) : CharacterVector(raw_names);
     for (int i = 0; i < formulas.size(); ++i)
         f.push_back({names.size() ? as<std::string>(names[i]) : "", as<std::string>(formulas[i])});
+    return f;
+}
+
+// [[Rcpp::export]]
+Rcpp::List cpp_reporting_terms(Rcpp::CharacterVector formulas) {
+    List terms(formulas.size());
+    CharacterVector parameters(formulas.size());
+    int i = 0;
+    for (const auto& [key, text] : formula_inputs(formulas)) {
+        auto [parameter, labels] = byom::reporting_terms(key, text);
+        parameters[i] = parameter;
+        terms[i++] = wrap(labels);
+    }
+    terms.attr("names") = parameters;
+    return terms;
+}
+
+// [[Rcpp::export]]
+Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
+                               Rcpp::IntegerVector observations, Rcpp::List options,
+                               std::string target_id) {
+    auto frame = data_frame(data);
     if (observations.size() != frame.rows)
         stop("observation_count must match data rows");
     std::vector<byom::Factor> factors;
@@ -527,10 +554,13 @@ Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
     o.fixed_prior_scale = option<double>(options, "fixed_prior_scale", 10);
     o.huang_wand_df = option<double>(options, "huang_wand_df", 2);
     o.huang_wand_scale = option<double>(options, "huang_wand_scale", 1);
-    auto model = byom::compile_formula(f, frame, std::move(factors), o);
+    std::vector<std::vector<std::string>> terms;
+    auto model = byom::compile_formula(formula_inputs(formulas), frame, std::move(factors), o, &terms);
+    List labels = wrap(terms);
+    labels.attr("names") = model.response_names;
     model.target_id = target_id;
     parameter_options(model, options);
-    return List::create(_["graph"] = model_list(model));
+    return List::create(_["graph"] = model_list(model), _["fixed_terms"] = labels);
 }
 // [[Rcpp::export]]
 Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) {
@@ -555,13 +585,13 @@ Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) 
     return model_list(model);
 }
 // [[Rcpp::export]]
-Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
+Rcpp::List cpp_diagnostics(Rcpp::NumericVector values, SEXP covariance_graph = R_NilValue) {
     IntegerVector dimensions = values.attr("dim");
     if (dimensions.size() != 3)
         stop("expected a three-dimensional draw array");
     int c = dimensions[0], n = dimensions[1], p = dimensions[2];
-    if (c < 2 || n < 6)
-        stop("diagnostics need at least two chains and six draws");
+    if (c < 1 || n < 6)
+        stop("diagnostics need at least six draws per chain");
     for (double value : values)
         if (!std::isfinite(value)) stop("diagnostic draws must be finite");
     std::vector<byom::Mat> trace(n, byom::Mat(c, p));
@@ -570,8 +600,27 @@ Rcpp::List cpp_diagnostics(Rcpp::NumericVector values) {
             std::copy_n(values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j), c,
                         trace[t].col(j).data());
     byom::Vec rhat, ess;
-    byom::sampling_diagnostics(trace, 1, &rhat, &ess);
-    return List::create(_["rhat"] = wrap_vector(rhat), _["bulk_ess"] = wrap_vector(ess));
+    byom::Vec* rhat_out = c > 1 ? &rhat : nullptr;
+    CharacterVector labels;
+    if (Rf_isNull(covariance_graph)) {
+        byom::sampling_diagnostics(trace, 1, rhat_out, &ess);
+        if (values.hasAttribute("dimnames")) {
+            List axes = values.attr("dimnames");
+            if (!Rf_isNull(axes[2])) labels = axes[2];
+        }
+    } else {
+        const auto model = model_value(List(covariance_graph), ModelUse::Coefficients);
+        if (p != model.covariance_dimension) stop("covariance coordinates do not match the model");
+        byom::covariance_diagnostics(model, trace, 1, rhat_out, &ess);
+        labels = wrap(covariance_names(model, false));
+    }
+    auto r = rhat_out ? wrap_vector(rhat) : NumericVector(p, NA_REAL);
+    auto e = wrap_vector(ess);
+    if (labels.size()) {
+        r.names() = labels;
+        e.names() = labels;
+    }
+    return List::create(_["rhat"] = r, _["bulk_ess"] = e);
 }
 namespace {
 byom::SamplerOptions sampler_options(const Rcpp::List& options) {
@@ -607,17 +656,31 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     o.checkpoint = option<std::string>(options, "checkpoint", o.checkpoint);
     return o;
 }
+List parameter_draws(const byom::Model& model, const byom::Draws& draws) {
+    return List::create(_["fixed"] = draw_array(draws.fixed, fixed_names(model)),
+                        _["effects"] = draw_array(draws.effects, effect_names(model)),
+                        _["covariance_coordinates"] = draw_array(draws.covariance_coordinates, covariance_names(model, true)));
+}
+
+List stopping_summary(const byom::Model& model, const byom::SamplerOptions& o,
+                      const byom::SamplerRun& run) {
+    const bool monitored = (o.rhat || o.ess) && (model.fixed_dimension || model.effect_dimension);
+    const auto& check = run.stopping;
+    return List::create(
+        _["reason"] = !monitored ? "iterations" : check.met ? "targets" : "max_iterations",
+        _["iterations"] = int(run.draws.fixed.size()),
+        _["max_rhat"] = std::isnan(check.max_rhat) ? NA_REAL : check.max_rhat,
+        _["min_bulk_ess"] = std::isnan(check.min_bulk_ess) ? NA_REAL : check.min_bulk_ess);
+}
+
 Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& o,
                           const byom::SamplerRun& run) {
     std::vector<std::string> factor_names;
     for (const auto &f : model.factors)
         factor_names.push_back(f.name);
-    List draw_values =
-        List::create(_["fixed"] = draw_array(run.draws.fixed, fixed_names(model)),
-                     _["effects"] = draw_array(run.draws.effects, effect_names(model)),
-                     _["covariance"] = draw_array(run.draws.covariance, covariance_names(model)),
-                     _["log_likelihood"] = draw_array(run.draws.loglik, factor_names),
-                     _["predictors"] = R_NilValue);
+    List draw_values = parameter_draws(model, run.draws);
+    draw_values["log_likelihood"] = draw_array(run.draws.loglik, factor_names);
+    draw_values.push_back(R_NilValue, "predictors");
     if (o.store_predictors) {
         int c = o.chains, n = run.draws.fixed.size(), F = model.factor_count(), p = model.response_count();
         NumericVector values(R_xlen_t(c) * n * F * p);
@@ -721,13 +784,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     }
     result["posterior_mean"] = List::create(_["fixed"] = fixed_mean, _["effects"] = effect_mean,
         _["covariance"] = covariance, _["intermediate_per_chain"] = double(run.sums.intermediate));
-    const bool monitored = (o.rhat || o.ess) && (model.fixed_dimension || model.effect_dimension);
-    const auto& check = run.stopping;
-    result["stopping"] = List::create(
-        _["reason"] = !monitored ? "iterations" : check.met ? "targets" : "max_iterations",
-        _["iterations"] = int(run.draws.fixed.size()),
-        _["max_rhat"] = std::isnan(check.max_rhat) ? NA_REAL : check.max_rhat,
-        _["min_bulk_ess"] = std::isnan(check.min_bulk_ess) ? NA_REAL : check.min_bulk_ess);
+    result["stopping"] = stopping_summary(model, o, run);
     const auto& ladder = run.tempering;
     NumericVector powers(ladder.hot.size() + 1, 1.);
     for (size_t j = 0; j < ladder.hot.size(); ++j) powers[j+1] = ladder.hot[j].state.beta;
@@ -783,7 +840,8 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
 
 // [[Rcpp::export]]
 Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
-                            Rcpp::List options, Rcpp::NumericVector seeds) {
+                            Rcpp::List options, Rcpp::NumericVector seeds,
+                            Rcpp::Nullable<Rcpp::NumericMatrix> truth = R_NilValue) {
     const int count = graphs.size();
     auto o = sampler_options(options);
     if (o.cores < 1 || o.chains < 1 || likelihoods.size() != count || seeds.size() != count)
@@ -823,6 +881,19 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
         }
     }
     std::vector<byom::SamplerRun> runs(count);
+    const bool study = option<bool>(options, "study", false);
+    const bool sbc = truth.isNotNull();
+    using Storage = byom::SamplerOptions::LogLikelihood;
+    o.log_likelihood = sbc ? Storage::Total : Storage::None;
+    byom::Mat generating;
+    if (sbc) {
+        generating = matrix(truth.get());
+        for (const auto& model : models)
+            if (generating.rows() != count || generating.cols() != model.fixed_dimension + model.effect_dimension)
+                stop("Generating coefficients do not match the model");
+    }
+    std::vector<double> scores(count);
+    std::vector<std::string> errors(count);
     // R calls, including interrupt handling, stay on the calling thread.
     const auto caller = std::this_thread::get_id();
     tbb::global_control pool(tbb::global_control::max_allowed_parallelism, o.cores);
@@ -830,15 +901,39 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
         auto settings = o;
         settings.seed = seed_values[i];
         byom::Scorer scorer(models[i], providers[i]);
-        runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](byom::Stage, int) {
-            if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
-        });
+        try {
+            runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](byom::Stage, int) {
+                if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
+            });
+            if (sbc) {
+                const auto& m = models[i];
+                auto inputs = m.predictors(generating.row(i).head(m.fixed_dimension),
+                                           generating.row(i).tail(m.effect_dimension));
+                scores[i] = scorer.panel(inputs, "sbc", byom::Stage::production).sum();
+            }
+        } catch (const std::runtime_error& e) {
+            if (!study) throw;
+            errors[i] = e.what();
+        }
+        runs[i].cost = scorer.cost;
     });
     Rcpp::checkUserInterrupt();
     Rcpp::List results(count);
     for (int i = 0; i < count; ++i) {
-        results[i] = sampler_result(models[i], o, runs[i]);
-        runs[i] = byom::SamplerRun(); // Release native draws as each R result is constructed.
+        // Return just the draws and diagnostics used by the caller.
+        auto& run = runs[i];
+        List result = List::create(_["cost"] = cost_list(run.cost), _["wall_seconds"] = run.wall_seconds);
+        if (!errors[i].empty()) result["error"] = errors[i];
+        else {
+            result["draws"] = parameter_draws(models[i], run.draws);
+            result["stopping"] = stopping_summary(models[i], o, run);
+            if (sbc) {
+                result["log_likelihood"] = draw_array(run.draws.loglik, {"log_likelihood"});
+                result["true_log_likelihood"] = scores[i];
+            }
+        }
+        results[i] = result;
+        run = byom::SamplerRun();
     }
     return results;
 }

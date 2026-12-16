@@ -27,7 +27,7 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
         std::vector<Mat> prior(N);
         Mat regularizer = Mat::Zero(d, d);
         for (int i = 0; i < N; ++i) {
-            const Mat L = t.covariance.factor(history[i / C]->covariance.row(i % C)
+            const Mat L = t.covariance.factor(history[i / C]->covariance_coordinates.row(i % C)
                                                 .segment(t.covariance_offset, t.covariance_dimension())
                                                 .transpose());
             prior[i] = precision(L);
@@ -221,7 +221,7 @@ Mat local_hmc_features(const Model& m, const T& state) {
     for (int t = 0; t < int(m.terms.size()); ++t) {
         const auto& term = m.terms[t];
         for (int c = 0; c < C; ++c) {
-            const Mat L = term.covariance.factor(state.covariance.row(c)
+            const Mat L = term.covariance.factor(state.covariance_coordinates.row(c)
                                                 .segment(term.covariance_offset, term.covariance_dimension())
                                                 .transpose());
             const Mat V = L * L.transpose();
@@ -262,7 +262,7 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
         State start;
         start.fixed = h.fixed;
         start.effects = h.effects;
-        start.covariance = h.covariance;
+        start.covariance_coordinates = h.covariance_coordinates;
         start.predictors = m.predictors(h.fixed, h.effects);
         start.loglik = bank.logs[i];
         auto movement = [&](const LocalHMCTuning& q) {
@@ -304,7 +304,7 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
             State start;
             start.fixed = h.fixed;
             start.effects = h.effects;
-            start.covariance = h.covariance;
+            start.covariance_coordinates = h.covariance_coordinates;
             start.predictors = m.predictors(h.fixed, h.effects);
             start.loglik = bank.logs[index];
             for (int rep = 0; rep < repeats; ++rep) {

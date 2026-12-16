@@ -8,7 +8,7 @@ pass it directly to \code{\link{byom_model}} or \code{\link{coefficient_model}}.
 Use \code{native_likelihood()} to wrap a provider you write in C++.
 }
 \usage{
-native_likelihood(pointer, observations = NULL)
+native_likelihood(pointer, observations = NULL, rebuild = NULL)
 }
 \arguments{
 \item{pointer}{An owning external pointer to a compiled
@@ -21,6 +21,9 @@ for each observation represented by a row. Include grouping labels and
 use \code{.response} columns for observed outcomes. For a sequence in
 which earlier outcomes influence later trials, keep trials in order
 within a factor and set \code{attr(observations, "ordered") <- TRUE}.}
+\item{rebuild}{For \code{\link{recovery}} and \code{\link{sbc}}, a function
+of one data frame that returns a fresh \code{byom_likelihood} for the
+simulated observations. See below.}
 }
 \details{
 One likelihood factor can represent one trial or a complete sequence
@@ -28,6 +31,22 @@ of trials. For example, a learning model may need all the trials of a
 participant to evaluate one parameter vector. To score individual
 observations with \code{\link{assess}}, supply observation metadata and
 a pointwise likelihood function.
+}
+\section{Refitting simulated observations}{
+BYOM calls \code{rebuild(data)} once per provider and simulated dataset,
+before sampling. The columns include the outcomes named by the
+\code{\link[=predict.byom_fit]{simulator}}. Rows follow the provider's
+factor order, then trial order within each factor.
+
+\code{.factor} numbers the new factors from one within this provider.
+\code{.observation} numbers trials within a factor.
+\code{.data_index} identifies the original data index, so the provider
+can look up trial conditions or other design information. Factors that
+shared an original index receive separate simulated observations.
+
+For example, a Gaussian provider with known standard deviation 0.5
+can use \code{rebuild = function(data) normal_likelihood(data$score, 0.5)}.
+For a sequence, rebuild any history that depends on the simulated outcomes.
 }
 \section{Writing the provider}{
 The C++ function \code{evaluate} takes a zero-based data index and a
@@ -48,10 +67,11 @@ data at the resulting parameters. For model evidence, include all
 normalizing constants in that density.
 }
 \value{
-A \code{byom_likelihood} containing the provider pointer and observation
-metadata. Recreate the provider from the same data when starting a new R
+A \code{byom_likelihood} containing the provider pointer, observation
+metadata and optional rebuild function. Recreate the provider from the same data when starting a new R
 session.
 }
+\seealso{\code{\link[=predict.byom_fit]{predict()}} for the matching C++ simulator.}
 \examples{
 \dontrun{
 # Compile the Gaussian example included with BYOM.

@@ -37,7 +37,7 @@ void exchange_replicas(Tempering& ladder, State& cold, int sweep) {
             ++ladder.accepted[j];
             a.fixed.row(c).swap(b.fixed.row(c));
             a.effects.row(c).swap(b.effects.row(c));
-            a.covariance.row(c).swap(b.covariance.row(c));
+            a.covariance_coordinates.row(c).swap(b.covariance_coordinates.row(c));
             a.loglik.row(c).swap(b.loglik.row(c));
             for (size_t f = 0; f < a.predictors.size(); ++f)
                 a.predictors[f].row(c).swap(b.predictors[f].row(c));
@@ -103,13 +103,13 @@ void ReplicaExchange::calibrate(Scorer& sc, SamplerRun& run, const SamplerOption
         State& state = r.state;
         state.fixed.resizeLike(h.fixed);
         state.effects.resizeLike(h.effects);
-        state.covariance.resizeLike(h.covariance);
+        state.covariance_coordinates.resizeLike(h.covariance_coordinates);
         state.loglik.resizeLike(bank.logs.front());
         for (int c = 0; c < C; ++c) {
             const int from = (c + j) % C;
             state.fixed.row(c) = h.fixed.row(from);
             state.effects.row(c) = h.effects.row(from);
-            state.covariance.row(c) = h.covariance.row(from);
+            state.covariance_coordinates.row(c) = h.covariance_coordinates.row(from);
             state.loglik.row(c) = bank.logs[at].row(from);
         }
         state.predictors = sc.model.predictors(state.fixed, state.effects);

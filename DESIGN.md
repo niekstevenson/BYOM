@@ -345,7 +345,7 @@ continuation through all phases and native likelihood fixtures.
 ## Parameter draws and population moments
 
 `MappingPlan` executes provider-defined likelihood operations. Population summaries use
-only the model's Gaussian designs and declared identity/exp/probit links,
+only the model's Gaussian designs and declared identity, exp, probit or logit links,
 with affine offsets and multipliers. Arbitrary likelihood operations and trend
 trajectories are not part of this restricted moment calculation.
 
@@ -417,8 +417,11 @@ pairwise covariances have Gaussian identities. Probit covariance integrates
 Plackett's correlation derivative, described in
 [Komelj, §2](https://arxiv.org/html/2312.00011v2), with a stable correlation angle
 near singularity. Normal log tails use the [NIST erfc expansion](https://dlmf.nist.gov/7.12).
-These numerical special functions require no participant simulation or model
-likelihood queries. Logit supports fixed and combined draws.
+Logit moments use deterministic Gaussian integration. For covariance with
+an identity or exp link, Stein's identity or exponential tilting reduces the
+calculation to one dimension. For probit and logit pairs, BYOM conditions on
+the logit predictor. These calculations require no participant simulation or
+model likelihood queries.
 
 Means-only queries avoid joint covariance allocation. Linear summaries aggregate
 focal Gaussian loadings first; natural summaries accumulate scalar means and pairwise

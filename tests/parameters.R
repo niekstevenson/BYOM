@@ -12,7 +12,7 @@ m <- byom_model(location ~ A + B + (1 + A | participant) + (1 | item), d,
 p <- sample_prior(m, 3, seed = 7921)
 population_only <- sample_prior(m, 3, seed = 7921, effects = FALSE)
 stopifnot(identical(p$draws$fixed, population_only$draws$fixed),
-          identical(p$draws$covariance, population_only$draws$covariance),
+          identical(p$draws$covariance_coordinates, population_only$draws$covariance_coordinates),
           p$cost$factor_rows == 0, p$cost$physical_callbacks == 0,
           !length(m$likelihoods))
 # Deterministic joint draws make every expected moment independently checkable.
@@ -20,7 +20,7 @@ beta <- unlist(lapply(m$graph$fixed, function(block)
   c("(Intercept)" = .3, A = .4, B = -.2)[block$coefficient_names]), use.names = FALSE)
 packed <- c(log(.5), log(.2), atanh(.3), log(.4))
 for (j in seq_along(beta)) p$draws$fixed[, , j] <- beta[j]
-for (j in seq_along(packed)) p$draws$covariance[, , j] <- packed[j]
+for (j in seq_along(packed)) p$draws$covariance_coordinates[, , j] <- packed[j]
 p$draws$effects[] <- 0
 mu <- .3 + .4 * d$A - .2 * d$B
 v <- .25 + .06 * d$A + .04 * d$A^2 + .16
@@ -81,7 +81,7 @@ changed_effects$draws$effects[] <- 100
 stopifnot(identical(draws(p, "mean"), draws(changed_effects, "mean")))
 
 coefficient_mean <- draws(p, "mean", "coefficient")
-coefficient_random <- draws(p, "random", "coefficient")
+coefficient_random <- draws(p, "random")
 coefficient_variance <- draws(p, "variance", "coefficient")
 coefficient_covariance <- draws(p, "covariance", "coefficient")
 coefficient_correlation <- draws(p, "correlation", "coefficient")
@@ -112,7 +112,7 @@ two <- byom_graph(two$graph$response_names, two$graph$factors, two$graph$fixed,
                    grouping = "participant", links = c(second = "exp"))
 joint <- sample_prior(two, 1, seed = 5)
 joint$draws$fixed[] <- c(.2, .1, .3)
-joint$draws$covariance[] <- c(log(.5), log(.4), atanh(.3))
+joint$draws$covariance_coordinates[] <- c(log(.5), log(.4), atanh(.3))
 joint_cov <- draws(joint, "covariance", "linear", ~ A)[[1]]
 stopifnot(identical(dim(joint_cov), c(1L, 1L, 2L, 2L, 2L, 2L)))
 near(joint_cov[1, 1, , 1, , 1], .25)
@@ -123,6 +123,9 @@ near(draws(joint, "covariance", "natural", ~ A)[[1]][1, 1, , 1, , 2],
 bounded <- sample_prior(byom_model(rate ~ 1 + (1 | participant),
                                     data.frame(participant = "a"), links = "logit"), 1)
 near(draws(bounded), plogis(draws(bounded, "combined", "linear")))
-stopifnot(inherits(try(draws(bounded, "variance"), silent = TRUE), "try-error"))
+bounded$draws$fixed[] <- 0
+bounded$draws$covariance_coordinates[] <- 0
+near(draws(bounded, "variance")[[1]],
+     integrate(function(z) (plogis(z) - .5)^2 * dnorm(z), -Inf, Inf, rel.tol = 1e-12)$value)
 
 cat("R draw selection, transformations and zero-likelihood prior reporting passed\n")

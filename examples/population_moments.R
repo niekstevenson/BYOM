@@ -13,7 +13,7 @@ beta <- c("(Intercept)" = .3, A = .4, B = -.2)
 toy$draws$fixed[1, 1, ] <- unlist(lapply(model$graph$fixed, function(block)
   unname(beta[block$coefficient_names])))
 # Stored covariance coordinates are log SDs followed by unconstrained correlation.
-toy$draws$covariance[1, 1, ] <- c(log(.5), log(.2), atanh(.3), log(.4))
+toy$draws$covariance_coordinates[1, 1, ] <- c(log(.5), log(.2), atanh(.3), log(.4))
 
 # Remove the single chain/draw and single parameter-channel axes for display.
 show_covariance <- function(result) {

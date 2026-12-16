@@ -122,7 +122,7 @@ for (varying in c(FALSE, TRUE)) {
                        design = rep(list(diag(2)), 3), scale = 1)))
   fixture <- list(fixed = array(seq(-.5, .8, length.out = 12), c(2, 3, 2)),
                   effects = array(seq(-.9, .7, length.out = 36), c(2, 3, 6)),
-                  covariance = array(rep(c(log(.7), log(1.1), atanh(.4)), each = 6), c(2, 3, 3)))
+                  covariance_coordinates = array(rep(c(log(.7), log(1.1), atanh(.4)), each = 6), c(2, 3, 3)))
   result <- BYOM:::cpp_hypothesis_normal(hierarchy$graph, fixture, contrast, offset, null)
   Q <- solve(prior_covariance) + Reduce(`+`, lapply(H, function(h) t(h) %*% solve(Sigma, h)))
   expected_logs <- matrix(0, 2, 3)

@@ -1,4 +1,6 @@
 library(BYOM)
+# sourceCpp launches R from its build directory.
+if (nzchar(Sys.getenv("R_TESTS"))) Sys.setenv(R_TESTS = normalizePath(Sys.getenv("R_TESTS")))
 Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp", package = "BYOM"), echo = FALSE)
 
 # Preserve loo's pointwise scores and diagnostics, including split-chain ESS.

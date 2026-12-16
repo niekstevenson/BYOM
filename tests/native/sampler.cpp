@@ -349,7 +349,7 @@ void checkpoint_continuation(bool crossed) {
                 "resume fixed draws differ");
         require(exact(baseline.draws.effects[i], resumed.draws.effects[i]),
                 "resume effect draws differ");
-        require(exact(baseline.draws.covariance[i], resumed.draws.covariance[i]),
+        require(exact(baseline.draws.covariance_coordinates[i], resumed.draws.covariance_coordinates[i]),
                 "resume covariance draws differ");
         require(exact(baseline.draws.loglik[i], resumed.draws.loglik[i]),
                 "resume likelihood caches differ");
@@ -427,7 +427,7 @@ void failed_transition_checkpoint() {
     for (size_t i = 0; i < baseline.draws.fixed.size(); ++i)
         require(exact(baseline.draws.fixed[i], resumed.draws.fixed[i]) &&
                     exact(baseline.draws.effects[i], resumed.draws.effects[i]) &&
-                    exact(baseline.draws.covariance[i], resumed.draws.covariance[i]),
+                    exact(baseline.draws.covariance_coordinates[i], resumed.draws.covariance_coordinates[i]),
                 "failed transition changed checkpoint continuation");
     std::filesystem::remove(path);
 }

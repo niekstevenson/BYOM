@@ -12,7 +12,7 @@
                                           lapply(x$likelihoods, `[[`, "observations"))))
     stop("Supply the fitted model with its original observations")
   x$likelihoods <- model$likelihoods
-  rows <- do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance")], .likelihood_probe))
+  rows <- do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance_coordinates")], .likelihood_probe))
   plans <- lapply(seq_along(x$model$factors), function(i)
     list(parts = list(list(factor = i, full = TRUE, columns = integer(), weights = numeric())),
          levels = matrix(integer(), 0L, 2L)))

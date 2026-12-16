@@ -63,13 +63,13 @@ inline double logistic(double x) {
 inline double logit(double x) { return std::log(x)-std::log1p(-x); }
 
 struct State {
-    Mat fixed, effects, covariance;
+    Mat fixed, effects, covariance_coordinates;
     std::vector<Mat> predictors;
     Mat loglik;
     // The cache is always unpowered. Only hot replicas have a nonunit power.
     double beta = 1;
     int chains() const { return static_cast<int>(fixed.rows()); }
-    template<class A> void serialize(A& a) {a(fixed,effects,covariance,predictors,loglik);}
+    template<class A> void serialize(A& a) {a(fixed,effects,covariance_coordinates,predictors,loglik);}
 };
 
 struct Cost {

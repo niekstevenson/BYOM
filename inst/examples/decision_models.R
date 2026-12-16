@@ -172,7 +172,8 @@ print(model_average(evidence, method = "bma"))
 g <- models$LBA_crossed$graph
 g$fixed[[2]]$prior_covariance <- matrix(0.5^2)
 narrow <- byom_graph(g$response_names, g$factors, g$fixed, g$random,
-                     data = trials, grouping = g$grouping_variables)
+                     data = trials, grouping = g$grouping_variables,
+                     formulas = advantage ~ clear)
 slope_sd <- function(p) sd(draws(p, "mean", "coefficient")[, , 2])
 print(c(original = slope_sd(prior), narrower = slope_sd(sample_prior(narrow))))
 
@@ -189,7 +190,8 @@ custom <- covariance_model(
     diag(s) %*% rbind(cbind(1, r), cbind(r, 1)) %*% diag(s)
   })
 participant_model <- coefficient_model(designs, trials, group = "participant",
+  formulas = advantage ~ clear,
   prior = list(mean = c(0, 0), covariance = diag(2)), covariance = custom)
 p <- sample_prior(participant_model)
 print(coefficient_draws(p)[1, 1, , ])  # one draw for all eight people
-print(quantile(tanh(covariance_draws(p)$participant$z), c(0.025, 0.975)))
+print(quantile(tanh(covariance_parameters(p)$participant$z), c(0.025, 0.975)))

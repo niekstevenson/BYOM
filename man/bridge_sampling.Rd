@@ -134,7 +134,7 @@ to improve normality or symmetry. \emph{Biometrika}, 87, 954--959.
 \doi{10.1093/biomet/87.4.954}.
 }
 \seealso{\code{\link{assess}} for scoring a model and
-\code{\link{hypothesis}} for testing a population mean.}
+\code{\link{hypothesis}} for testing a single equality within a model.}
 \examples{
 \dontrun{
 # Use the fit from the worked example in ?BYOM.

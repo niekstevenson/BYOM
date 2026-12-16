@@ -10,7 +10,7 @@ stopifnot(identical(model$graph$response_names, c("intercept", "slope")),
 p <- sample_prior(model, 2, seed = 31)
 p$draws$fixed[] <- c(.2, .2, -.1, -.1)
 p$draws$effects[] <- 0
-p$draws$covariance[] <- c(log(.5), log(.5), log(.2), log(.2), atanh(.3), atanh(.3))
+p$draws$covariance_coordinates[] <- c(log(.5), log(.5), log(.2), log(.2), atanh(.3), atanh(.3))
 combined <- draws(p)
 stopifnot(identical(dim(combined), c(1L, 2L, 4L, 2L)), all(combined[, , , 2] == 0),
           max(abs(combined[1, 1, , 1] - exp(.2 - .1 * d$condition))) < 1e-13)

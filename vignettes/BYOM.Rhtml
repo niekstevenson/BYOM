@@ -256,7 +256,7 @@ const $ = id => document.getElementById(id);
 const {exports:api, methods, branches, groups, refs, version} = JSON.parse($('index').textContent);
 const base = 'https://github.com/niekstevenson/BYOM';
 const sourceRoot = location.protocol==='file:' && location.pathname.endsWith('/inst/doc/BYOM.html')
-  ? '../../' : base+'/blob/tempered/';
+  ? '../../' : base+'/blob/main/';
 const link = ({file,line}) => sourceRoot+file+'#L'+line;
 const escape = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const paths = {
@@ -289,7 +289,7 @@ for(const template of document.querySelectorAll('template.help')){
  const page={title:doc.querySelector('h2').textContent,names,sections:{},args:{},text:doc.textContent};
  for(const a of doc.querySelectorAll('a[href^="#topic+"]')){
    const key=a.getAttribute('href').slice(7);
-   const topic={BYOM:'glossary','BYOM-package':'example'};
+   const topic={BYOM:'glossary','BYOM-package':'example','predict.byom_fit':'predict'};
    a.setAttribute('href','#'+(topic[key] || key));
  }
  for(const heading of doc.querySelectorAll('h3')){
@@ -328,7 +328,7 @@ $('tree').innerHTML=Object.entries(branches).map(([goal,ids])=>{
   const names=ids.split(' ').filter(n=>api.includes(n));
   const [symbol,color,tint]=style[goal];
   for(const name of names){
-    const page=pages[name], steps=Object.entries(groups[name] || {});
+    const page=pages[name] || pages[name+'.byom_fit'], steps=Object.entries(groups[name] || {});
     const args=Object.entries((refs[name+'.byom_fit'] || refs[name]).args || {});
     entries[name]={page,steps,args,goal,symbol,color,tint};
     add(name+'()',goal+' · '+page.title,name,page.text);

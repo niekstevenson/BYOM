@@ -118,20 +118,12 @@ void Scorer::charge(int f, const Cost& used, Account account) {
     cost += used;
 }
 
-const Mat& Scorer::likelihood_rows(int f, const Mat& rows, Mat& input) const {
-    const auto& columns = model.factors[f].columns;
-    if (columns.empty()) return rows;
-    input.resize(rows.rows(), columns.size());
-    for (int j = 0; j < int(columns.size()); ++j) input.col(j) = rows.col(columns[j]);
-    return input;
-}
-
 Vec Scorer::score(int f, const Mat &rows, Account counters) {
     if (rows.rows() == 0)
         return Vec(0);
     const auto &factor = model.factors[f];
     const auto &evaluator = plan->evaluators[factor.evaluator];
-    const Mat& input = likelihood_rows(f, rows, input_);
+    const Mat& input = factor.inputs(rows, input_);
     if (worker_offset_ >= 0 && cores_ > 1 && rows.rows() > 1) {
         const int count = std::min(cores_, int(rows.rows()));
         Vec result(rows.rows());
@@ -231,7 +223,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                  task < int(native.size()); task = next.fetch_add(1, std::memory_order_relaxed)) {
                 const int j = native[task];
                 const auto& factor = model.factors[factors[j]];
-                const Mat& input = likelihood_rows(factors[j], rows[j], panel_.inputs[j]);
+                const Mat& input = factor.inputs(rows[j], panel_.inputs[j]);
                 auto& count = used[j];
                 count.factor_rows = rows[j].rows();
                 count.observation_rows = count.factor_rows * factor.observations;

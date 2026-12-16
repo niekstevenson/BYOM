@@ -14,25 +14,37 @@ coefficient_model(designs, data, group = NULL, likelihood = NULL,
   likelihood_blocks = NULL,
   constants = numeric(), links = character(), offset = 0, multiplier = 1,
   target_id = "", observation_count = NULL, mapping = NULL, covariance = NULL,
-  observed = NULL)
+  observed = NULL, simulator = NULL, formulas = NULL)
 }
 \arguments{
 \item{designs}{One design matrix per model parameter, named by parameter.
 Each row represents an observation. Columns with the same name share a coefficient.}
-\item{data}{The grouping factor and predictors needed for reporting, in design
-row order. Omit measured outcomes and administrative columns.}
+\item{data}{One row per observation in design matrix order. Include the
+grouping factor and predictors used for reporting.}
+\item{formulas}{Optional fixed-effects formula for each parameter in
+\code{designs}, for example \code{list(drift ~ condition, threshold ~ 1)}.
+BYOM uses the formulas to identify prior comparisons and retains only
+their predictors and \code{group} for reporting. The matrices in
+\code{designs} supply the numerical weights. If you omit \code{formulas},
+every column except \code{group} defines conditions and the prior template
+uses averages and direct coefficients.}
 \item{group}{Name of one grouping factor, for example \code{"participant"}.
 Levels follow their first appearance in \code{data}. With \code{NULL}, all
 observations share a single vector of fixed effects.}
 \item{likelihood}{Optional native likelihood provider. Each likelihood factor
 receives the combined coefficients of one level in the order the coefficient
 names first appear.}
+\item{simulator}{Optional compiled simulator for \code{\link[=predict.byom_fit]{predict()}}.
+It receives the same combined coefficients as the likelihood. For separate
+tasks, supply a list named to match \code{likelihood_blocks}.}
 \item{mean_designs}{Optional design matrices for the fixed contribution to
 each coefficient. Each matrix has one row per level and one column per fixed
 effect. Name the matrices by coefficient and the rows by level. For example,
 participant age can predict the participant's intercept. Omitted coefficients
 use just a fixed intercept.}
-\item{prior}{Gaussian \code{mean} and \code{covariance} for the fixed effects,
+\item{prior}{To specify averages and differences, apply \code{\link{prior}}
+to the resulting model. For direct coefficient priors, supply a list with
+Gaussian \code{mean} and \code{covariance} for the fixed effects,
 and Huang--Wand \code{df} and \code{scale} for the random effects. BYOM matches
 named values by coefficient. Defaults are zero mean, covariance \eqn{100I},
 two degrees of freedom and unit scale.}
@@ -95,6 +107,13 @@ the joint population distribution.
 \seealso{\code{\link{parameter_designs}}, \code{\link{draws}},
 \code{\link{coefficient_draws}}}
 \examples{
+trials <- data.frame(condition = c(0, 1, 1), trial_id = 1:3)
+X <- cbind(baseline = 1, slope = trials$condition)
+model <- coefficient_model(list(drift = X), trials, formulas = drift ~ condition)
+prior_template(model)
+# The two conditions have equal weight even though condition 1 occurs twice.
+draws(sample_prior(model, 3), "fixed", formula = ~ 1)
+
 data <- data.frame(participant = c("p1", "p2"))
 model <- coefficient_model(
   designs = list(a = matrix(1, 2, 1, dimnames = list(NULL, "a")),

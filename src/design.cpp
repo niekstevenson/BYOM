@@ -234,6 +234,12 @@ struct ParsedFormula {
     std::string response;
     DesignSpec fixed;
     std::vector<RandomSpec> random;
+
+    Term labels() const {
+        Term result;
+        for (const auto &term : fixed.terms) result.push_back(join(term, ":"));
+        return result;
+    }
 };
 ParsedFormula parse_formula(const std::string &key, const std::string &text) {
     auto halves = split(text, '~');
@@ -363,6 +369,14 @@ DesignSpec parse_design(const std::string &expression) {
     return result;
 }
 
+std::pair<std::string, std::vector<std::string>>
+reporting_terms(const std::string &key, const std::string &formula) {
+    auto parsed = parse_formula(key, formula);
+    if (!parsed.random.empty())
+        throw std::invalid_argument("Use fixed effects only in formulas for explicit designs");
+    return {std::move(parsed.response), parsed.labels()};
+}
+
 std::vector<std::string> parse_query_variables(const std::string &rhs, const DataFrame &data) {
     const auto spec = parse_design(rhs);
     if (!spec.intercept)
@@ -458,7 +472,7 @@ DesignMatrix build_design(const std::string &expression, const DataFrame &data) 
 
 Model compile_formula(const std::vector<std::pair<std::string, std::string>> &formulas,
                       const DataFrame &data, std::vector<Factor> factors,
-                      const FormulaOptions &options) {
+                      const FormulaOptions &options, std::vector<std::vector<std::string>> *fixed_terms) {
     if (formulas.empty() || data.rows != static_cast<int>(factors.size()))
         throw std::invalid_argument("formulas need one data row per likelihood factor");
     if (!std::isfinite(options.fixed_prior_mean) || !(options.fixed_prior_scale > 0) ||
@@ -471,6 +485,7 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
     for (const auto &formula : formulas) {
         parsed.push_back(parse_formula(formula.first, formula.second));
         model.response_names.push_back(parsed.back().response);
+        if (fixed_terms) fixed_terms->push_back(parsed.back().labels());
     }
     model.design_data.rows = data.rows;
     auto retain = [&](const std::string &name) {
