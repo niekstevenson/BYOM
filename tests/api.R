@@ -29,13 +29,15 @@ stopifnot(length(zero_model$graph$random[[1]]$level_names) == 1L)
 stopifnot(inherits(try(normal_likelihood(1:3, c(1, 2)), silent = TRUE), "try-error"))
 cross_data <- transform(d, item = factor(c("first", "first", "second", "second")))
 cross <- byom_model(location ~ 1 + (1 | group) + (1 | item), cross_data, normal_likelihood(1:4))
+sampling <- cross$graph
+sampling$grids <- sampling$fixed_terms <- NULL
 stopifnot(length(cross$graph$associations) == 2L, length(cross$graph$shifts) == 1L,
-          identical(BYOM:::cpp_compile_graph(cross$graph), cross$graph))
+          identical(BYOM:::cpp_compile_graph(sampling), sampling))
 explicit <- byom_graph(cross$graph$response_names, cross$graph$factors,
                        cross$graph$fixed, cross$graph$random, cross$likelihoods,
                        associations = cross$graph$associations, shifts = cross$graph$shifts,
                        data = cross$graph$design_data, grouping = cross$graph$grouping_variables)
-stopifnot(identical(explicit$graph, cross$graph))
+stopifnot(identical(explicit$graph[names(sampling)], sampling))
 invalid <- cross$graph
 invalid$shifts[[1]]$negative_direction <- 2 * invalid$shifts[[1]]$negative_direction
 stopifnot(inherits(try(BYOM:::cpp_compile_graph(invalid), silent = TRUE), "try-error"))
@@ -81,6 +83,31 @@ for (selection in c("combined", "mean", "variance", "covariance", "correlation")
   stopifnot(identical(draws(b, selection, formula = query),
                       draws(as_prior, selection, formula = query)))
 }
+# One row per observation, with participant and item contributions shared
+# across the two parameters. A nonlinear definition feeds the native provider.
+joint_data <- data.frame(participant = rep(1:2, each = 2), item = c("q", "r", "r", "q"),
+                         x = c(0, 1, 0, 1))
+y <- c(.1, .3, .6, -.2)
+joint <- byom_model(list(derive(score ~ exp(left) - pnorm(right)),
+    cbind(left, right) ~ contrast(side) * x + (1 + contrast(side) | participant) + (1 | item)),
+  joint_data, normal_likelihood(y), fixed_prior_scale = .25, huang_wand_scale = .05,
+  simulator = normal_simulator(1e-14))
+p <- sample_prior(joint, 1)
+p$draws$fixed[] <- c(.1, .2, .3, .4)
+p$draws$effects[] <- c(.1, -.1, .2, -.2, .3, .4)
+z <- draws(p)[1, 1, , ]
+stopifnot(length(joint$graph$factors) == 4,
+          max(abs(z[, "left"] - c(.5, .9, .7, .9))) < 1e-12,
+          max(abs(z[, "right"] - c(.6, 1.4, .7, 1.3))) < 1e-12,
+          max(abs(predict(p)$score - z[, "score"])) < 1e-12)
+joint_fit <- sample_mcmc(joint, 16, chains = 2, warmup = 8, adapt = 8,
+                         rhat = NULL, cores = 2, store_predictors = TRUE)
+z <- draws(joint_fit, scale = "linear")
+stopifnot(max(abs(joint_fit$draws$predictors - z)) < 1e-12,
+          max(abs(z[, , , 1] - exp(z[, , , 2]) + pnorm(z[, , , 3]))) < 1e-12)
+for (i in seq_along(y))
+  stopifnot(max(abs(joint_fit$draws$log_likelihood[, , i] - dnorm(y[i], z[, , i, 1], log = TRUE))) < 1e-12)
+
 # Evidence keeps native providers alive and can restore them after serialization.
 bridge <- bridge_sampling(b, cores = 2)
 restored <- unserialize(serialize(b, NULL))

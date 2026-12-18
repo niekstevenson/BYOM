@@ -78,6 +78,23 @@ struct Shift {
     Vec positive_direction, negative_direction;
 };
 
+// Observation designs share columns across parameters, fixed and random effects.
+// A column is a scalar or a vector indexed by distinct numerical design rows.
+struct ReportingDesign {
+    struct Loading { int parameter, coefficient, column; };
+    using Block = std::vector<Loading>;
+    std::vector<Block> blocks; // Offset, fixed effects, then one per random term.
+    std::vector<Vec> columns;
+    IVec index; // Empty for unique rows, one zero for a constant design.
+
+    bool empty() const { return blocks.empty(); }
+    int row(int r) const { return index.size() ? index[index.size() == 1 ? 0 : r] : r; }
+    double value(const Loading& x, int i) const {
+        const auto& column = columns[x.column];
+        return column[column.size() == 1 ? 0 : i];
+    }
+};
+
 struct Model {
     std::string target_id;
     std::vector<std::string> response_names;
@@ -89,16 +106,38 @@ struct Model {
     // Original design rows for reporting, restricted to variables used in the
     // model. Numerical models may omit these labels entirely.
     DataFrame design_data;
+    ReportingDesign reporting;
     std::vector<std::string> grouping_variables;
     std::vector<LinkTransform> parameter_links;
+    std::vector<DerivedParameter> derived;
+    template<class Row> void derive(Row&& row) const {
+        for (const auto& expr : derived)
+            row[expr.target] = expr.expression.evaluate([&](int i) {
+                const int j = expr.sources[i];
+                return expr.natural ? parameter_links[j].apply(row[j]) : row[j];
+            }, expr.expression.nodes.size() - 1);
+    }
+
+    const Mat& inputs(int f, const Mat& rows, Mat& selected) const {
+        if (derived.empty()) return factors[f].inputs(rows, selected);
+        selected = rows;
+        for (int i = 0; i < selected.rows(); ++i) derive(selected.row(i));
+        return selected;
+    }
+
+    Mat post_transform; // Optional linear map of the linked parameters within a row.
     Mat linear_offset; // Optional known factor × channel contribution before the link.
     int fixed_dimension = 0, effect_dimension = 0, covariance_dimension = 0;
 
     int factor_count() const { return static_cast<int>(factors.size()); }
+    int row_count() const { return reporting.empty() ? factor_count() : design_data.rows; }
+    void fixed_design(int row, Mat& out) const;
     int response_count() const { return static_cast<int>(response_names.size()); }
     void observe(int term, std::vector<std::string> names, Mat measurements, Vec mean, Mat prior, Vec scales);
     // Draw extraction needs the coordinate layout without the sampler's move tables.
     void prepare_draws(bool prior = false);
+    // Index the blocks contributing to each likelihood factor.
+    void prepare_factors();
     // Validate the target and certify structural moves.
     void compile();
     std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;

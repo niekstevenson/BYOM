@@ -1,6 +1,7 @@
-#include "r_api.hpp"
+#include "r_api.h"
 #include <byom/parameters.hpp>
 #include <byom/prior.hpp>
+#include <memory>
 
 using namespace Rcpp;
 using namespace byom_r;
@@ -102,91 +103,237 @@ void combine_blocks(Model& model) {
 }
 
 using Columns = std::vector<R_xlen_t>;
+} // namespace
 
-// Keep only cells used on this page. Matrix columns index two cell/parameter pairs.
-void select_cells(SummaryProfile& profile, Columns& columns, int parameters, bool matrix) {
-    const R_xlen_t Q = profile.cells.size(), K = Q * parameters;
-    std::vector<int> index(Q, -1);
-    for (auto col : columns) {
-        index[col % Q] = 0;
-        if (matrix) index[(col / K) % Q] = 0;
-    }
-    std::vector<SummaryCell> cells;
-    for (int q = 0; q < Q; ++q) {
-        if (index[q] < 0) continue;
-        index[q] = cells.size();
-        cells.push_back(std::move(profile.cells[q]));
-    }
-    const R_xlen_t size = cells.size();
-    auto position = [&](R_xlen_t k) { return index[k % Q] + size * (k / Q); };
-    for (auto& col : columns)
-        col = matrix ? position(col % K) + size * parameters * position(col / K) : position(col);
-    profile.cells = std::move(cells);
+// [[Rcpp::export]]
+Rcpp::List cpp_parameter_grids(Rcpp::List graph, Rcpp::List predictors) {
+    const auto model = model_value(graph, ModelUse::Reporting);
+    auto vars = as<std::vector<std::vector<std::string>>>(predictors);
+    auto grids = [&](bool natural) {
+        auto rows = parameter_grids(model, vars, natural);
+        List result(rows.size());
+        for (int p = 0; p < result.size(); ++p) {
+            auto& grid = rows[p];
+            IntegerVector ids = wrap(grid.rows);
+            ids.attr("names") = grid.labels;
+            result[p] = ids;
+        }
+        return result;
+    };
+    List out = List::create(_["linear"] = grids(false));
+    if (model.post_transform.size()) out["natural"] = grids(true);
+    return out;
 }
 
+namespace {
 // A mapping may depend on trial history. Run every row of each requested
 // level's plan, even when the plot uses only its final observation.
 struct MappedDraws {
     ObservationMapping& mapping;
-    std::vector<int> active;
+    const Model& hierarchy;
+    struct Group { int plan, factor; };
+    std::vector<Group> active;
     std::vector<MappingScratch> scratch;
-    std::vector<Mat> mapped, result;
+    Vec mapped;
     Mat observations;
     Vec candidate;
     int start;
 
     MappedDraws(ObservationMapping& m, const Model& report, const Model& source,
-                const SummaryPlan& plan, DrawScale scale)
-        : mapping(m), observations(report.factor_count(), report.response_count()),
+                const std::vector<int>& slots, IntegerVector factors, DrawScale scale)
+        : mapping(m), hierarchy(source),
+          observations(report.row_count(), report.response_count()),
           candidate(m.coefficients), start(scale == DrawScale::Natural ? report.response_count() : 0) {
+        const int levels = factors.size() ? factors.size() : hierarchy.factor_count();
+        const int width = factors.size() ? hierarchy.factors[factors[0]-1].columns.size() : hierarchy.response_count();
         if (m.plans.size() != m.rows.size() || m.groups.size() != m.plans.size() ||
-            candidate.size() < source.response_count()) stop("invalid observation mapping dimensions");
-        std::vector<bool> needed(report.factor_count()), seen(report.factor_count());
-        for (const auto& profile : plan.profiles) {
-            result.emplace_back(profile.cells.size(), report.response_count());
-            for (const auto& cell : profile.cells)
-                for (int row : cell.rows) needed[row] = true;
-        }
+            candidate.size() < width) stop("invalid observation mapping dimensions");
+        std::vector<bool> seen(report.row_count());
         for (int g = 0; g < int(m.plans.size()); ++g) {
             const auto& p = m.plans[g];
-            if (p.rows != int(m.rows[g].size()) || int(p.output_names.size()) != 2 * report.response_count() ||
+            if (p.output_count() != int(m.rows[g].size()) || int(p.output_names.size()) != 2 * report.response_count() ||
                 int(p.coefficient_names.size()) != candidate.size() ||
-                m.groups[g] < 0 || m.groups[g] >= source.factor_count())
+                m.groups[g] < 0 || m.groups[g] >= levels)
                 stop("observation mapping does not match reporting rows or parameters");
             bool used = false;
             for (int r : m.rows[g]) {
-                if (r < 0 || r >= report.factor_count() || seen[r]) stop("invalid observation row index");
+                if (r < 0 || r >= report.row_count() || seen[r]) stop("invalid observation row index");
                 seen[r] = true;
-                used |= needed[r];
+                used |= slots[r] >= 0;
             }
             if (used) {
-                active.push_back(g);
+                int level = m.groups[g];
+                active.push_back({g, factors.size() ? factors[level] - 1 : level});
                 p.prepare(scratch.emplace_back());
-                mapped.emplace_back(p.rows, p.output_names.size());
+                const Eigen::Index size = p.output_count() * Eigen::Index(p.output_names.size());
+                if (size > mapped.size()) mapped.resize(size);
             }
         }
         if (std::find(seen.begin(), seen.end(), false) != seen.end()) stop("observation mapping omits rows");
     }
 
-    const std::vector<Mat>& evaluate(const Mat& alpha, const SummaryPlan& plan) {
+    void evaluate(const Vec& fixed, const Vec& other) {
         for (size_t i = 0; i < active.size(); ++i) {
-            int g = active[i];
-            candidate.head(alpha.cols()) = alpha.row(mapping.groups[g]).transpose();
-            mapping.plans[g].evaluate_into(candidate, scratch[i], mapped[i].data());
-            for (int p = 0; p < observations.cols(); ++p)
-                for (int r = 0; r < mapped[i].rows(); ++r)
-                    observations(mapping.rows[g][r], p) = mapped[i](r, start + p);
-        }
-        for (size_t b = 0; b < result.size(); ++b) {
-            auto& value = result[b];
-            value.setZero();
-            for (int q = 0; q < value.rows(); ++q) {
-                const auto& cell = plan.profiles[b].cells[q];
-                for (int r = 0; r < int(cell.rows.size()); ++r)
-                    value.row(q) += cell.weights[r] * observations.row(cell.rows[r]);
+            auto [g, f] = active[i];
+            const auto& columns = hierarchy.factors[f].columns;
+            const int n = columns.empty() ? hierarchy.response_count() : columns.size();
+            for (int j = 0; j < n; ++j) {
+                const int p = columns.empty() ? j : columns[j];
+                double value = 0;
+                for (const auto& b : hierarchy.fixed)
+                    value += b.design[f].row(p).dot(fixed.segment(b.offset, b.dimension()));
+                if (other.size()) for (const auto& t : hierarchy.terms) {
+                    const int k = t.effect_offset + t.membership[f] * t.dimension();
+                    value += t.design[f].row(p).dot(other.segment(k, t.dimension()));
+                }
+                candidate[j] = value;
+            }
+            mapping.plans[g].evaluate_into(candidate, scratch[i], mapped.data());
+            const auto& rows = mapping.rows[g];
+            for (int p = 0; p < observations.cols(); ++p) {
+                const double* values = mapped.data() + (start + p) * rows.size();
+                for (size_t r = 0; r < rows.size(); ++r) observations(rows[r], p) = values[r];
             }
         }
-        return result;
+    }
+};
+
+// A column references a parameter and either one stored design row or a
+// weighted summary of rows. Only requested columns enter the numerical plan.
+struct Column {
+    int source, parameter, row;
+    const SummaryCell* cell;
+};
+struct Axis {
+    std::vector<std::string> labels, parameters;
+    std::vector<Column> columns;
+    int width = 0;
+    List names() const {
+        if (width) return List::create(labels, parameters);
+        return List::create(labels);
+    }
+};
+
+struct Report {
+    std::vector<Model> designs;
+    std::vector<SummaryPlan> summaries;
+    std::vector<Axis> axes;
+    ReportPlan plan;
+    std::optional<Model> hierarchy;
+    std::vector<std::unique_ptr<MappedDraws>> mappings;
+
+    Report(List graphs, List mapping, DrawSelection selection, DrawScale scale,
+           const std::optional<std::string>& rhs, bool subset) :
+        designs(graphs.size()), summaries(graphs.size()), mappings(graphs.size()) {
+        const bool individual = uses_effects(selection);
+        const bool location = selection == DrawSelection::Mean || selection == DrawSelection::Fixed;
+        std::map<std::string, int> profiles;
+        CharacterVector keys = Rf_isNull(graphs.attr("names")) ? CharacterVector() : CharacterVector(graphs.names());
+        for (int h = 0; h < graphs.size(); ++h) {
+            List graph = graphs[h];
+            auto& m = designs[h];
+            m = model_value(graph, ModelUse::Reporting);
+            const bool native = !Rf_isNull(mapping[h]);
+            const bool distinct = !rhs && !individual && !native;
+            const std::string prefix = keys.size() ? as<std::string>(keys[h]) + "." : "";
+            auto& summary = summaries[h];
+            List grids;
+            if (distinct) {
+                List index = graph["grids"];
+                grids = index[scale == DrawScale::Natural && m.post_transform.size() ? "natural" : "linear"];
+                if (location) summary.profiles.push_back({"all", {}, {}});
+                else summary.profiles = grouping_profiles(m);
+            } else summary = summary_plan(m, rhs, selection, native || (individual && !rhs && subset));
+            if (summary.profiles.empty()) stop("This model has no random effects.");
+            for (const auto& profile : summary.profiles) {
+                auto [it, fresh] = profiles.try_emplace(profile.name, axes.size());
+                if (fresh) {
+                    axes.emplace_back();
+                    plan.profiles.push_back({profile.name, profile.terms});
+                }
+                auto& axis = axes[it->second];
+                bool rectangular = !keys.size();
+                if (distinct)
+                    for (int p = 1; rectangular && p < grids.size(); ++p)
+                        rectangular = R_compute_identical(grids[0], grids[p], 0);
+                if (rectangular) {
+                    axis.width = m.response_count();
+                    axis.parameters = m.response_names;
+                    if (distinct) axis.labels = as<std::vector<std::string>>(IntegerVector(grids[0]).names());
+                    else for (const auto& cell : profile.cells) axis.labels.push_back(cell.name);
+                }
+                for (int p = 0; p < m.response_count(); ++p) {
+                    IntegerVector ids;
+                    CharacterVector names;
+                    if (distinct) {
+                        ids = grids[p];
+                        names = ids.names();
+                    }
+                    const int n = distinct ? ids.size() : profile.cells.size();
+                    const auto name = prefix + m.response_names[p];
+                    for (int q = 0; q < n; ++q) {
+                        auto* cell = distinct ? nullptr : &profile.cells[q];
+                        axis.columns.push_back({h, p, distinct ? ids[q] : -1, cell});
+                        if (!rectangular) {
+                            auto label = distinct ? as<std::string>(names[q]) : cell->name;
+                            axis.labels.push_back(n == 1 && (distinct || label == "all") ? name :
+                                                  name + "[" + label + "]");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void prepare(List graphs, List mapping, SEXP source, DrawScale scale,
+                 std::vector<Columns>& selected, bool matrix) {
+        std::vector<std::vector<int>> slots;
+        for (const auto& design : designs) slots.emplace_back(design.row_count(), -1);
+        const Mat empty;
+        SummaryCell single{"", {0}, Vec::Ones(1)};
+        for (int b = 0; b < int(axes.size()); ++b) {
+            const auto& axis = axes[b];
+            const auto n = axis.columns.size();
+            std::vector<int> index(n, selected.empty() ? 0 : -1);
+            if (!selected.empty()) for (auto k : selected[b]) {
+                index[k % n] = 0;
+                if (matrix) index[k / n] = 0;
+            }
+            for (size_t k = 0; k < n; ++k) {
+                if (index[k] < 0) continue;
+                index[k] = plan.profiles[b].size();
+                const auto& col = axis.columns[k];
+                const int h = col.source;
+                const auto& design = designs[h];
+                single.rows[0] = col.row;
+                const bool transform = scale == DrawScale::Natural && Rf_isNull(mapping[h]);
+                plan.append(design, h, b, col.cell ? *col.cell : single, col.parameter,
+                            transform ? design.post_transform : empty, slots[h]);
+            }
+            if (!selected.empty())
+                for (auto& k : selected[b])
+                    k = index[k % n] + (matrix ? R_xlen_t(plan.profiles[b].size()) * index[k / n] : 0);
+        }
+        for (int h = 0; h < graphs.size(); ++h) {
+            SEXP pointer = mapping[h];
+            if (Rf_isNull(pointer) || std::none_of(slots[h].begin(), slots[h].end(),
+                                                   [](int slot) { return slot >= 0; })) continue;
+            if (TYPEOF(pointer) != EXTPTRSXP || R_ExternalPtrTag(pointer) != Rf_install("byom_observation_mapping") ||
+                !R_ExternalPtrAddr(pointer)) stop("invalid native observation mapping");
+            List graph = graphs[h];
+            IntegerVector factors;
+            if (graph.containsElementNamed("factors_by_level")) factors = graph["factors_by_level"];
+            if (!hierarchy) {
+                hierarchy.emplace(model_value(List(source), ModelUse::Reporting));
+                if (!factors.size()) combine_blocks(*hierarchy);
+            }
+            mappings[h] = std::make_unique<MappedDraws>(*static_cast<ObservationMapping*>(R_ExternalPtrAddr(pointer)),
+                designs[h], *hierarchy, slots[h], factors, scale);
+        }
+        for (auto& row : plan.rows)
+            if (const auto& m = mappings[row.source]) row.mapped = &m->observations;
+        axes.clear();
+        summaries.clear();
     }
 };
 } // namespace
@@ -214,31 +361,35 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     const bool mean = selected == DrawSelection::Mean || selected == DrawSelection::Fixed;
     const bool matrix_result = selected == DrawSelection::Covariance || selected == DrawSelection::Correlation;
     const bool coefficient = transformed == DrawScale::Coefficient && !grouped;
-    const bool native = !Rf_isNull(mapping), subset = !Rf_isNull(select);
+    const bool subset = !Rf_isNull(select);
     const bool simplify = !coefficient && !grouped && Rf_isNull(formula) && (by_level || mean);
-    auto model = model_value(graph, coefficient ? ModelUse::Coefficients : ModelUse::Reporting);
-    if (grouped) {
-        combine_blocks(model);
-        transformed = DrawScale::Linear;
-    }
     std::optional<std::string> rhs;
     if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
-    SummaryPlan plan;
+    std::optional<Report> report;
     std::optional<DrawQuery> query;
-    if (coefficient) query.emplace(model, selected, transformed, SummaryPlan{});
-    else plan = summary_plan(model, rhs, selected, native || (by_level && !rhs && (grouped || subset)));
-
-    const int count = !coefficient ? plan.profiles.size() :
+    Model hierarchy;
+    if (coefficient || grouped) {
+        hierarchy = model_value(graph, grouped ? ModelUse::Reporting : ModelUse::Coefficients);
+        if (grouped) {
+            combine_blocks(hierarchy);
+            transformed = DrawScale::Linear;
+            query.emplace(hierarchy, selected, transformed, summary_plan(hierarchy, rhs, selected, true));
+        } else query.emplace(hierarchy, selected, transformed, SummaryPlan{});
+    } else report.emplace(graph, List(mapping), selected, transformed, rhs, subset);
+    const auto& model = report ? report->designs.front() : hierarchy;
+    const int count = report ? report->axes.size() : grouped ? 1 :
         selected == DrawSelection::Combined ? query->coefficients().size() : model.terms.size();
     List axes(count);
     CharacterVector names(count);
     for (int b = 0; b < count; ++b) {
-        if (!coefficient) {
-            const auto& profile = plan.profiles[b];
-            names[b] = grouped && !model.grouping_variables.empty() ? model.grouping_variables[0] : profile.name;
-            CharacterVector cells(profile.cells.size());
-            for (int i = 0; i < cells.size(); ++i) cells[i] = profile.cells[i].name;
-            axes[b] = List::create(cells, model.response_names);
+        if (report) {
+            names[b] = report->plan.profiles[b].name;
+            axes[b] = report->axes[b].names();
+        } else if (grouped) {
+            names[b] = model.grouping_variables.empty() ? "rows" : model.grouping_variables[0];
+            CharacterVector levels(model.factor_count());
+            for (int i = 0; i < levels.size(); ++i) levels[i] = model.factors[i].name;
+            axes[b] = List::create(levels, model.response_names);
         } else if (selected == DrawSelection::Combined) {
             const auto& layout = query->coefficients()[b];
             names[b] = layout.name;
@@ -261,26 +412,14 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
             for (SEXP dim : List(axes[b])) size *= Rf_xlength(dim);
             for (auto& col : selected_columns)
                 if (--col < 0 || col >= (matrix_result ? size * size : size)) stop("invalid draw column");
-            if (!coefficient) select_cells(plan.profiles[b], selected_columns, model.response_count(), matrix_result);
         }
     }
 
-    Model hierarchy;
-    std::optional<MappedDraws> mapped;
-    if (native) {
-        if ((selected != DrawSelection::Combined && selected != DrawSelection::Fixed) ||
-            coefficient || TYPEOF(mapping) != EXTPTRSXP ||
-            R_ExternalPtrTag(mapping) != Rf_install("byom_observation_mapping") ||
-            !R_ExternalPtrAddr(mapping)) stop("invalid native observation mapping");
-        hierarchy = model_value(List(source), ModelUse::Reporting);
-        combine_blocks(hierarchy);
-        mapped.emplace(*static_cast<ObservationMapping*>(R_ExternalPtrAddr(mapping)),
-                       model, hierarchy, plan, transformed);
-        query.emplace(hierarchy, selected, DrawScale::Linear,
-                      summary_plan(hierarchy, std::nullopt, DrawSelection::Combined, true));
-    } else if (!coefficient) query.emplace(model, selected, transformed, std::move(plan));
-
-    const auto& input = native ? hierarchy : model;
+    if (report) {
+        report->prepare(graph, List(mapping), source, transformed, columns, matrix_result);
+        query.emplace(model, selected, transformed, std::move(report->plan));
+    }
+    const auto& input = model;
     DrawArray beta(draws["fixed"], input.fixed_dimension);
     const int C = beta.chains, N = beta.iterations;
     const R_xlen_t stride = R_xlen_t(C) * N;
@@ -288,8 +427,7 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
     if (by_level || query->needs_covariance()) {
         other.emplace(draws[by_level ? "effects" : "covariance_coordinates"],
                       by_level ? input.effect_dimension : input.covariance_dimension);
-        if (other->chains != C || other->iterations != N)
-            stop("joint draw arrays have different chain or iteration counts");
+        other->match(beta);
     }
     List output(count);
     std::vector<NumericVector> arrays;
@@ -320,8 +458,8 @@ SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection,
         if (i % (64 * C) == 0) checkUserInterrupt();
         beta.read(i, fixed);
         if (other) other->read(i, extra);
-        const auto& raw = query->evaluate(fixed, extra);
-        const auto& values = mapped ? mapped->evaluate(raw[0], plan) : raw;
+        if (report) for (auto& m : report->mappings) if (m) m->evaluate(fixed, extra);
+        const auto& values = query->evaluate(fixed, extra);
         for (int b = 0; b < count; ++b) {
             const auto* data = values[b].data();
             if (subset) {

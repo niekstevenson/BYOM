@@ -1,4 +1,4 @@
-#include "exploration.hpp"
+#include "exploration.h"
 #include <byom/parallel.hpp>
 
 namespace byom {
@@ -145,7 +145,7 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
         for (int j = 0; j < int(factors.size()); ++j) {
             const int f = factors[j];
             predictors.push_back(state.predictors[f] + deltas * design[f].transpose());
-            logs.col(j) = scorer.score(f, predictors.back(), counters);
+            logs.col(j) = scorer.score(f, predictors.back(), counters, {&state.predictors[f]});
             ratio += state.beta * (logs.col(j) - state.loglik.col(f));
         }
         if (expected_jump) {

@@ -1,9 +1,9 @@
 #include <byom/parallel.hpp>
 #include "byom/kernels.hpp"
 #include "byom/guides.hpp"
-#include "scatter.hpp"
-#include "local_hmc.hpp"
-#include "proposal_tape.hpp"
+#include "scatter.h"
+#include "local_hmc.h"
+#include "proposal_tape.h"
 #include <byom/local_transport.hpp>
 #include <cmath>
 #include <limits>
@@ -425,7 +425,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     predictors[j].row(row) = old.row(row) +
                         (candidates.row(row) - current.row(c)) * design[f].transpose();
                 }
-            logs.col(j) = scorer.changed(f, old, predictors[j], old_logs, counters);
+            logs.col(j) = scorer.changed(f, old, predictors[j], old_logs, counters, {&state.predictors[f], nullptr, K});
             for (int c = 0; c < C; ++c)
                 for (int k = 0; k < K; ++k)
                     weights(c, k + 1) += state.beta * logs(c * K + k, j);
@@ -608,7 +608,7 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     old_logs[r] = state.loglik(pending[r], f);
                 }
                 eta[j] = old + delta * design[f].transpose();
-                logs.col(j) = scorer.changed(f, old, eta[j], old_logs, counters);
+                logs.col(j) = scorer.changed(f, old, eta[j], old_logs, counters, {&state.predictors[f], pending.data()});
             }
             std::vector<int> next;
             for (int r = 0; r < n; ++r) {

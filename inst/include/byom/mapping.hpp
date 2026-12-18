@@ -18,7 +18,73 @@ struct LinkTransform {
     double apply(double value) const;
 };
 
+// Scalar expressions use slots resolved once when the formula is prepared.
+struct Expression {
+    struct Node {
+        enum Op { Input, Constant, Add, Subtract, Multiply, Divide, Power,
+                  Exp, Log, Sqrt, Abs, Probit, Logit, Tanh, Log1p, Expm1,
+                  Missing, Finite, Not, Min, Max, Eq, Ne, Lt, Le, Gt, Ge, And, Or, If };
+        Op op;
+        int left = 0, right = 0, other = 0;
+        double value = 0;
+    };
+    std::vector<Node> nodes;
+
+    template<class Read> double evaluate(const Read& read, int k) const {
+        const auto& n = nodes[k];
+        if (n.op == Node::Input) return read(n.left);
+        if (n.op == Node::Constant) return n.value;
+        double x = evaluate(read, n.left);
+        switch (n.op) {
+            case Node::Add: return x + evaluate(read, n.right);
+            case Node::Subtract: return x - evaluate(read, n.right);
+            case Node::Multiply: return x * evaluate(read, n.right);
+            case Node::Divide: return x / evaluate(read, n.right);
+            case Node::Power: return std::pow(x, evaluate(read, n.right));
+            case Node::Exp: return std::exp(x);
+            case Node::Log: return std::log(x);
+            case Node::Sqrt: return std::sqrt(x);
+            case Node::Abs: return std::abs(x);
+            case Node::Probit: return 0.5 * std::erfc(-x / std::sqrt(2.0));
+            case Node::Logit: return logistic(x);
+            case Node::Tanh: return std::tanh(x);
+            case Node::Log1p: return std::log1p(x);
+            case Node::Expm1: return std::expm1(x);
+            case Node::Missing: return std::isnan(x);
+            case Node::Finite: return std::isfinite(x);
+            case Node::Not: return std::isnan(x) ? x : double(!x);
+            case Node::If: return std::isnan(x) ? x : evaluate(read, x ? n.right : n.other);
+            default: break;
+        }
+        double y = evaluate(read, n.right);
+        if (n.op == Node::And && (!x || !y)) return 0;
+        if (n.op == Node::Or && ((!std::isnan(x) && x) || (!std::isnan(y) && y))) return 1;
+        if (std::isnan(x) || std::isnan(y)) return x + y;
+        switch (n.op) {
+            case Node::Min: return std::min(x, y);
+            case Node::Max: return std::max(x, y);
+            case Node::Eq: return x == y;
+            case Node::Ne: return x != y;
+            case Node::Lt: return x < y;
+            case Node::Le: return x <= y;
+            case Node::Gt: return x > y;
+            case Node::Ge: return x >= y;
+            case Node::And: return 1;
+            case Node::Or: return 0;
+            default: throw std::logic_error("Unknown expression operator");
+        }
+    }
+};
+
+struct DerivedParameter {
+    int target;
+    bool natural;
+    std::vector<int> sources;
+    Expression expression;
+};
+
 struct MappingScratch {
+    std::shared_ptr<ProposalBatch> proposal;
     std::vector<Mat> inputs, outputs;
     std::vector<std::shared_ptr<void>> workspace;
 };
@@ -49,6 +115,39 @@ struct MappingOperation {
     std::function<void(void*)> reset;
 };
 
+// Each output is a linear combination of linked parameters on the same row.
+// Skip structural zeros, including when an unrelated channel is infinite.
+struct ParameterTransform {
+    std::vector<std::vector<std::pair<int, double>>> rows;
+
+    explicit ParameterTransform(const Mat& weights) : rows(weights.rows()) {
+        if (weights.rows() != weights.cols() || !weights.allFinite())
+            throw std::invalid_argument("post-transform weights must be finite and square");
+        for (int i = 0; i < weights.rows(); ++i)
+            for (int j = 0; j < weights.cols(); ++j)
+                if (weights(i, j) != 0) rows[i].emplace_back(j, weights(i, j));
+    }
+
+    void operator()(const Mat& input, Eigen::Ref<Mat> output, void* = nullptr) const {
+        output.setZero();
+        for (int i = 0; i < int(rows.size()); ++i)
+            for (auto [j, weight] : rows[i]) output.col(i) += weight * input.col(j);
+    }
+};
+
+inline MappingOperation post_transform_operation(const std::vector<std::string>& names,
+                                                 const Mat& weights) {
+    if (int(names.size()) != weights.rows())
+        throw std::invalid_argument("post-transform needs one name per parameter");
+    MappingOperation op;
+    op.name = "post-transform";
+    op.phase = MappingPhase::Posttransform;
+    op.inputs = op.outputs = names;
+    op.rowwise = true;
+    op.apply = ParameterTransform(weights);
+    return op;
+}
+
 // A coefficient channel is replicated down trial rows. Premap operations may
 // replace it by trial-specific coefficients before a design operation uses it.
 // Explicit names distinguish coefficient channels from native parameter names.
@@ -59,8 +158,17 @@ public:
     Mat data;
     std::vector<MappingOperation> operations;
 
+    // Keep the full history for state updates and emit only these rows (zero based).
+    // Empty selects all rows. Incremental simulation always visits every row.
+    std::vector<int> output_rows;
+    int output_count() const { return output_rows.empty() ? rows : int(output_rows.size()); }
+
     // Recompile after editing declarations; providers capture prepared plans as const.
     void compile();
+    // Evaluate an operation on the full history and expose selected rows to
+    // smaller plans. Insert the returned operation before coefficient links.
+    using SharedRows = std::function<MappingOperation(std::vector<int>)>;
+    SharedRows share(const std::string& operation, const std::vector<int>& varying) const;
     void prepare(MappingScratch& scratch) const;
     void prepare(MappingCursor& cursor) const;
     // Reset operation state between replicates. The caller owns cursor.data.
@@ -70,6 +178,16 @@ public:
     void evaluate_row(const Vec& coefficients, MappingCursor& cursor, int row,
                       Eigen::Ref<Mat> output) const;
     void advance_row(const Vec& coefficients, MappingCursor& cursor, int row) const;
+    // Read the current mapped values without stepping the state again.
+    void read_row(const Vec& coefficients, const MappingCursor& cursor, int row,
+                  Eigen::Ref<Mat> output) const {
+        for (int j = 0; j < int(outputs_.size()); ++j) {
+            const auto& channel = outputs_[j];
+            output(0, j) = channel.source == Channel::Source::Coefficient ? coefficients[channel.column] :
+                channel.source == Channel::Source::Data ? cursor.data(row, channel.column) :
+                cursor.outputs[channel.operation](row, channel.column);
+        }
+    }
     // Rows guaranteed to have identical output values, for provider preparation.
     std::vector<std::vector<int>> output_groups(int column) const;
     // Prepared native providers guarantee dimensions; output is column-major.
@@ -95,6 +213,26 @@ private:
     std::vector<BoundOperation> bound_;
     void row_inputs(const Vec&, MappingCursor&, int operation, int row) const;
 };
+
+// Numeric predictors varying within a simulation multiply the coefficient
+// after any premap update. Keep the fixed part of its design column intact.
+inline void multiply_design_column(MappingPlan& plan, const std::string& coefficient,
+                                   const std::vector<std::string>& predictors) {
+    const auto source = "coefficient:" + coefficient;
+    MappingOperation product;
+    product.name = "product:" + coefficient;
+    product.inputs = {source};
+    for (const auto& name : predictors) product.inputs.push_back("data:" + name);
+    product.outputs = {product.name};
+    product.rowwise = true;
+    product.apply = [](const Mat& in, Eigen::Ref<Mat> out, void*) {
+        out.col(0) = in.rowwise().prod();
+    };
+    for (auto& op : plan.operations)
+        if (op.name.compare(0, 7, "design:") == 0)
+            std::replace(op.inputs.begin(), op.inputs.end(), source, product.name);
+    plan.operations.push_back(std::move(product));
+}
 
 // A provider prepares one plan per individual on the original observation rows.
 // Each plan returns linear channels followed by natural channels. Inputs are

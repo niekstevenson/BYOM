@@ -6,7 +6,7 @@
 \usage{
 bridge_sampling(x, ...)
 \method{bridge_sampling}{byom_fit}(x, cores = 1L, repetitions = 1L, seed = 20261006,
-                model = NULL, method = c("auto", "warp", "annealed"))
+                model = NULL, method = c("auto", "warp", "annealed"), ...)
 \method{print}{byom_bridge}(x, ...)
 }
 \arguments{
@@ -88,7 +88,10 @@ effects. Measured covariates enter the joint density once per level.
 Reverse paths include the saved draw in each block and are spaced evenly
 through the second half of each chain.
 
-BYOM uses stored likelihoods to fit the transformation. Warp-III evaluates
+BYOM uses stored likelihoods to fit the transformation. For a fit opened
+with \code{\link{read_replication}}, BYOM recomputes the likelihood for
+each posterior draw and includes this work in the reported cost.
+Warp-III evaluates
 the likelihood for reflected posterior draws and for both signs of each
 Gaussian proposal. Its covariance fit needs memory proportional
 to the square of the number of joint parameters.

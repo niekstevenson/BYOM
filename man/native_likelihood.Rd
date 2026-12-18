@@ -1,5 +1,6 @@
 \name{native_likelihood}
 \alias{native_likelihood}
+\alias{likelihood_rows}
 \title{Connect a compiled likelihood to BYOM}
 \description{
 A likelihood provider evaluates the log likelihood of your observations
@@ -9,6 +10,8 @@ Use \code{native_likelihood()} to wrap a provider you write in C++.
 }
 \usage{
 native_likelihood(pointer, observations = NULL, rebuild = NULL)
+likelihood_rows(data, likelihood_trials = NULL, group = NULL,
+  expand = NULL, block = 1L)
 }
 \arguments{
 \item{pointer}{An owning external pointer to a compiled
@@ -24,6 +27,18 @@ within a factor and set \code{attr(observations, "ordered") <- TRUE}.}
 \item{rebuild}{For \code{\link{recovery}} and \code{\link{sbc}}, a function
 of one data frame that returns a fresh \code{byom_likelihood} for the
 simulated observations. See below.}
+\item{data}{Trial data in design order, one row per trial.}
+\item{likelihood_trials}{A logical vector or a one-sided formula evaluated
+in \code{data}, for example \code{~ !practice}. By default all trials count.}
+\item{group}{Vector identifying the likelihood factor for each trial.
+For example, use \code{data$participant} for one factor per participant.
+BYOM numbers groups in order of first appearance, as in \code{coefficient_model()}.
+Omit for a single sequence.}
+\item{expand}{Optional vector identifying repeated trials within each
+group. Equal indices share one likelihood evaluation. Supply the compact
+rows in order of first appearance, including excluded trials.}
+\item{block}{Design rows per trial. For example, use two if a trial has
+one row per response option in a two-choice model.}
 }
 \details{
 One likelihood factor can represent one trial or a complete sequence
@@ -31,6 +46,21 @@ of trials. For example, a learning model may need all the trials of a
 participant to evaluate one parameter vector. To score individual
 observations with \code{\link{assess}}, supply observation metadata and
 a pointwise likelihood function.
+}
+\section{Selecting likelihood trials}{
+Use \code{likelihood_rows()} when preparing a provider. A participant may
+learn during practice even though only test responses enter the likelihood.
+Run the learning rule on the full sequence. Use \code{rows} to select the
+parameter rows for the density and \code{counts} to weight the resulting
+log densities. For a C++ \code{MappingPlan}, set \code{output_rows} to
+the selected zero-based row indices before compiling. A group with no
+selected trials contributes zero log likelihood.
+
+Pass \code{observations} to \code{native_likelihood()} and
+\code{lengths(counts)} as \code{observation_count} to
+\code{\link{coefficient_model}}. Pointwise values are unweighted.
+Keep the original trial selection when refitting simulated data and
+recompute the layout if compression changes.
 }
 \section{Refitting simulated observations}{
 BYOM calls \code{rebuild(data)} once per provider and simulated dataset,
@@ -47,6 +77,10 @@ shared an original index receive separate simulated observations.
 For example, a Gaussian provider with known standard deviation 0.5
 can use \code{rebuild = function(data) normal_likelihood(data$score, 0.5)}.
 For a sequence, rebuild any history that depends on the simulated outcomes.
+With a single provider, a rebuild function accepting \code{mapped = FALSE}
+receives \code{mapped = TRUE} for recovery on the linear or natural scale.
+It can supply the updated reporting factory as \code{provider$mapping}.
+BYOM uses it for both generating values and fitted draws.
 }
 \section{Writing the provider}{
 The C++ function \code{evaluate} takes a zero-based data index and a
@@ -67,12 +101,24 @@ data at the resulting parameters. For model evidence, include all
 normalizing constants in that density.
 }
 \value{
-A \code{byom_likelihood} containing the provider pointer, observation
-metadata and optional rebuild function. Recreate the provider from the same data when starting a new R
-session.
+\code{native_likelihood()} returns a \code{byom_likelihood} containing
+the provider pointer, observation metadata and optional rebuild function.
+
+\code{likelihood_rows()} returns the logical vector \code{trials}, the
+selected \code{observations} with provider indices and \code{.id}
+(the original row number unless supplied),
+and two lists by group. \code{rows} gives one-based positions in the
+compact design. \code{counts} gives the number of selected observations
+represented by each likelihood evaluation.
 }
 \seealso{\code{\link[=predict.byom_fit]{predict()}} for the matching C++ simulator.}
 \examples{
+trials <- data.frame(practice = c(TRUE, FALSE, FALSE, FALSE))
+plan <- likelihood_rows(trials, ~ !practice, expand = c(1, 1, 2, 2))
+plan$observations$.id  # Trials 2, 3 and 4
+plan$counts[[1]]       # The first row counts once, the second twice.
+
+
 \dontrun{
 # Compile the Gaussian example included with BYOM.
 Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp",

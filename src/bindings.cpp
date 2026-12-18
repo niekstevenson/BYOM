@@ -5,7 +5,7 @@
 #include <byom/parallel.hpp>
 #include <tbb/global_control.h>
 #include <thread>
-#include "r_api.hpp"
+#include "r_api.h"
 #include <set>
 #include <unordered_map>
 
@@ -99,9 +99,9 @@ byom::DataFrame data_frame(SEXP value) {
                 stop("Provide a numerical contrast matrix; contrast function names are "
                      "not evaluated by BYOM");
             column.contrasts = matrix(contrasts);
-            List dn = Rf_getAttrib(contrasts, R_DimNamesSymbol);
-            if (dn.size() > 1 && !Rf_isNull(dn[1]))
-                column.contrast_names = as<std::vector<std::string>>(dn[1]);
+            SEXP labels = Rf_getAttrib(contrasts, R_DimNamesSymbol);
+            if (!Rf_isNull(labels) && !Rf_isNull(VECTOR_ELT(labels, 1)))
+                column.contrast_names = as<std::vector<std::string>>(VECTOR_ELT(labels, 1));
         }
         out.columns.emplace(as<std::string>(names[j]), std::move(column));
     }
@@ -230,6 +230,53 @@ List covariance_spec(const CovarianceModel& model) {
 }
 } // namespace
 
+// In first-occurrence order each new row has the next consecutive index.
+// Store only the exceptions when that takes fewer integers.
+static IntegerVector row_index(const IVec& index) {
+    const int n = index.size();
+    if (!n) return IntegerVector();
+    const int repeats = n - 1 - index.maxCoeff();
+    if (!repeats || 2LL * repeats >= n)
+        return IntegerVector(index.data(), index.data() + n);
+    IntegerMatrix sparse(2, repeats);
+    int next = 0, j = 0;
+    for (int r = 0; r < n; ++r) {
+        if (index[r] == next) ++next;
+        else {
+            sparse(0, j) = r;
+            sparse(1, j++) = index[r];
+        }
+    }
+    return sparse;
+}
+
+static IVec read_row_index(SEXP x, int n) {
+    IntegerVector index(x);
+    if (!Rf_isMatrix(x)) return Eigen::Map<const IVec>(index.begin(), index.size());
+    IVec out(n);
+    int next = 0, j = 0;
+    for (int r = 0; r < n; ++r) {
+        if (j < index.size() && index[j] == r) {
+            out[r] = index[j + 1];
+            j += 2;
+        } else out[r] = next++;
+    }
+    return out;
+}
+
+// A continuous predictor often already lives in the retained formula data.
+// For binary contrasts a byte per row suffices, even alongside unique covariates.
+static RObject reporting_column(const Vec& x, const Model& model) {
+    if (x.size() > 1) {
+        if (!model.reporting.index.size())
+            for (const auto& [name, col] : model.design_data.columns)
+                if (!col.categorical && col.numeric == x) return CharacterVector::create(name);
+        if (((x.array() == 0) || (x.array() == 1)).all())
+            return RawVector(x.data(), x.data() + x.size());
+    }
+    return wrap_vector(x);
+}
+
 List model_list(const Model &m) {
     List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
     for (size_t i = 0; i < m.factors.size(); ++i) {
@@ -290,16 +337,36 @@ List model_list(const Model &m) {
         links[p] = List::create(_["link"] = int(link.link), _["offset"] = link.offset,
                                 _["multiplier"] = link.scale);
     }
-    return List::create(_["design_data"] = wrap_data_frame(m.design_data),
+    List result = List::create(_["design_data"] = wrap_data_frame(m.design_data),
                         _["linear_offset"] = wrap_matrix(m.linear_offset),
                         _["grouping_variables"] = m.grouping_variables, _["parameter_links"] = links,
                         _["response_names"] = m.response_names, _["factors"] = factors,
                         _["fixed"] = fixed, _["random"] = random, _["associations"] = associations,
                         _["shifts"] = shifts, _["target_id"] = m.target_id);
+    if (!m.reporting.empty()) {
+        const auto& layout = m.reporting;
+        List columns(layout.columns.size()), blocks(layout.blocks.size());
+        for (size_t i = 0; i < layout.columns.size(); ++i)
+            columns[i] = reporting_column(layout.columns[i], m);
+        for (size_t b = 0; b < layout.blocks.size(); ++b) {
+            const auto& block = layout.blocks[b];
+            IntegerMatrix entries(3, block.size());
+            for (size_t j = 0; j < block.size(); ++j) {
+                entries(0, j) = block[j].parameter;
+                entries(1, j) = block[j].coefficient;
+                entries(2, j) = block[j].column;
+            }
+            blocks[b] = entries;
+        }
+        result["observation_design"] = List::create(_["columns"] = columns, _["blocks"] = blocks,
+                                                    _["index"] = row_index(layout.index));
+    }
+    return result;
 }
 Model model_value(const List &x, ModelUse use) {
     const bool sampling = use == ModelUse::Sampling;
-    const bool designs = sampling || use == ModelUse::Reporting;
+    const bool evaluation = use == ModelUse::Evaluation;
+    const bool designs = sampling || evaluation || use == ModelUse::Reporting;
     Model m;
     m.response_names = as<std::vector<std::string>>(x["response_names"]);
     m.target_id = option<std::string>(x, "target_id", "");
@@ -333,7 +400,7 @@ Model model_value(const List &x, ModelUse use) {
         t.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
         t.level_names = as<std::vector<std::string>>(x["level_names"]);
         if (designs) t.design = read_matrices(x["design"]);
-        if (sampling && x.containsElementNamed("observed")) {
+        if ((sampling || evaluation) && x.containsElementNamed("observed")) {
             t.observed = matrix(x["observed"]);
             t.observed_fixed = as<int>(x["observed_fixed"]) - 1;
         }
@@ -371,9 +438,29 @@ Model model_value(const List &x, ModelUse use) {
                                 as<int>(s["negative"]) - 1, vector(s["positive_direction"]),
                                 vector(s["negative_direction"])});
         }
-    if (designs && x.containsElementNamed("design_data") && !Rf_isNull(x["design_data"]))
+    if (designs && !evaluation && x.containsElementNamed("design_data") && !Rf_isNull(x["design_data"]))
         m.design_data = data_frame(x["design_data"]);
     if (designs && x.containsElementNamed("linear_offset")) m.linear_offset = matrix(x["linear_offset"]);
+    if (use == ModelUse::Reporting && x.containsElementNamed("observation_design")) {
+        List layout = x["observation_design"];
+        m.reporting.index = read_row_index(layout["index"], m.design_data.rows);
+        for (SEXP col : List(layout["columns"])) {
+            if (TYPEOF(col) == STRSXP)
+                m.reporting.columns.push_back(m.design_data.columns.at(as<std::string>(col)).numeric);
+            else if (TYPEOF(col) == RAWSXP) {
+                auto& values = m.reporting.columns.emplace_back(Rf_xlength(col));
+                std::copy_n(RAW(col), values.size(), values.data());
+            } else m.reporting.columns.push_back(vector(col));
+        }
+        for (SEXP values : List(layout["blocks"])) {
+            IntegerMatrix entries(values);
+            auto& block = m.reporting.blocks.emplace_back();
+            for (int j = 0; j < entries.ncol(); ++j)
+                block.push_back({entries(0, j), entries(1, j), entries(2, j)});
+        }
+    }
+    if (use == ModelUse::Reporting && x.containsElementNamed("post_transform"))
+        m.post_transform = matrix(x["post_transform"]);
     m.grouping_variables = option<std::vector<std::string>>(x, "grouping_variables", {});
     if (designs && x.containsElementNamed("parameter_links"))
         for (SEXP item : List(x["parameter_links"])) {
@@ -381,8 +468,13 @@ Model model_value(const List &x, ModelUse use) {
             m.parameter_links.push_back({Link(as<int>(link["link"])),
                 as<double>(link["offset"]), as<double>(link["multiplier"])});
         }
+    if (designs && x.containsElementNamed("derived"))
+        m.derived = read_expressions(x["derived"], m.response_names);
     if (sampling) m.compile();
-    else m.prepare_draws(use == ModelUse::Prior);
+    else {
+        m.prepare_draws(use == ModelUse::Prior);
+        if (evaluation) m.prepare_factors();
+    }
     return m;
 }
 List cost_list(const Cost &c) {
@@ -526,20 +618,6 @@ static auto formula_inputs(const CharacterVector& formulas) {
 }
 
 // [[Rcpp::export]]
-Rcpp::List cpp_reporting_terms(Rcpp::CharacterVector formulas) {
-    List terms(formulas.size());
-    CharacterVector parameters(formulas.size());
-    int i = 0;
-    for (const auto& [key, text] : formula_inputs(formulas)) {
-        auto [parameter, labels] = byom::reporting_terms(key, text);
-        parameters[i] = parameter;
-        terms[i++] = wrap(labels);
-    }
-    terms.attr("names") = parameters;
-    return terms;
-}
-
-// [[Rcpp::export]]
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
                                Rcpp::IntegerVector observations, Rcpp::List options,
                                std::string target_id) {
@@ -555,9 +633,18 @@ Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
     o.huang_wand_df = option<double>(options, "huang_wand_df", 2);
     o.huang_wand_scale = option<double>(options, "huang_wand_scale", 1);
     std::vector<std::vector<std::string>> terms;
-    auto model = byom::compile_formula(formula_inputs(formulas), frame, std::move(factors), o, &terms);
+    if (options.containsElementNamed("projections")) {
+        o.outputs = as<std::vector<std::string>>(options["outputs"]);
+        List projections = options["projections"];
+        CharacterVector names = projections.names();
+        for (int i = 0; i < projections.size(); ++i)
+            o.projections.emplace(as<std::string>(names[i]), matrix(projections[i]));
+    }
+    auto model = byom::compile_formula(formula_inputs(formulas), std::move(frame),
+                                       std::move(factors), o, &terms);
     List labels = wrap(terms);
-    labels.attr("names") = model.response_names;
+    if (o.outputs.empty()) labels.attr("names") = wrap(model.response_names);
+    else labels.attr("names") = formulas.names();
     model.target_id = target_id;
     parameter_options(model, options);
     return List::create(_["graph"] = model_list(model), _["fixed_terms"] = labels);
@@ -565,6 +652,7 @@ Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data,
 // [[Rcpp::export]]
 Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) {
     auto model = model_value(graph);
+    if (options.containsElementNamed("crossed")) byom::add_crossed_shifts(model);
     if (options.containsElementNamed("observed")) {
         List observed = options["observed"];
         const double mean = as<double>(options["mean"]), scale = as<double>(options["scale"]);
@@ -582,6 +670,9 @@ Rcpp::List cpp_compile_graph(Rcpp::List graph, Rcpp::List options = R_NilValue) 
         model.compile();
     }
     parameter_options(model, options);
+    if (options.containsElementNamed("report"))
+        return List::create(_["graph"] = model_list(model),
+                            _["reporting_graph"] = coefficient_report(model, options["report"]));
     return model_list(model);
 }
 // [[Rcpp::export]]
@@ -866,6 +957,7 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
             auto evaluate = p.evaluate_worker;
             const int offset = i * slots, cores = o.cores;
             p.prepare = {};
+            p.propose = {};
             p.evaluate_worker = [evaluate, offset](int f, const byom::Mat& rows, int worker) {
                 return evaluate(f, rows, offset + worker);
             };

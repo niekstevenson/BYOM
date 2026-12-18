@@ -119,16 +119,62 @@ void DrawQuery::coefficient_values(const Vec& fixed, const Vec& other) {
     }
 }
 
+void ReportPlan::append(const Model& model, int source, int b, const SummaryCell& cell,
+                        int p, const Mat& transform, std::vector<int>& slots) {
+    auto& out = profiles[b];
+    for (int k = 0; k < int(cell.rows.size()); ++k) {
+        const int index = cell.rows[k];
+        auto& r = slots[index];
+        if (r < 0) {
+            r = rows.size();
+            rows.push_back({&model, index, source});
+        }
+        if (!transform.size()) out.inputs.push_back({r, p, cell.weights[k]});
+        else for (int j = 0; j < transform.cols(); ++j)
+            if (transform(p, j) != 0) out.inputs.push_back({r, j, cell.weights[k] * transform(p, j)});
+    }
+    out.offsets.push_back(out.inputs.size());
+}
+
+namespace {
+ReportPlan report_plan(const Model& model, DrawScale scale, const SummaryPlan& summary) {
+    if (summary.marginal && scale == DrawScale::Coefficient)
+        throw std::invalid_argument("a marginalization formula cannot be used on the coefficient scale");
+    ReportPlan plan;
+    plan.columns = model.response_count();
+    std::vector<int> slots(model.row_count(), -1);
+    const Mat empty;
+    for (const auto& profile : summary.profiles) {
+        const int b = plan.profiles.size();
+        plan.profiles.push_back({profile.name, profile.terms});
+        for (int p = 0; p < plan.columns; ++p)
+            for (const auto& cell : profile.cells)
+                plan.append(model, 0, b, cell, p,
+                            scale == DrawScale::Natural ? model.post_transform : empty, slots);
+    }
+    return plan;
+}
+}
+
 DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scale, SummaryPlan plan)
-    : model_(model), selection_(selection), scale_(scale), plan_(std::move(plan)),
-      links_(scale == DrawScale::Natural ? model.parameter_links : std::vector<LinkTransform>(model.response_count())),
-      affine_(std::all_of(links_.begin(), links_.end(), [](const auto& link) { return link.link == Link::Identity; })) {
+    : DrawQuery(model, selection, scale, report_plan(model, scale, plan)) {}
+
+DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scale, ReportPlan plan)
+    : model_(model), selection_(selection), scale_(scale), plan_(std::move(plan)), affine_(true) {
+    if (scale == DrawScale::Natural) {
+        const Model* previous = nullptr;
+        for (const auto& row : plan_.rows) {
+            if (row.design == previous) continue;
+            previous = row.design;
+            for (const auto& link : row.design->parameter_links)
+                if (link.link != Link::Identity) affine_ = false;
+        }
+    }
     if (needs_covariance()) {
         factors_.resize(model.terms.size());
         covariance_scratch_.resize(model.terms.size());
     }
     if (scale == DrawScale::Coefficient) {
-        if (plan_.marginal) throw std::invalid_argument("a marginalization formula cannot be used on the coefficient scale");
         if (selection == DrawSelection::Combined) coefficients_ = combined_layout(model);
         if (selection == DrawSelection::Combined) result_.resize(std::max<size_t>(1, coefficients_.size()));
         else result_.resize(needs_fixed() ? 1 : model.terms.size());
@@ -136,22 +182,11 @@ DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scal
     }
     if (selection == DrawSelection::Random && scale == DrawScale::Natural)
         throw std::invalid_argument("random effects require the coefficient or linear scale");
-    // Profiles share a compact cache. Cell indices address this cache; rows_
-    // retains the original design/membership row for each slot.
-    std::vector<int> slots(model.factor_count(), -1);
-    for (auto& profile : plan_.profiles)
-        for (auto& cell : profile.cells)
-            for (int& row : cell.rows) {
-                int& slot = slots[row];
-                if (slot < 0) {
-                    slot = rows_.size();
-                    rows_.push_back(row);
-                }
-                row = slot;
-            }
-    const int P = model.response_count();
-    cache_.resize(rows_.size());
-    for (auto& row : cache_) {
+    cache_.resize(plan_.rows.size());
+    for (size_t r = 0; r < cache_.size(); ++r) {
+        if (plan_.rows[r].mapped) continue;
+        auto& row = cache_[r];
+        const int P = plan_.rows[r].design->response_count();
         if (needs_covariance()) row.projected.resize(model.terms.size());
         else row.variance.setZero(P);
         if (uses_effects(selection) || selection == DrawSelection::Fixed || selection == DrawSelection::Mean)
@@ -162,9 +197,10 @@ DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scal
     profiles_.resize(plan_.profiles.size());
     for (size_t b = 0; b < profiles_.size(); ++b) {
         const auto& profile = plan_.profiles[b];
-        const int K = profile.cells.size() * P;
+        const int K = profile.size();
         profiles_[b].variances.resize(K);
         if (affine_) {
+            profiles_[b].scales.resize(K);
             profiles_[b].loadings.resize(K);
             for (auto& entry : profiles_[b].loadings)
                 for (int t : profile.terms) entry.emplace_back(model.terms[t].dimension());
@@ -174,7 +210,6 @@ DrawQuery::DrawQuery(const Model& model, DrawSelection selection, DrawScale scal
 
 const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) & {
     const auto& model = model_;
-    const auto& links = links_;
     const auto selection = selection_;
     const bool contribution = uses_effects(selection) || selection == DrawSelection::Fixed;
     const bool means = selection == DrawSelection::Mean;
@@ -191,129 +226,166 @@ const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) 
         coefficient_values(fixed, other);
         return result_;
     }
-    const int P = model.response_count();
     const bool affine = affine_;
     auto& rows = cache_;
+    auto link = [&](int slot, int p) -> const LinkTransform& {
+        return scale_ == DrawScale::Natural ? plan_.rows[slot].design->parameter_links[p] : identity_;
+    };
     for (size_t slot = 0; slot < rows.size(); ++slot) {
-        int index = rows_[slot];
+        const auto& src = plan_.rows[slot];
+        if (src.mapped) continue;
+        const auto& model = *src.design;
+        const auto& design = model.reporting;
+        const int P = model.response_count(), index = src.index;
         auto& row = rows[slot];
         row.mean.setZero(P);
         if (need_covariance && !affine) row.variance.setZero(P);
-        if (need_fixed)
-            for (const auto& block : model.fixed)
-                row.mean.noalias() += block.design[index] * fixed.segment(block.offset, block.dimension());
+        const int i = design.row(index);
+        if (need_fixed) {
+            if (design.empty()) {
+                for (const auto& block : model.fixed)
+                    row.mean.noalias() += block.design[index] * fixed.segment(block.offset, block.dimension());
+            } else {
+                for (const auto& x : design.blocks[1])
+                    row.mean[x.parameter] += design.value(x, i) * fixed[x.coefficient];
+            }
+        }
         for (size_t t = 0; t < model.terms.size(); ++t) {
             const auto& term = model.terms[t];
             int level = term.membership[index];
             if (uses_effects(selection)) {
-                if (level >= 0) row.mean.noalias() += term.design[index] * other.segment(
-                    term.effect_offset + level * term.dimension(), term.dimension());
+                if (level < 0) continue;
+                const auto effects = other.segment(term.effect_offset + level * term.dimension(), term.dimension());
+                if (design.empty()) row.mean.noalias() += term.design[index] * effects;
+                else {
+                    for (const auto& x : design.blocks[2 + t])
+                        row.mean[x.parameter] += design.value(x, i) * effects[x.coefficient];
+                }
             } else if (need_covariance) {
-                row.projected[t].noalias() = term.design[index] * factors_[t];
+                auto& projected = row.projected[t];
+                if (design.empty()) projected.noalias() = term.design[index] * factors_[t];
+                else {
+                    projected.setZero(P, term.dimension());
+                    for (const auto& x : design.blocks[2 + t])
+                        projected.row(x.parameter) += design.value(x, i) * factors_[t].row(x.coefficient);
+                }
                 if (!affine && level >= 0) row.variance += row.projected[t].rowwise().squaredNorm();
             }
         }
         // Finite coefficients can overflow when projected or squared. Check
         // each needed marginal once; pair covariances inherit PSD from ZL.
         if (!row.mean.allFinite()) throw std::overflow_error("mapped Gaussian mean overflowed");
+        if (selection != DrawSelection::Random && !design.empty())
+            for (const auto& x : design.blocks[0]) {
+                const double offset = design.value(x, i);
+                row.mean[x.parameter] += offset;
+                if (!std::isfinite(row.mean[x.parameter]) && std::isfinite(offset))
+                    throw std::overflow_error("mapped Gaussian mean overflowed");
+            }
         if (selection != DrawSelection::Random && model.linear_offset.size()) {
             row.mean += model.linear_offset.row(index).transpose();
             for (int p = 0; p < P; ++p)
                 if (!std::isfinite(row.mean[p]) && std::isfinite(model.linear_offset(index, p)))
                     throw std::overflow_error("mapped Gaussian mean overflowed");
         }
+        if (!model.derived.empty()) model.derive(row.mean);
         for (int p = 0; p < P; ++p)
-            if (!affine && (!means || links[p].link != Link::Identity) && !std::isfinite(row.variance[p]))
+            if (!affine && (!means || link(slot, p).link != Link::Identity) && !std::isfinite(row.variance[p]))
                 throw std::overflow_error("mapped Gaussian variance overflowed");
         if (contribution || means)
             for (int p = 0; p < P; ++p) {
-                if (!std::isfinite(row.mean[p]) || (contribution && links[p].link == Link::Logit))
-                    row.moments[p] = signed_value(links[p].apply(row.mean[p]));
+                if (!std::isfinite(row.mean[p]) || (contribution && link(slot, p).link == Link::Logit))
+                    row.moments[p] = signed_value(link(slot, p).apply(row.mean[p]));
                 else row.moments[p] = gaussian_mean(row.mean[p],
-                    links[p].link == Link::Identity ? 0 : row.variance[p], links[p]);
+                    link(slot, p).link == Link::Identity ? 0 : row.variance[p], link(slot, p));
             }
     }
     auto& terms = terms_;
+    auto present = [&](int row, int t) {
+        const auto& src = plan_.rows[row];
+        return src.design->terms[t].membership[src.index] >= 0;
+    };
     for (size_t b = 0; b < plan_.profiles.size(); ++b) {
         const auto& profile = plan_.profiles[b];
+        const auto& offset = profile.offsets;
+        const auto& inputs = profile.inputs;
+        const int K = profile.size();
         auto& values = result_[b];
-        const int Q = profile.cells.size(), K = Q * P;
         if (contribution || means) {
-            values.resize(Q, P);
-            for (int q = 0; q < Q; ++q)
-                for (int p = 0; p < P; ++p) {
-                    const auto& cell = profile.cells[q];
-                    if (cell.rows.size() == 1 && cell.weights[0] == 1) {
-                        values(q, p) = rows[cell.rows[0]].moments[p].value();
-                        continue;
-                    }
-                    terms.clear();
-                    for (int i = 0; i < int(cell.rows.size()); ++i) {
-                        const auto& moment = rows[cell.rows[i]].moments[p];
-                        if (cell.weights[i] == 0 || moment.sign == 0) continue;
-                        terms.push_back({moment.log_abs + std::log(cell.weights[i]), moment.sign});
-                    }
-                    values(q, p) = sum_values(terms).value();
+            values.resize(K / plan_.columns, plan_.columns);
+            for (int k = 0; k < K; ++k) {
+                const int begin = offset[k], end = offset[k+1];
+                if (end == begin + 1 && inputs[begin].weight == 1) {
+                    const auto& input = inputs[begin];
+                    const auto& src = plan_.rows[input.row];
+                    values.data()[k] = src.mapped ? (*src.mapped)(src.index, input.parameter)
+                        : rows[input.row].moments[input.parameter].value();
+                    continue;
                 }
+                terms.clear();
+                for (int i = begin; i < end; ++i) {
+                    const auto [r, p, w] = inputs[i];
+                    const auto& src = plan_.rows[r];
+                    auto value = src.mapped ? signed_value((*src.mapped)(src.index, p)) : rows[r].moments[p];
+                    if (!value.sign || w == 0) continue;
+                    if (w != 1) value.log_abs += std::log(std::abs(w));
+                    if (w < 0) value.sign = -value.sign;
+                    terms.push_back(value);
+                }
+                values.data()[k] = sum_values(terms).value();
+            }
             continue;
         }
-        // Vary one new focal unit, integrating every other grouping. Affine
-        // queries can first combine that unit's weighted Gaussian loadings.
+        // A linear combination of Gaussian parameters has one loading per
+        // random term. Keep the largest multiplier outside the dot product.
         auto& loadings = profiles_[b].loadings;
+        auto& scales = profiles_[b].scales;
         if (affine) {
-            for (auto& entry : loadings)
-                for (auto& v : entry) v.setZero();
-            for (int p = 0; p < P; ++p)
-                for (int q = 0; q < Q; ++q) {
-                    const auto& cell = profile.cells[q];
-                    auto& target = loadings[q + Q * p];
-                    for (int i = 0; i < int(cell.rows.size()); ++i) {
-                        int r = cell.rows[i];
-                        for (int j = 0; j < int(profile.terms.size()); ++j) {
-                            int t = profile.terms[j];
-                            if (model.terms[t].membership[rows_[r]] >= 0)
-                                target[j] += cell.weights[i] * rows[r].projected[t].row(p).transpose();
-                        }
+            for (int k = 0; k < K; ++k) {
+                for (auto& loading : loadings[k]) loading.setZero();
+                double scale = 0;
+                for (int i = offset[k]; i < offset[k+1]; ++i)
+                    scale = std::max(scale, std::abs(link(inputs[i].row, inputs[i].parameter).scale));
+                scales[k] = scale;
+                if (scale == 0) continue;
+                for (int i = offset[k]; i < offset[k+1]; ++i) {
+                    const auto [r, p, w] = inputs[i];
+                    const double weight = w * (link(r, p).scale / scale);
+                    for (int j = 0; j < int(profile.terms.size()); ++j) {
+                        int t = profile.terms[j];
+                        if (present(r, t)) loadings[k][j] += weight * rows[r].projected[t].row(p).transpose();
                     }
                 }
+            }
         }
         auto covariance = [&](int first, int second) {
+            terms.clear();
             if (affine) {
-                const double first_scale = links[first / Q].scale, second_scale = links[second / Q].scale;
-                if (first_scale == 0 || second_scale == 0) return SignedLogValue{};
-                terms.clear();
+                if (!scales[first] || !scales[second]) return SignedLogValue{};
                 for (int t = 0; t < int(profile.terms.size()); ++t)
                     terms.push_back(signed_dot(loadings[first][t], loadings[second][t]));
                 auto value = sum_values(terms);
-                if (value.sign != 0) {
-                    value.log_abs += std::log(std::abs(first_scale)) + std::log(std::abs(second_scale));
-                    if ((first_scale < 0) != (second_scale < 0)) value.sign = -value.sign;
-                }
+                if (value.sign) value.log_abs += std::log(scales[first]) + std::log(scales[second]);
                 return value;
             }
-            const int p = first / Q, j = second / Q;
-            const auto& left = profile.cells[first % Q];
-            const auto& right = profile.cells[second % Q];
-            terms.clear();
-            for (int a = 0; a < int(left.rows.size()); ++a)
-                for (int b = 0; b < (first == second ? a + 1 : int(right.rows.size())); ++b) {
-                    int r = left.rows[a], s = right.rows[b];
+            for (int a = offset[first]; a < offset[first+1]; ++a)
+                for (int i = offset[second]; i < (first == second ? a + 1 : offset[second+1]); ++i) {
+                    const auto [r, p, u] = inputs[a];
+                    const auto [s, j, v] = inputs[i];
                     const auto& x = rows[r]; const auto& y = rows[s];
+                    // Only the focal grouping shares effects between the two inputs.
                     double cross = 0;
-                    for (int t : profile.terms) {
-                        const auto& membership = model.terms[t].membership;
-                        if (membership[rows_[r]] >= 0 && membership[rows_[s]] >= 0)
+                    for (int t : profile.terms)
+                        if (present(r, t) && present(s, t))
                             cross += x.projected[t].row(p).dot(y.projected[t].row(j));
-                    }
                     if (cross == 0) continue;
-                    // Independent copies of the nonfocal effects leave total
-                    // marginal variances intact, but only focal cross-covariance.
-                    // Their linked covariance equals Cov_g(E_other[h | g]).
-                    auto value = gaussian_covariance(x.mean[p], x.variance[p], links[p],
-                                                     y.mean[j], y.variance[j], links[j], cross);
-                    if (value.sign == 0) continue;
-                    value.log_abs += std::log(left.weights[a]) + std::log(right.weights[b]);
-                    if (first == second && a != b) value.log_abs += std::log(2.);
+                    auto value = gaussian_covariance(x.mean[p], x.variance[p], link(r, p),
+                                                     y.mean[j], y.variance[j], link(s, j), cross);
+                    if (!value.sign) continue;
+                    if (u != 1) value.log_abs += std::log(std::abs(u));
+                    if (v != 1) value.log_abs += std::log(std::abs(v));
+                    if ((u < 0) != (v < 0)) value.sign = -value.sign;
+                    if (first == second && a != i) value.log_abs += std::log(2.);
                     terms.push_back(value);
                 }
             return sum_values(terms);
@@ -321,7 +393,7 @@ const std::vector<Mat>& DrawQuery::evaluate(const Vec& fixed, const Vec& other) 
         auto& variances = profiles_[b].variances;
         for (int k = 0; k < K; ++k) variances[k] = covariance(k, k);
         if (selection == DrawSelection::Variance) {
-            values.resize(Q, P);
+            values.resize(K / plan_.columns, plan_.columns);
             for (int k = 0; k < K; ++k) values.data()[k] = variances[k].value();
         } else {
             values.resize(K, K);

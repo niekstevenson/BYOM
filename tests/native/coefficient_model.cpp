@@ -52,6 +52,7 @@ int main() {
     auto individual = query.evaluate(beta, effects)[0];
     auto plan = coefficient_mapping({"intercept", "slope", "log_zero"}, designs,
                                     {{Link::Exp}, {Link::Exp}});
+    plan.compile();
     for (int g = 0; g < 2; ++g) {
         Vec values(3);
         values << alpha[g](0, 0), alpha[g](0, 1), neg_inf;
@@ -85,13 +86,5 @@ int main() {
     check(group_alpha[0](0, 0) == .2 && group_alpha[1](0, 0) == .7 &&
               grouped.reporting.fixed_dimension == 3 && grouped.reporting.terms.size() == 2,
           "named group means or covariance blocks were misaligned");
-    auto composite = designs;
-    composite.push_back({"twice", {"location"}, Mat::Constant(4, 1, 2), true});
-    auto composed_plan = coefficient_mapping({"intercept", "slope", "log_zero"}, composite, {});
-    Vec values(3);
-    values << .2, -.1, neg_inf;
-    auto composed = composed_plan.evaluate(values);
-    check((composed.col(2) - 2 * d * values.head(2)).norm() < 1e-14,
-          "native mapping did not compose linear parameter designs");
     std::cout << "coefficient construction, mapping and population reporting passed\n";
 }

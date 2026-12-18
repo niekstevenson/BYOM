@@ -1,4 +1,4 @@
-#include "r_api.hpp"
+#include "r_api.h"
 #include <byom/api.hpp>
 #include <byom/parallel.hpp>
 #include <tbb/global_control.h>
@@ -43,8 +43,7 @@ Mat joint_draws(const Model& model, List draws, IntegerVector indices, IntegerVe
     auto index = [&](R_xlen_t i) { return indices[i] - 1; };
     Mat packed(n, model.fixed_dimension + model.effect_dimension);
     auto copy = [&](const DrawArray& x, int start, int width) {
-        if (x.chains != fixed.chains || x.iterations != fixed.iterations)
-            stop("Joint draw arrays have different dimensions");
+        x.match(fixed);
         for (int j = 0; j < width; ++j)
             for (int i = 0; i < n; ++i)
                 packed(i, start + j) = x.values[index(i) + stride * j];
@@ -56,8 +55,7 @@ Mat joint_draws(const Model& model, List draws, IntegerVector indices, IntegerVe
     }
     if (selected.size()) {
         DrawArray cov(draws["covariance_coordinates"], model.covariance_dimension);
-        if (cov.chains != fixed.chains || cov.iterations != fixed.iterations)
-            stop("Joint draw arrays have different dimensions");
+        cov.match(fixed);
         regenerate_effects(model, cov, selected, seed, n, index, packed.col(model.fixed_dimension).data());
     }
     return packed;
@@ -77,8 +75,7 @@ Rcpp::NumericVector cpp_new_effects(Rcpp::List graph, Rcpp::NumericVector covari
     } else {
         if (effects.isNull()) stop("Retaining groups requires their fitted effect draws");
         DrawArray original(effects.get(), model.effect_dimension);
-        if (original.chains != cov.chains || original.iterations != cov.iterations)
-            stop("Retaining groups requires their fitted effect draws");
+        original.match(cov);
         out = clone(original.values);
     }
     regenerate_effects(model, cov, selected, checked_seed(seed), n, [](R_xlen_t i) { return i; }, out.begin());
@@ -93,45 +90,56 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
                        double seed, int cores) {
     if (cores < 1) stop("cores must be positive");
     std::vector<const Simulator*> providers;
-    std::vector<std::string> names;
     for (SEXP p : pointers) {
         if (TYPEOF(p) != EXTPTRSXP || R_ExternalPtrTag(p) != Rf_install(simulator_pointer_tag))
             stop("Supply a native BYOM simulator");
         auto* sim = static_cast<Simulator*>(R_ExternalPtrAddr(p));
         if (!sim) stop("Recreate the native simulator and pass it to predict()");
         if (!sim->simulate || sim->outcomes.empty()) stop("Simulator needs a callback and outcome names");
+        if (Rf_inherits(p, "byom_main_thread")) cores = 1;
         providers.push_back(sim);
         for (const auto& name : sim->outcomes) {
             if (name.empty() || name == "postn" || name == ".factor" || name == ".data_index" ||
                 name == ".observation" || name == ".model" ||
                 std::count(sim->outcomes.begin(), sim->outcomes.end(), name) != 1)
                 stop("Simulator outcomes must have distinct, non-reserved names");
-            if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
         }
     }
-    auto model = model_value(graph);
+    auto model = model_value(graph, ModelUse::Evaluation);
     const int F = model.factor_count(), n = indices.size();
     if (n < 1) stop("Prediction needs at least one draw");
-    std::vector<int> offsets(F + 1);
+    // Each provider writes only its own rows. Keep the global factor order
+    // for draw selection, random streams and data indices.
+    std::vector<int> offsets(F), counts(F), totals(providers.size());
     for (int f = 0; f < F; ++f) {
         const auto& factor = model.factors[f];
         if (factor.evaluator >= int(providers.size())) stop("Supply one simulator per likelihood provider");
-        const auto& counts = providers[factor.evaluator]->observations;
-        if (!counts.empty() && factor.data_index >= int(counts.size())) stop("Missing simulator observation count");
-        const int rows = counts.empty() ? factor.observations : counts[factor.data_index];
-        if (rows < 1 || rows > INT_MAX / n - offsets[f]) stop("Invalid predictive dataset size");
-        offsets[f + 1] = offsets[f] + rows;
+        const auto& observations = providers[factor.evaluator]->observations;
+        if (!observations.empty() && factor.data_index >= int(observations.size())) stop("Missing simulator observation count");
+        auto& total = totals[factor.evaluator];
+        const int rows = observations.empty() ? factor.observations : observations[factor.data_index];
+        if (rows < 0 || (!rows && factor.observations) || rows > INT_MAX / n - total)
+            stop("Invalid predictive dataset size");
+        offsets[f] = total;
+        counts[f] = rows;
+        total += rows;
     }
     const auto random_seed = checked_seed(seed);
     const Mat packed = joint_draws(model, draws, indices, selected, random_seed);
     const FactorDesigns designs(model);
-    const int rows = offsets.back();
-    List output;
-    for (const auto& name : names) output[name] = NumericVector(rows * n, NA_REAL);
+    List output(providers.size());
     std::vector<std::vector<double*>> columns(providers.size());
-    for (size_t i = 0; i < providers.size(); ++i)
-        for (const auto& name : providers[i]->outcomes)
-            columns[i].push_back(REAL(output[name]));
+    for (size_t i = 0; i < providers.size(); ++i) {
+        const auto& names = providers[i]->outcomes;
+        List table(names.size());
+        table.attr("names") = wrap(names);
+        for (size_t j = 0; j < names.size(); ++j) {
+            NumericVector column(totals[i] * n, NA_REAL);
+            table[j] = column;
+            columns[i].push_back(column.begin());
+        }
+        output[i] = table;
+    }
 
     // Each batch owns a disjoint slice of the output and its own random stream.
     constexpr int batch = 64;
@@ -143,16 +151,17 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
         FactorDesigns::Scratch scratch;
         for (int task = next.fetch_add(1); task < tasks; task = next.fetch_add(1)) {
             const int f = task % F, start = task / F * batch;
+            if (!counts[f]) continue;
             const auto& factor = model.factors[f];
             const auto& input = designs.inputs(f, packed.middleRows(start, std::min(n - start, batch)), scratch);
-            const Simulation output{offsets[f + 1] - offsets[f], columns[factor.evaluator],
-                                    offsets[f] + start * rows, rows};
+            const int rows = totals[factor.evaluator];
+            const Simulation output{counts[f], columns[factor.evaluator], offsets[f] + start * rows, rows};
             RNG rng((random_seed << 32) | uint32_t(task));
             providers[factor.evaluator]->simulate(factor.data_index, input, rng, output);
         }
     });
     checkUserInterrupt();
-    output.attr("offsets") = wrap(offsets);
+    output.attr("counts") = wrap(counts);
     return output;
 }
 

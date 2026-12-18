@@ -1,5 +1,5 @@
 #include <byom/covariance.hpp>
-#include "scatter.hpp"
+#include "scatter.h"
 
 namespace byom {
 namespace {

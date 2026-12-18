@@ -1,6 +1,7 @@
 #pragma once
 #include "coefficient_model.hpp"
 #include <R_ext/Rdynload.h>
+#include <Rinternals.h>
 
 namespace byom {
 
@@ -11,6 +12,7 @@ struct MappingAPI {
                            const std::vector<ParameterDesign> &designs,
                            const std::vector<LinkTransform> &links,
                            const std::vector<LinkTransform> &coefficient_links);
+    void (*derive)(MappingPlan *, SEXP);
     void (*compile)(MappingPlan *);
     void (*prepare)(const MappingPlan *, MappingScratch &);
     void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
@@ -20,10 +22,11 @@ struct MappingAPI {
     void (*reset_cursor)(const MappingPlan *, MappingCursor &);
     void (*evaluate_row)(const MappingPlan *, const Vec &, MappingCursor &, int, Eigen::Ref<Mat>);
     void (*advance_row)(const MappingPlan *, const Vec &, MappingCursor &, int);
+    MappingPlan::SharedRows (*share)(const MappingPlan *, const std::string &, const std::vector<int> &);
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_4"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_8"));
     return *accessor();
 }
 

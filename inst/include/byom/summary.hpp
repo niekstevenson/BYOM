@@ -24,6 +24,14 @@ struct SummaryPlan {
     std::vector<SummaryProfile> profiles;
 };
 
+// Each parameter indexes its own distinct rows.
+struct ParameterGrid {
+    std::vector<int> rows;
+    std::vector<std::string> labels;
+};
+std::vector<ParameterGrid> parameter_grids(const Model&, const std::vector<std::vector<std::string>>& predictors, bool natural);
+
+std::string condition_label(const DataFrame&, const std::vector<std::string>& variables, int row);
 std::vector<SummaryProfile> grouping_profiles(const Model&, std::vector<std::string> selected = {});
 
 // Formula RHS: retained variables, optionally followed by | grouping variables.

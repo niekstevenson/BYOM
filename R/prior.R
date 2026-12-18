@@ -6,25 +6,50 @@ coefficient <- function(mean, sd) {
 
 .prior_layout <- function(model, parameters) {
   if (!inherits(model, "byom_model")) stop("Supply a BYOM model")
-  graph <- if (is.null(model$reporting_graph)) model$graph else model$reporting_graph
-  if (missing(parameters)) parameters <- graph$response_names
-  if (any(!parameters %in% graph$response_names))
-    stop("Choose parameters from ", paste(graph$response_names, collapse = ", "))
+  reports <- .reports(model)
+  keys <- names(reports)
+  layout <- list()
+  available <- character()
+  for (i in seq_along(reports)) {
+    graph <- reports[[i]]
+    local <- if (is.null(graph$fixed_terms)) graph$response_names else names(graph$fixed_terms)
+    labels <- if (is.null(keys)) local else paste(keys[i], local, sep = ".")
+    available <- c(available, labels)
+    keep <- if (missing(parameters)) local else local[labels %in% parameters]
+    if (!length(keep)) next
+    part <- .prior_design(graph, keep)
+    names(part) <- labels[match(names(part), local)]
+    layout <- c(layout, part)
+  }
+  if (!missing(parameters) && any(!parameters %in% available))
+    stop("Choose parameters from ", paste(available, collapse = ", "))
+  layout
+}
+
+.prior_design <- function(graph, parameters) {
   cells <- cpp_prior_design(graph)
-  data <- graph$design_data[cells$rows, setdiff(names(graph$design_data), graph$grouping_variables), drop = FALSE]
+  predictors <- setdiff(names(graph$design_data), graph$grouping_variables)
+  frame <- graph$design_data[cells$rows, predictors, drop = FALSE]
   columns <- unlist(lapply(graph$fixed, `[[`, "coefficient_names"), use.names = FALSE)
   layout <- list()
   for (p in parameters) {
-    X <- cells$designs[[p]]
+    data <- frame
+    weights <- cells$weights
+    group <- graph$joint[[p]]
+    if (length(group)) {
+      X <- do.call(rbind, cells$designs[group])
+      data <- .joint_cells(frame, p, group)
+      weights <- rep(weights, length(group))
+    } else X <- cells$designs[[p]]
     active <- which(colSums(abs(X[, -1L, drop = FALSE])) != 0)
     if (!length(active)) next
     X <- X[, c(1L, active + 1L), drop = FALSE]
-    vars <- model$fixed_terms[[p]]
+    vars <- graph$fixed_terms[[p]]
     columns_p <- columns[active]
     rows <- list()
     labels <- character()
     add <- function(key, variables, from = NULL, to = NULL) {
-      effect <- .effect_contrast(data, variables, from, to, cells$weights)
+      effect <- .effect_contrast(data, variables, from, to, weights)
       if (key %in% names(rows)) stop('Ambiguous effect name for ', p, ': ', key)
       rows[[key]] <<- effect$weights
       labels[key] <<- effect$label
@@ -49,9 +74,13 @@ coefficient <- function(mean, sd) {
     W <- do.call(rbind, rows)
     B <- .contrast_design(W, X[, -1L, drop = FALSE])
     intercept <- which(colSums(X[, -1L, drop = FALSE] != 1) == 0L)
+    i <- match(if (length(group)) group else p, graph$response_names)
+    links <- graph$parameter_links[i]
+    direct <- any(vapply(i, function(j) .has_post_transform(graph, j), TRUE)) ||
+      !all(vapply(links, identical, TRUE, links[[1L]]))
     layout[[p]] <- list(X = X, W = W, B = B, labels = labels, columns = active,
       names = columns_p, terms = vars, intercept = if (length(intercept) == 1L) intercept,
-      link = graph$parameter_links[[match(p, graph$response_names)]])
+      link = links[[1L]], direct_only = direct, mapping = graph$mapping)
   }
   layout
 }
@@ -72,7 +101,11 @@ coefficient <- function(mean, sd) {
   # Prefer differences and numeric slopes over a dependent average.
   # A factor with a separate column per level still has a free average.
   priority <- seq_along(keys)
-  if (!length(plan$intercept)) {
+  if (plan$direct_only) {
+    if (any(!names(spec) %in% raw))
+      stop(p, " combines linked parameters. Set its coefficients as shown by prior_template(model).")
+    priority <- which(direct)
+  } else if (!length(plan$intercept)) {
     slopes <- direct & keys %in% plan$terms
     priority <- c(which(!direct & keys != "average"), which(slopes),
                   which(keys == "average"), which(direct & !slopes))
@@ -156,7 +189,6 @@ prior <- function(model, ...) {
   for (j in seq_along(blocks)) V[indices[[j]],indices[[j]]] <- blocks[[j]]$prior_covariance
   previous <- layout[setdiff(names(model$prior_specs), names(specs))]
   used <- unlist(lapply(previous, `[[`, "columns"), use.names = FALSE)
-  mapping <- model$mapping
   for (p in names(specs)) {
     plan <- layout[[p]]
     if (is.null(plan)) stop(p, " has no fixed coefficients")
@@ -186,10 +218,8 @@ prior <- function(model, ...) {
       spec <- saved
     }
     plan <- .prior_basis(plan, p, spec)
-    if (!is.null(mapping) && !all(vapply(spec, inherits, TRUE, "byom_coefficient"))) {
-      mapping(population = TRUE)
-      mapping <- NULL
-    }
+    if (!is.null(plan$mapping) && !all(vapply(spec, inherits, TRUE, "byom_coefficient")))
+      plan$mapping(population = TRUE)
     fitted <- .calibrate_prior(plan, spec, mu, V, requested)
     mu <- fitted$mean
     V <- fitted$cov
@@ -256,6 +286,6 @@ prior <- function(model, ...) {
     graph
   }
   model$graph <- update(model$graph)
-  if (!is.null(model$reporting_graph)) model$reporting_graph <- update(model$reporting_graph)
+  if (length(model$reports)) model$reports <- lapply(model$reports, update)
   model
 }

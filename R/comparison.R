@@ -31,7 +31,7 @@ compare <- function(models, holdout = NULL, method = "loo", weights = NULL, ...)
           !identical(.assessment_target(holdout, x$observations), x$target))
         stop("Requested criteria and holdout must match cached assessments")
     }
-    if (length(cached) == length(models) && length(list(...)))
+    if (length(cached) == length(models) && ...length())
       stop("Evaluation arguments do not apply to cached assessments")
   }
   if ("evidence" %in% method && !is.null(weights))
@@ -232,14 +232,31 @@ predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, 
   n_post <- .replicate_count(n_post)
   if (!is.null(seed)) set.seed(seed)
   selected <- sample.int(length(object$models), n_post, replace = TRUE, prob = object$weights)
+  groups <- split(seq_along(selected), factor(selected, levels = unique(selected)))
+  generate <- if (is.null(fun)) stats::predict else fun
+  values <- lapply(groups, function(i) generate(object$models[[selected[i[1L]]]], n_post = length(i), ...))
+  models <- names(object$models)[selected]
+  combine <- function(parts) .combine_predictions(parts, groups, models)
+  if (!is.null(fun) || is.data.frame(values[[1L]])) return(combine(values))
+
+  # All providers use the same sampled model for each replicate.
+  keys <- names(values[[1L]])
+  if (any(vapply(values, function(x) is.data.frame(x) || length(x) != length(values[[1L]]) ||
+                 !identical(names(x), keys), TRUE)))
+    stop("Averaged predictions must use the same providers")
+  out <- lapply(seq_along(values[[1L]]), function(i) combine(lapply(values, `[[`, i)))
+  names(out) <- keys
+  out
+}
+
+.combine_predictions <- function(values, groups, models) {
+  n_post <- length(models)
   output <- vector("list", n_post)
   fields <- c("pars", "draw_indices", "trialwise_parameters", "trialwise_feedback")
   metadata <- list()
-  generate <- if (is.null(fun)) stats::predict else fun
-  for (k in unique(selected)) {
-    indices <- which(selected == k)
-    model <- object$models[[k]]
-    value <- generate(model, n_post = length(indices), ...)
+  for (k in seq_along(groups)) {
+    indices <- groups[[k]]
+    value <- values[[k]]
     if (is.data.frame(value) && "postn" %in% names(value)) {
       for (name in fields) {
         extra <- attr(value, name)
@@ -255,7 +272,7 @@ predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, 
       for (j in seq_along(indices)) {
         item <- value[rows[[j]], , drop = FALSE]
         item$postn <- indices[j]
-        item$.model <- names(object$models)[k]
+        item$.model <- models[indices[j]]
         output[[indices[j]]] <- item
       }
     } else {
@@ -277,7 +294,7 @@ predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, 
       out <- do.call(rbind, extra); rownames(out) <- NULL; out
     } else extra
   }
-  attr(result, "model_indices") <- names(object$models)[selected]
+  attr(result, "model_indices") <- models
   result
 }
 
@@ -285,7 +302,7 @@ predict.byom_average <- function(object, n_post = 50L, seed = NULL, fun = NULL, 
   if (is.null(x$quantity)) stop("Parameter averaging requires quantity functions defining the same scientific quantity for each model")
   values <- Map(function(model, f) f(model), x$models, x$quantity[names(x$models)])
   shape <- dim(values[[1L]])
-  if (length(shape) < 3L) stop("quantity functions must return chain × iteration × quantity arrays")
+  if (length(shape) < 3L) stop("quantity functions must return chain \u00d7 iteration \u00d7 quantity arrays")
   for (a in values) if (!identical(dim(a)[-(1:2)], shape[-(1:2)]) ||
                         !identical(dimnames(a)[-(1:2)], dimnames(values[[1L]])[-(1:2)]))
     stop("Common quantities must have identical dimensions and labels")

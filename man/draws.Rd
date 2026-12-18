@@ -1,6 +1,9 @@
 \name{draws}
 \alias{draws}
+\alias{draws.default}
+\alias{draws.byom_average}
 \alias{sample_prior}
+\alias{sample_prior.default}
 \title{Extract coefficients, model parameters and population summaries}
 \description{
 Use \code{draws()} with a posterior fit or with draws from \code{sample_prior()}.
@@ -24,13 +27,17 @@ posterior draws gives its posterior mean.
 }
 }
 \usage{
-draws(x, selection = c("combined", "fixed", "random", "mean",
+draws(x, ...)
+\method{draws}{default}(x, selection = c("combined", "fixed", "random", "mean",
   "variance", "covariance", "correlation"),
   scale = c("natural", "linear", "coefficient"), formula = NULL,
-  regenerate = NULL, seed = 20260812)
-sample_prior(model, iterations = 1000L, seed = 20260812, effects = TRUE)
+  regenerate = NULL, seed = 20260812, ...)
+\method{draws}{byom_average}(x, ...)
+sample_prior(model, ...)
+\method{sample_prior}{default}(model, iterations = 1000L, seed = 20260812, effects = TRUE, ...)
 }
 \arguments{
+\item{...}{Arguments passed to the method for the supplied object.}
 \item{x}{A posterior fit from \code{\link{sample_mcmc}}, prior draws from
 \code{sample_prior}, or a \code{\link{model_average}} with quantity functions.
 For a model average, specify extraction options inside those functions.}
@@ -67,6 +74,11 @@ zero. On the natural scale, the order of operations matters. If a log rate has
 mean 1 and variance 0.25, \code{"fixed"} gives \code{exp(1)}, about 2.72.
 \code{"mean"} averages rates across the population and gives
 \code{exp(1 + 0.25/2)}, about 3.08.
+
+With \code{post_transform = A}, BYOM combines the linked means as
+\eqn{A\mu} and their covariance matrix as \eqn{A\Sigma A^T}. Variances
+and correlations use this combined covariance matrix. For example, the
+variance of a sum includes twice the covariance of its two terms.
 }
 \section{Crossed random effects}{
 Consider \code{drift ~ condition + (1 + condition | participant) + (1 | item)}
@@ -128,6 +140,12 @@ draws unchanged and requires no likelihood evaluations. With \code{effects = FAL
 regenerate all grouping factors to obtain draws that need random effects.
 }
 \section{Designs and transformations}{
+A joint formula returns one mapped column per parameter. Linear combinations
+such as \code{derive(gap ~ late - early)} support population moments.
+For nonlinear or natural-scale definitions, use \code{"fixed"} or
+\code{"combined"} for mapped draws. In hierarchical models the Gaussian
+moment formulas apply to the underlying coefficients only.
+
 BYOM matches coefficients by model parameter and design column. A fixed
 coefficient with no matching deviation is repeated unchanged. A random
 coefficient with no matching fixed effect has baseline zero. Terms for the
@@ -170,11 +188,19 @@ coefficient dimensions. Without random effects, combined returns the fixed
 array. Random effects and population variation return lists by random-effects
 term. Random effects add level and coefficient dimensions, variances add one
 coefficient dimension, and covariance and correlation add two.}
-\item{Linear and natural scales}{Arrays add row and parameter dimensions.
-Covariance and correlation repeat that pair of dimensions. With no formula,
-combined and random draws keep original rows. Fixed and population summaries
-keep distinct design rows. A custom observation mapping keeps original rows
-for fixed and combined draws. With a formula, rows are the retained conditions.}
+\item{Linear and natural scales}{With no formula, combined and random draws
+keep the original rows. Fixed effects and population summaries keep each
+distinct design for each parameter once. A custom observation mapping
+keeps original rows for fixed and combined draws. With a formula, rows
+are the retained conditions.
+
+Parameters that share the same rows have separate row and parameter
+dimensions. When their rows differ, or likelihood blocks supply their own
+designs, a single dimension names each quantity. Covariance and correlation
+repeat the dimensions for both quantities in a pair. For example, a drift
+rate in two conditions and a single threshold give a 3 by 3 matrix per
+draw. With \code{formula = ~ 1}, the average drift and the threshold give
+a 2 by 2 matrix.}
 \item{Lists on the linear and natural scales}{Variance, covariance and correlation
 always return a list by grouping factor. Other selections return arrays without
 a formula. With a formula, combined and random results are lists by retained

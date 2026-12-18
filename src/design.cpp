@@ -340,10 +340,15 @@ std::string unique_name(const std::string &base, std::set<std::string> &used) {
             return value;
     }
 }
-std::vector<Mat> channel_design(const Mat &matrix, int response, int responses) {
-    std::vector<Mat> result(matrix.rows(), Mat::Zero(responses, matrix.cols()));
-    for (int f = 0; f < matrix.rows(); ++f)
-        result[f].row(response) = matrix.row(f);
+// A joint regression has one design row per output at the same observation.
+// Apply linear definitions here, before certifying any fixed/random identities.
+std::vector<Mat> channel_design(const Mat &matrix, int rows, const Mat &projection) {
+    std::vector<Mat> result(rows, Mat::Zero(projection.rows(), matrix.cols()));
+    for (int j = 0; j < projection.cols(); ++j)
+        for (int i = 0; i < projection.rows(); ++i)
+            if (projection(i, j) != 0)
+                for (int f = 0; f < rows; ++f)
+                    result[f].row(i) += projection(i, j) * matrix.row(f + j * rows);
     return result;
 }
 bool equal_column(const std::vector<Mat> &fixed, int col, const RandomTerm &random,
@@ -369,14 +374,6 @@ DesignSpec parse_design(const std::string &expression) {
     return result;
 }
 
-std::pair<std::string, std::vector<std::string>>
-reporting_terms(const std::string &key, const std::string &formula) {
-    auto parsed = parse_formula(key, formula);
-    if (!parsed.random.empty())
-        throw std::invalid_argument("Use fixed effects only in formulas for explicit designs");
-    return {std::move(parsed.response), parsed.labels()};
-}
-
 std::vector<std::string> parse_query_variables(const std::string &rhs, const DataFrame &data) {
     const auto spec = parse_design(rhs);
     if (!spec.intercept)
@@ -392,8 +389,8 @@ std::vector<std::string> parse_query_variables(const std::string &rhs, const Dat
     return result;
 }
 
-DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
-                          const std::vector<bool> &mask) {
+static DesignMatrix expand_design(const DesignSpec &spec, const DataFrame &data,
+                                  const std::vector<bool> &mask, bool joint) {
     if (data.rows < 1)
         throw std::invalid_argument("design data must have rows");
     const auto active = mask.empty() ? std::vector<bool>(data.rows, true) : mask;
@@ -427,7 +424,7 @@ DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
                 if (!represented.count(lower))
                     full.insert(name);
             }
-        if (full.size() > 1)
+        if (full.size() > 1 && !represented.empty())
             throw std::invalid_argument(
                 "categorical interactions require lower-order terms or an explicit design");
         std::vector<const std::vector<EncodedColumn> *> pieces;
@@ -444,8 +441,11 @@ DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
                     columns.push_back({name, std::move(values)});
                     return;
                 }
-                for (const auto &piece : *pieces[i])
-                    product(i + 1, name.empty() ? piece.name : name + ":" + piece.name,
+                // Match model.matrix() for joint regressions and cell means.
+                const bool first_fastest = joint || full.size() > 1;
+                for (const auto &piece : *pieces[first_fastest ? pieces.size() - i - 1 : i])
+                    product(i + 1, name.empty() ? piece.name :
+                            (first_fastest ? piece.name + ":" + name : name + ":" + piece.name),
                             values.cwiseProduct(piece.values));
             };
         product(0, "", Vec::Ones(data.rows));
@@ -466,12 +466,16 @@ DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
     }
     return result;
 }
+DesignMatrix build_design(const DesignSpec &spec, const DataFrame &data,
+                          const std::vector<bool> &mask) {
+    return expand_design(spec, data, mask, false);
+}
 DesignMatrix build_design(const std::string &expression, const DataFrame &data) {
     return build_design(parse_design(expression), data);
 }
 
 Model compile_formula(const std::vector<std::pair<std::string, std::string>> &formulas,
-                      const DataFrame &data, std::vector<Factor> factors,
+                      DataFrame data, std::vector<Factor> factors,
                       const FormulaOptions &options, std::vector<std::vector<std::string>> *fixed_terms) {
     if (formulas.empty() || data.rows != static_cast<int>(factors.size()))
         throw std::invalid_argument("formulas need one data row per likelihood factor");
@@ -487,9 +491,11 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
         model.response_names.push_back(parsed.back().response);
         if (fixed_terms) fixed_terms->push_back(parsed.back().labels());
     }
+    if (!options.outputs.empty()) model.response_names = options.outputs;
     model.design_data.rows = data.rows;
     auto retain = [&](const std::string &name) {
-        if (model.design_data.columns.count(name))
+        if (model.design_data.columns.count(name) ||
+            (options.projections.count(name) && options.projections.at(name).cols() > 1))
             return;
         DataColumn saved = column(data, name);
         saved.contrasts.resize(0, 0);
@@ -519,23 +525,48 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                     retain(name);
             for (const auto &group : random.groups)
                 for (const auto &name : group) {
+                    if (options.projections.count(name) && options.projections.at(name).cols() > 1)
+                        throw std::invalid_argument("Use a data column as the grouping factor");
                     retain(name);
                     if (grouping.insert(name).second)
                         model.grouping_variables.push_back(name);
                 }
         }
     }
-    const int P = parsed.size(), F = data.rows;
+    const int P = model.response_count(), F = data.rows;
+    std::vector<Mat> projections;
     std::set<std::string> used;
     std::vector<int> term_responses;
-    for (int p = 0; p < P; ++p) {
-        fixed_designs.push_back(build_design(parsed[p].fixed, data));
+    for (int p = 0; p < int(parsed.size()); ++p) {
+        const auto &name = parsed[p].response;
+        auto projection = options.projections.find(name);
+        if (projection == options.projections.end())
+            projections.push_back(Vec::Unit(P, p));
+        else
+            projections.push_back(projection->second);
+        const int count = projections.back().cols();
+        auto build = [&](const DesignSpec& spec, const std::vector<bool>& active = {}) {
+            if (count == 1) return build_design(spec, data, active);
+            auto& factor = data.columns.at(name);
+            DesignMatrix block;
+            for (int j = 0; j < count; ++j) {
+                factor.values.assign(F, factor.levels.at(j));
+                auto part = expand_design(spec, data, active, true);
+                if (!j) {
+                    block.names = std::move(part.names);
+                    block.values.resize(F * count, part.values.cols());
+                }
+                block.values.middleRows(j * F, F) = part.values;
+            }
+            return block;
+        };
+        fixed_designs.push_back(build(parsed[p].fixed));
         for (int r = 0; r < static_cast<int>(parsed[p].random.size()); ++r) {
             const auto &spec = parsed[p].random[r];
             for (int g = 0; g < static_cast<int>(spec.groups.size()); ++g) {
                 const auto &group = spec.groups[g];
                 auto members = membership(data, group);
-                auto matrix = build_design(spec.design, data, members.active);
+                auto matrix = build(spec.design, members.active);
                 if (matrix.names.empty())
                     throw std::invalid_argument("random term has no coefficients");
                 const int blocks = spec.correlated ? 1 : matrix.names.size();
@@ -549,7 +580,7 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                         spec.correlated ? matrix.names : std::vector<std::string>{matrix.names[b]};
                     Mat values =
                         spec.correlated ? matrix.values : matrix.values.middleCols(b, 1).eval();
-                    term.design = channel_design(values, p, P);
+                    term.design = channel_design(values, F, projections[p]);
                     term.name = unique_name(
                         parsed[p].response + ":(" + join(term.coefficient_names, " + ") +
                             (spec.correlated ? " | " : " || ") + join(group, ":") + ")",
@@ -567,17 +598,15 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
         std::vector<int> associated;
     };
     std::vector<FixedSource> fixed_sources;
-    for (int p = 0; p < P; ++p) {
+    for (int p = 0; p < int(parsed.size()); ++p) {
         const auto &built = fixed_designs[p];
-        auto full = channel_design(built.values, p, P);
+        auto full = channel_design(built.values, F, projections[p]);
         using GroupKey = std::pair<std::vector<int>, std::vector<int>>;
         std::vector<std::pair<GroupKey, std::vector<int>>> groups;
         std::map<std::pair<int, int>, std::vector<Mat>> maps;
         for (int j = 0; j < static_cast<int>(built.names.size()); ++j) {
             GroupKey key;
             std::vector<Mat> selected;
-            for (const auto &value : full)
-                selected.push_back(value.middleCols(j, 1));
             for (int t = 0; t < static_cast<int>(model.terms.size()); ++t) {
                 if (term_responses[t] != p)
                     continue;
@@ -591,8 +620,11 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                     selector(named - term.coefficient_names.begin(), 0) = 1;
                     mapping.push_back(selector);
                     key.second.push_back(t);
-                } else
+                } else {
+                    if (selected.empty())
+                        for (const auto& value : full) selected.push_back(value.middleCols(j, 1));
                     mapping = absorption_maps(selected, term);
+                }
                 if (!mapping.empty()) {
                     key.first.push_back(t);
                     maps[{j, t}] = std::move(mapping);
@@ -684,6 +716,13 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
             association.fixed = reindex[association.fixed];
         model.fixed = std::move(blocks);
     }
+    add_crossed_shifts(model);
+    model.compile();
+    return model;
+}
+
+// Equal columns on crossed factors admit an exact, likelihood-preserving shift.
+void add_crossed_shifts(Model& model) {
     for (int a = 0; a < static_cast<int>(model.terms.size()); ++a)
         for (int b = a + 1; b < static_cast<int>(model.terms.size()); ++b) {
             const auto &left = model.terms[a];
@@ -692,7 +731,7 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                 gb(right.grouping_variables.begin(), right.grouping_variables.end());
             bool nested = std::includes(ga.begin(), ga.end(), gb.begin(), gb.end()) ||
                           std::includes(gb.begin(), gb.end(), ga.begin(), ga.end());
-            if (term_responses[a] != term_responses[b] || ga == gb || nested)
+            if (left.parameter != right.parameter || nested)
                 continue;
             for (int j = 0; j < left.dimension(); ++j) {
                 auto found = std::find(right.coefficient_names.begin(),
@@ -709,8 +748,6 @@ Model compile_formula(const std::vector<std::pair<std::string, std::string>> &fo
                      positive, negative});
             }
         }
-    model.compile();
-    return model;
 }
 
 } // namespace byom

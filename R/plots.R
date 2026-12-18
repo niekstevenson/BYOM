@@ -27,15 +27,15 @@ plot_posterior.byom_fit <- function(x, selection = "fixed", scale = NULL,
       any(!is.finite(xlim)) || xlim[1L] >= xlim[2L]))
     stop("Supply two increasing finite values for xlim.")
   if (!isTRUE(prior) && !identical(prior, FALSE) && !(inherits(prior, "byom_prior") &&
-      identical(prior$model, x$model) && identical(prior$reporting_graph, x$reporting_graph)))
+      identical(prior$model, x$model) && identical(prior$reports, x$reports)))
     stop("Use prior = TRUE or supply sample_prior() draws from the fitted model.")
-  graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
+  reports <- .reports(x)
   key <- c(Posterior = "#006E73")
   if (!identical(prior, FALSE)) key <- c(key, Prior = "#BB531B")
   args <- list(...)
   if (!is.null(args$col)) key[] <- rep_len(args$col, length(key))
   density <- function(post, before, info) {
-    bounds <- .density_bounds(info, scale, graph)
+    bounds <- .density_bounds(info, scale, reports)
     .density_panel(post, before, selection, key, bounds, xlim, args)
   }
   .plot_draws(x, selection, scale, formula, parameters, page, key, density, prior)
@@ -64,20 +64,20 @@ plot_posterior.byom_fit <- function(x, selection = "fixed", scale = NULL,
     if (!diagonal) j <- j + 1
   }
   column <- if (paired) i + (j - 1) * sizes[block] else i
-  rows <- vapply(blocks, function(axes) lengths(axes)[1L], integer(1))[block]
-  labels <- character(length(block))
+  first <- second <- labels <- character(length(block))
   for (at in split(seq_along(block), block)) {
     b <- block[at[1L]]
     axes <- blocks[[b]]
-    text <- .draw_labels(axes, i[at])
-    if (paired)
-      text <- ifelse(i[at] == j[at], text, paste(text, .draw_labels(axes, j[at]), sep = " / "))
+    first[at] <- text <- .draw_labels(axes, i[at])
+    if (paired) {
+      second[at] <- .draw_labels(axes, j[at])
+      text <- ifelse(i[at] == j[at], text, paste(text, second[at], sep = " / "))
+    }
     group <- names(blocks)[b]
     if (length(group) && group != "all") text <- paste(group, text, sep = " | ")
     labels[at] <- text
   }
-  data.frame(block, column, label = labels,
-             first = (i - 1) %/% rows + 1, second = (j - 1) %/% rows + 1,
+  data.frame(block, column, label = labels, first, second,
              selection = ifelse(diagonal & i == j, "variance", selection))
 }
 
@@ -105,7 +105,7 @@ plot_posterior.byom_fit <- function(x, selection = "fixed", scale = NULL,
 
 .plot_draws <- function(x, selection, scale, formula, parameters, page, key, panel,
                         prior = FALSE) {
-  selection <- match.arg(selection, eval(formals(draws)$selection))
+  selection <- match.arg(selection, eval(formals(draws.default)$selection))
   view <- NULL
   select <- function(axes) {
     if (is.null(view)) view <<- .plot_page(axes, selection, parameters, page)
@@ -161,15 +161,9 @@ plot_posterior.byom_fit <- function(x, selection = "fixed", scale = NULL,
                   cex.main = min(1, graphics::par("pin")[1L] / width))
 }
 
-.density_bounds <- function(info, scale, graph) {
+.density_bounds <- function(info, scale, reports) {
   if (info$selection == "correlation") return(c(-1, 1))
-  support <- function(i) {
-    if (scale != "natural") return(c(-Inf, Inf))
-    link <- graph$parameter_links[[i]]
-    if (link$link == 0L || link$multiplier == 0) return(c(-Inf, Inf))
-    upper <- if (link$link == 1L) Inf else 1
-    sort(c(link$offset, link$offset + link$multiplier * upper))
-  }
+  support <- function(i) if (scale == "natural") .report_range(reports, i) else c(-Inf, Inf)
   bounded <- support(info$first)
   # The standard deviation of a bounded variable is at most half its range.
   if (info$selection == "variance") return(c(0, (diff(bounded) / 2)^2))

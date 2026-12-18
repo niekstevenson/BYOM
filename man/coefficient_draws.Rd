@@ -17,7 +17,11 @@ excluded. Simulation code can use these coefficients directly.
 \value{An array ordered by chain, iteration, level and coefficient.
 For a model with \code{group = "participant"}, this is the
 \code{participant} element of \code{draws(x, "combined", "coefficient")}.
-With \code{group = NULL}, the level dimension has length one.}
+With \code{\link{mixed}}, the level dimension indexes observed combinations
+in \code{\link{likelihood_groups}} order. For example, each participant and
+item pair includes both deviations. Use \code{draws(x, "combined", "coefficient")}
+for separate participant and item arrays. With fixed effects alone and
+\code{group = NULL}, the level dimension has length one.}
 \seealso{\code{\link{draws}} for random effects alone, observation-specific
 parameters and population summaries.}
 \examples{

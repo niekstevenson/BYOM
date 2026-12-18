@@ -1,4 +1,4 @@
-#include "bridge_prior.hpp"
+#include "bridge_prior.h"
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
 

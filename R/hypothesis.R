@@ -39,12 +39,7 @@ hypothesis <- function(x, parameter = NULL, H0 = 0, fun = NULL,
     if (!is.null(parameter)) {
       if (!is.character(parameter) || length(parameter) != 1L || !parameter %in% colnames(means))
         stop("Choose one name from ", paste(colnames(means), collapse = ", "))
-      if (scale == "natural") {
-        graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
-        rows <- ncol(means) / length(graph$response_names)
-        link <- graph$parameter_links[[ceiling(match(parameter, colnames(means)) / rows)]]
-        .check_natural_null(link, H0)
-      }
+      if (scale == "natural") .check_natural_null(.report_range(.reports(x), parameter), H0)
       fun <- function(p) p[[parameter]]
     }
     if (!is.function(fun)) stop("fun must be a function of one named vector")

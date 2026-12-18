@@ -69,17 +69,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// cpp_reporting_terms
-Rcpp::List cpp_reporting_terms(Rcpp::CharacterVector formulas);
-RcppExport SEXP _BYOM_cpp_reporting_terms(SEXP formulasSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::CharacterVector >::type formulas(formulasSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_reporting_terms(formulas));
-    return rcpp_result_gen;
-END_RCPP
-}
 // cpp_compile_formula
 Rcpp::List cpp_compile_formula(Rcpp::CharacterVector formulas, SEXP data, Rcpp::IntegerVector observations, Rcpp::List options, std::string target_id);
 RcppExport SEXP _BYOM_cpp_compile_formula(SEXP formulasSEXP, SEXP dataSEXP, SEXP observationsSEXP, SEXP optionsSEXP, SEXP target_idSEXP) {
@@ -171,18 +160,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< std::string >::type method(methodSEXP);
     rcpp_result_gen = Rcpp::wrap(cpp_bridge(graph, providers, draws, cores, repetitions, seed, method));
-    return rcpp_result_gen;
-END_RCPP
-}
-// cpp_parameter_designs
-Rcpp::List cpp_parameter_designs(Rcpp::List designs, Rcpp::CharacterVector outputs);
-RcppExport SEXP _BYOM_cpp_parameter_designs(SEXP designsSEXP, SEXP outputsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::List >::type designs(designsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::CharacterVector >::type outputs(outputsSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_parameter_designs(designs, outputs));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -311,6 +288,18 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_parameter_grids
+Rcpp::List cpp_parameter_grids(Rcpp::List graph, Rcpp::List predictors);
+RcppExport SEXP _BYOM_cpp_parameter_grids(SEXP graphSEXP, SEXP predictorsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type predictors(predictorsSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_parameter_grids(graph, predictors));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_draws
 SEXP cpp_draws(Rcpp::List graph, Rcpp::List draws, std::string selection, std::string scale, SEXP formula, SEXP mapping, SEXP source, SEXP select, bool grouped);
 RcppExport SEXP _BYOM_cpp_draws(SEXP graphSEXP, SEXP drawsSEXP, SEXP selectionSEXP, SEXP scaleSEXP, SEXP formulaSEXP, SEXP mappingSEXP, SEXP sourceSEXP, SEXP selectSEXP, SEXP groupedSEXP) {
@@ -380,7 +369,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_assessment_mask", (DL_FUNC) &_BYOM_cpp_assessment_mask, 3},
     {"_BYOM_cpp_loo", (DL_FUNC) &_BYOM_cpp_loo, 3},
     {"_BYOM_cpp_assessment_moments", (DL_FUNC) &_BYOM_cpp_assessment_moments, 4},
-    {"_BYOM_cpp_reporting_terms", (DL_FUNC) &_BYOM_cpp_reporting_terms, 1},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},
     {"_BYOM_cpp_compile_graph", (DL_FUNC) &_BYOM_cpp_compile_graph, 2},
     {"_BYOM_cpp_diagnostics", (DL_FUNC) &_BYOM_cpp_diagnostics, 2},
@@ -388,7 +376,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_sample", (DL_FUNC) &_BYOM_cpp_sample, 3},
     {"_BYOM_cpp_sample_refits", (DL_FUNC) &_BYOM_cpp_sample_refits, 5},
     {"_BYOM_cpp_bridge", (DL_FUNC) &_BYOM_cpp_bridge, 7},
-    {"_BYOM_cpp_parameter_designs", (DL_FUNC) &_BYOM_cpp_parameter_designs, 2},
     {"_BYOM_cpp_coefficient_model", (DL_FUNC) &_BYOM_cpp_coefficient_model, 11},
     {"_BYOM_cpp_hypothesis_design", (DL_FUNC) &_BYOM_cpp_hypothesis_design, 2},
     {"_BYOM_cpp_prior_design", (DL_FUNC) &_BYOM_cpp_prior_design, 1},
@@ -398,6 +385,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
     {"_BYOM_cpp_pack_covariance", (DL_FUNC) &_BYOM_cpp_pack_covariance, 1},
     {"_BYOM_cpp_covariance_parameters", (DL_FUNC) &_BYOM_cpp_covariance_parameters, 2},
+    {"_BYOM_cpp_parameter_grids", (DL_FUNC) &_BYOM_cpp_parameter_grids, 2},
     {"_BYOM_cpp_draws", (DL_FUNC) &_BYOM_cpp_draws, 9},
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {"_BYOM_cpp_predict", (DL_FUNC) &_BYOM_cpp_predict, 7},

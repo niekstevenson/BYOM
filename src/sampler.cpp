@@ -1,11 +1,11 @@
 #include <byom/diagnostics.hpp>
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
-#include "proposal_tape.hpp"
-#include "population_axis.hpp"
-#include "directional.hpp"
-#include "exploration.hpp"
-#include "checkpoint.hpp"
+#include "proposal_tape.h"
+#include "population_axis.h"
+#include "directional.h"
+#include "exploration.h"
+#include "checkpoint.h"
 #include <filesystem>
 #include <tbb/global_control.h>
 
@@ -27,6 +27,14 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
     a(std::string("BYOM-22"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt,
       o.seed, o.store_predictors, o.transport_acceptance, o.coordinate_acceptance, o.collapsed_batch);
     a(m.linear_offset);
+    for (const auto& definition : m.derived) {
+        a(definition.target, definition.natural, definition.sources);
+        for (const auto& n : definition.expression.nodes) a(int(n.op), n.left, n.right, n.value);
+        for (int j : definition.sources) if (definition.natural) {
+            const auto& link = m.parameter_links[j];
+            a(int(link.link), link.offset, link.scale);
+        }
+    }
     for (const auto &f : m.factors) {
         a(f.name, f.evaluator, f.data_index, f.observations);
         if (!f.columns.empty()) a(f.columns);
@@ -1315,8 +1323,12 @@ void Sampler::sample() {
                 run.draws.loglik.push_back(run.state.loglik);
             else if (o.log_likelihood == SamplerOptions::LogLikelihood::Total)
                 run.draws.loglik.emplace_back(run.state.loglik.rowwise().sum());
-            if (o.store_predictors)
+            if (o.store_predictors) {
                 run.draws.predictors.push_back(run.state.predictors);
+                if (!m.derived.empty())
+                    for (auto& rows : run.draws.predictors.back())
+                        for (int i = 0; i < rows.rows(); ++i) m.derive(rows.row(i));
+            }
         });
         at_boundary = true;
     }

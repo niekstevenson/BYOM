@@ -7,11 +7,8 @@ struct ParameterDesign {
     std::string parameter;
     std::vector<std::string> coefficients;
     Mat values; // Observation rows × named coefficients.
-    bool parameter_design = false;
 };
 
-std::vector<ParameterDesign> compose_parameter_designs(const std::vector<ParameterDesign> &,
-                                                       const std::vector<std::string> &outputs);
 struct MeanDesign {
     std::string coefficient;
     std::vector<std::string> groups, columns;
@@ -37,6 +34,9 @@ struct CoefficientModels {
     IVec membership;
 };
 
+Model coefficient_report(const Model&, const std::vector<ParameterDesign>&,
+                         const DataFrame&, const IVec& groups, const CoefficientConstants&);
+
 CoefficientModels compile_coefficient_model(
     const std::vector<ParameterDesign> &designs, const DataFrame &data, const std::string &group,
     const std::vector<MeanDesign> &mean_designs = {}, const CoefficientPrior &prior = {},
@@ -46,7 +46,7 @@ CoefficientModels compile_coefficient_model(
     const std::vector<std::pair<std::string, std::vector<std::string>>> &likelihood_blocks = {},
     const Observed &observed = {});
 
-// Compile the same named observation mapping used by the reporting graph.
+// Assemble named operations. Compile once after adding any custom operations.
 MappingPlan coefficient_mapping(const std::vector<std::string> &coefficients,
                                 const std::vector<ParameterDesign> &designs,
                                 const std::vector<LinkTransform> &links,

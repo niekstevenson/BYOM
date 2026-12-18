@@ -1,33 +1,37 @@
 # Navigation and source symbols only. The reference text lives in man/.
 branches <- list(
-  Models = "byom_model coefficient_model byom_graph design_matrix parameter_designs native_likelihood",
+  Models = "byom_model coefficient_model byom_graph mixed design_matrix design_formulas design_matrices derive likelihood_groups likelihood_rows native_likelihood",
   Priors = "prior_template prior coefficient huang_wand lkj covariance_model normal half_normal half_t",
-  Sampling = "sample_mcmc sample_prior predict recovery sbc diagnostics plot_chains",
+  Sampling = "sample_mcmc sample_prior predict recovery sbc read_replication diagnostics plot_chains",
   Parameters = "draws coefficient_draws covariance_parameters plot_posterior",
   Evidence = "bridge_sampling hypothesis",
   Comparison = "assess compare model_average")
 
 stages <- list(
+  mixed = c(
+    "Resolve grouped formulas" = "design_formulas .mixed_formulas .inherit_formulas",
+    "Build the design" = ".mixed_matrices .regress_columns .mixed_graph summary.byom_model"),
+  likelihood_groups = c("Identify levels" = ".level_id .group_columns"),
   design_matrix = c(
     "R formula processing" = "design_matrix"),
-  parameter_designs = c(
-    "Design composition" = "cpp_parameter_designs compose_parameter_designs"),
+  design_matrices = c("Shared designs" = "design_formulas .model_matrix"),
+  derive = c("Parameter expressions" = "design_formulas byom_r::read_expressions"),
   native_likelihood = c(
     "Provider interface" = "byom::Likelihood normal_likelihood_pointer",
     "Factor scoring" = "Scorer::prepare Scorer::score Scorer::changed_panel",
     "Observation mapping" = "mapping_api MappingPlan::compile MappingPlan::evaluate_into MappingPlan::evaluate_row MappingPlan::advance_row"),
   byom_model = c(
-    "Compile formulas" = ".check_provider cpp_compile_formula compile_formula build_design",
+    "Compile formulas" = "design_formulas .projections .check_provider cpp_compile_formula compile_formula expand_design",
     "Compile the graph" = "Model::compile Model::predictors",
     "Inspect the model" = "print.byom_model"),
   coefficient_model = c(
-    "Identify conditions" = ".reporting_design cpp_reporting_terms reporting_terms",
-    "Compile both graphs" = "cpp_parameter_designs compose_parameter_designs cpp_coefficient_model compile_coefficient_model",
+    "Identify conditions" = ".reporting_design design_formulas",
+    "Compile both graphs" = "cpp_coefficient_model compile_coefficient_model coefficient_report",
     "Native observation mapping" = "coefficient_mapping mapping_api MappingPlan::compile MappingPlan::evaluate_into",
     "Sequential mapping" = "MappingPlan::evaluate_row MappingPlan::advance_row",
     "Inspect the model" = "print.byom_model"),
   byom_graph = c(
-    "Identify conditions" = ".reporting_design cpp_reporting_terms reporting_terms",
+    "Identify conditions" = ".reporting_design design_formulas",
     "Explicit graph" = ".check_provider cpp_compile_graph Model::compile Model::predictors",
     "Inspect the model" = "print.byom_model"),
   prior_template = c(
@@ -74,6 +78,9 @@ stages <- list(
     "Simulate under the prior" = ".replications .generating_draw .replication_design",
     "Refit and rank" = ".sample_refits cpp_sample_refits .recovery_stats .sbc_rank",
     "Check calibration" = "summary.byom_recovery plot.byom_recovery cpp_sbc_lower"),
+  read_replication = c(
+    "Save and resume" = ".study_files .write_study",
+    "Reopen a fit" = "read_replication .replication_design .byom_fit"),
   diagnostics = c(
     "Split-chain diagnostics" = ".diagnostic_arrays cpp_diagnostics sampling_diagnostics covariance_diagnostics split_rhat ess",
     "Automatic stopping" = "check_sampling"),

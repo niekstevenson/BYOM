@@ -1,4 +1,4 @@
-#include "population_axis.hpp"
+#include "population_axis.h"
 #include <algorithm>
 #include <numeric>
 

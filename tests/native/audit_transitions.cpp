@@ -1,8 +1,8 @@
-#include "local_hmc.hpp"
+#include "local_hmc.h"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
-#include "population_axis.hpp"
-#include "directional.hpp"
+#include "population_axis.h"
+#include "directional.h"
 #include <byom/prior.hpp>
 #include <byom/local_transport.hpp>
 #include <atomic>

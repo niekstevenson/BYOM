@@ -1,4 +1,4 @@
-#include "r_api.hpp"
+#include "r_api.h"
 #include <byom/api.hpp>
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
@@ -75,7 +75,7 @@ struct Scoring : FactorDesigns {
         cost.callback_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
         return values;
     }
-    Mat evaluate(int f, const Mat& packed, bool full, int worker) {
+    Mat evaluate(int f, const Eigen::Ref<const Mat>& packed, bool full, int worker) {
         return evaluate_input(f,inputs(f,packed,scratch[worker]),full,worker);
     }
     Cost cost() const { Cost out; for(const auto& c:costs) out+=c; return out; }
@@ -178,18 +178,18 @@ struct Integral {
         reusable=negligible(loading*shift-rest,rest);
         if(!reusable) shift.setZero();
     }
-    Mat coordinates(const Mat& packed) const {
+    Mat coordinates(const Eigen::Ref<const Mat>& packed) const {
         Mat x=Mat::Zero(packed.rows(),basis.cols());
         for(int j=0;j<int(remaining.size());++j) x.noalias()+=packed.col(remaining[j])*shift.col(j).transpose();
         for(int j=0;j<int(columns.size());++j) x.noalias()+=packed.col(columns[j])*basis.row(j);
         return x;
     }
-    Vec center(const Mat& packed,int row) const {
+    Vec center(const Eigen::Ref<const Mat>& packed,int row) const {
         Vec out=Vec::Zero(basis.cols());
         for(int j=0;j<int(remaining.size());++j) out.noalias()+=shift.col(j)*packed(row,remaining[j]);
         return out;
     }
-    Mat covariance(const Model& model,const Unit& unit,const Mat& packed,int row, Vec* mean=nullptr) const {
+    Mat covariance(const Model& model,const Unit& unit,const Eigen::Ref<const Mat>& packed,int row, Vec* mean=nullptr) const {
         Mat out=Mat::Zero(basis.cols(),basis.cols());
         int begin=0;
         for(auto [t,g]:unit.levels) {
@@ -212,7 +212,7 @@ struct Integral {
         }
         return out;
     }
-    Mat inputs(int part,const Mat& bank,const Mat& packed,int row) const {
+    Mat inputs(int part,const Mat& bank,const Eigen::Ref<const Mat>& packed,int row) const {
         const int first=starts[part],count=starts[part+1]-first;
         Mat out=bank*loading.middleRows(first,count).transpose();
         Vec intercept=offset.segment(first,count);
@@ -239,8 +239,8 @@ Mat score_group(const std::vector<Unit>& units,const std::vector<int>& group,int
     return out;
 }
 
-void integration(const std::vector<Unit>& units,const std::vector<int>& group,const Mat& packed,
-                 const Mat& reference,Scoring& scorer,int n,uint64_t seed,
+void integration(const std::vector<Unit>& units,const std::vector<int>& group,const Eigen::Ref<const Mat>& packed,
+                 const Eigen::Ref<const Mat>& reference,Scoring& scorer,int n,uint64_t seed,
                  int worker,Eigen::Ref<Mat> out,Eigen::Ref<Mat> error,Eigen::Ref<Mat> ess) {
     const auto& unit=units[group.front()];
     Integral map(scorer,unit);
@@ -272,7 +272,10 @@ void integration(const std::vector<Unit>& units,const std::vector<int>& group,co
     for(int i=0;i<n;++i) logq[i]=std::max(logq[i],other[i])+std::log1p(std::exp(-std::abs(logq[i]-other[i])))-std::log(2.);
     auto evaluate=[&](int s) {
         return score_group(units,group,n,[&](int p,bool full){
-            return scorer.evaluate_input(unit.parts[p].factor,map.inputs(p,bank,packed,s),full,worker);
+            Mat rows = map.inputs(p,bank,packed,s);
+            if (!scorer.model.derived.empty())
+                for (int i = 0; i < rows.rows(); ++i) scorer.model.derive(rows.row(i));
+            return scorer.evaluate_input(unit.parts[p].factor,rows,full,worker);
         });
     };
     Mat likelihood;
@@ -302,7 +305,7 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
     int integration_draws, double seed, int cores) {
     using namespace byom;
     if(cores<1 || integration_draws<2) Rcpp::stop("cores must be positive and integration_draws at least two");
-    auto model=byom_r::model_value(graph);
+    auto model=byom_r::model_value(graph, byom_r::ModelUse::Evaluation);
     const int width=model.fixed_dimension+model.effect_dimension+model.covariance_dimension;
     if(draws.ncol()!=width || reference.ncol()!=width || reference.nrow()<2)
         Rcpp::stop("Assessment draw dimensions do not match the model");
@@ -315,7 +318,8 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
     }
     tbb::global_control pool(tbb::global_control::max_allowed_parallelism,cores);
     Scoring scorer(model,std::move(providers),cores);
-    Mat packed=byom_r::matrix(draws), proposal=byom_r::matrix(reference);
+    Eigen::Map<const Mat> packed(draws.begin(), draws.nrow(), width);
+    Eigen::Map<const Mat> proposal(reference.begin(), reference.nrow(), width);
     std::vector<int> required(model.factor_count(),0);
     for(const auto& unit:units) for(const auto& part:unit.parts) if(!part.full)
         for(int column:part.columns) required[part.factor]=std::max(required[part.factor],column+1);
@@ -346,11 +350,11 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
     std::vector<std::vector<int>> integrated;
     for(auto& entry:grouped) integrated.push_back(std::move(entry.second));
     std::atomic<int> next{0};
-    const int chunks=(packed.rows()+63)/64;
+    const int chunks=integrated.size()==units.size() ? 0 : (packed.rows()+63)/64;
     parallel_for(cores,cores,[&](int worker) {
         for(int chunk=worker;chunk<chunks;chunk+=cores) {
             int begin=chunk*64,count=std::min(64,int(packed.rows())-begin);
-            Mat rows=packed.middleRows(begin,count);
+            const auto rows=packed.middleRows(begin,count);
             for(int f=0;f<model.factor_count();++f) if(!by_factor[f].empty()) {
                 const bool full=std::all_of(by_factor[f].begin(),by_factor[f].end(),[](const auto& x){return x.second->full;});
                 Mat values=scorer.evaluate(f,rows,full,worker);
@@ -376,7 +380,7 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
 // [[Rcpp::export]]
 SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan) {
     using namespace byom;
-    auto model=byom_r::model_value(graph);
+    auto model=byom_r::model_value(graph, byom_r::ModelUse::Evaluation);
     auto providers=std::make_shared<std::vector<Likelihood>>(byom_r::likelihood_values(model,pointers));
     auto units=read_units(Rcpp::List::create(plan),model);
     auto parts=std::make_shared<std::vector<Part>>(model.factor_count());
@@ -385,8 +389,7 @@ SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan)
             Rcpp::stop("Partial holdouts require a native pointwise callback");
         (*parts)[p.factor]=std::move(p);
     }
-    auto factors=model.factors;
-    auto score=[providers,parts,factors](int f,const Mat& rows,int worker)->Vec {
+    auto score=[providers,parts,factors=std::move(model.factors)](int f,const Mat& rows,int worker)->Vec {
         const auto& factor=factors[f];
         const auto& provider=(*providers)[factor.evaluator];
         const auto& p=(*parts)[f];

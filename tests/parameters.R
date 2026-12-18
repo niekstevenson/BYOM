@@ -120,6 +120,26 @@ near(joint_cov[1, 1, , 2, , 2], .16)
 near(joint_cov[1, 1, , 1, , 2], .06)
 near(draws(joint, "covariance", "natural", ~ A)[[1]][1, 1, , 1, , 2],
      .06 * exp(.3 + .16 / 2))
+
+# A signed combination of correlated Gaussian and lognormal parameters.
+# The same random intercepts enter both conditions.
+W <- rbind(first = c(1, 0), second = c(-2, 1))
+colnames(W) <- rownames(W)
+mixed <- byom_graph(two$graph$response_names, two$graph$factors, two$graph$fixed,
+                    random = list(shared), data = two$graph$design_data,
+                    grouping = "participant", links = c(second = "exp"),
+                    post_transform = W[, 2:1])
+x <- sample_prior(mixed, 1)
+x$draws <- joint$draws
+m <- exp(.3 + .16 / 2)
+V <- matrix(c(.25, .06 * m, .06 * m, m^2 * expm1(.16)), 2)
+expected <- kronecker(W %*% V %*% t(W), matrix(1, 2, 2))
+near(drop(draws(x, "mean", formula = ~ A)$all), cbind(c(.2, .3), m - 2 * c(.2, .3)))
+near(drop(draws(x, "variance", formula = ~ A)[[1]]), matrix(diag(expected), 2))
+near(matrix(draws(x, "covariance", formula = ~ A)[[1]], 4), expected)
+near(matrix(draws(x, "correlation", formula = ~ A)[[1]], 4), cov2cor(expected))
+near(draws(x, "covariance", "linear", ~ A)[[1]], joint_cov)
+
 bounded <- sample_prior(byom_model(rate ~ 1 + (1 | participant),
                                     data.frame(participant = "a"), links = "logit"), 1)
 near(draws(bounded), plogis(draws(bounded, "combined", "linear")))

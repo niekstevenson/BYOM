@@ -6,17 +6,27 @@
   matrix(part, 2L * dim(a)[1L], dim(a)[3L])
 }
 
+.bridge_probe <- function(draws) {
+  if (!is.null(draws$log_likelihood)) return(.likelihood_probe(draws$log_likelihood))
+  lapply(draws[c("fixed", "effects", "covariance_coordinates")], .likelihood_probe)
+}
+
+.factor_scores <- function(x, rows, cores) {
+  plans <- lapply(seq_along(x$model$factors), function(i)
+    list(parts = list(list(factor = i, full = TRUE, columns = integer(), weights = numeric())),
+         levels = matrix(integer(), 0L, 2L)))
+  .assessment_call(x, rows, plans, rows[1:2, , drop = FALSE], 2L, 0, cores)
+}
+
 .restore_likelihoods <- function(x, model) {
+  if (is.null(x$draws$log_likelihood)) stop("Use read_replication() to reopen a study fit.")
   if (!inherits(model, "byom_model") || !identical(model$graph, x$model) ||
       (length(x$likelihoods) && !identical(lapply(model$likelihoods, `[[`, "observations"),
                                           lapply(x$likelihoods, `[[`, "observations"))))
     stop("Supply the fitted model with its original observations")
   x$likelihoods <- model$likelihoods
   rows <- do.call(cbind, lapply(x$draws[c("fixed", "effects", "covariance_coordinates")], .likelihood_probe))
-  plans <- lapply(seq_along(x$model$factors), function(i)
-    list(parts = list(list(factor = i, full = TRUE, columns = integer(), weights = numeric())),
-         levels = matrix(integer(), 0L, 2L)))
-  probe <- .assessment_call(x, rows, plans, rows, 2L, 0, 1L)
+  probe <- .factor_scores(x, rows, 1L)
   cached <- .likelihood_probe(x$draws$log_likelihood)
   if (any(!is.finite(probe$log_likelihood)) ||
       any(abs(probe$log_likelihood - cached) > 1e-8 * (1 + abs(cached))))
@@ -46,19 +56,32 @@ bridge_sampling <- function(x, ...) UseMethod("bridge_sampling")
 
 #' @export
 bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 20261006,
-                                     model = NULL, method = c("auto", "warp", "annealed")) {
+                                     model = NULL, method = c("auto", "warp", "annealed"), ...) {
+  rlang::check_dots_empty()
   method <- match.arg(method)
+  start <- proc.time()[[3L]]
+  cost <- NULL
   if (!is.null(model)) {
     cost <- .restore_likelihoods(x, model)
     x$likelihoods <- model$likelihoods
   }
   providers <- x$likelihoods
   if (!length(providers)) stop("Supply the original model to provide its likelihoods")
-  out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), x$draws,
+  draws <- x$draws
+  if (is.null(draws$log_likelihood)) {
+    scores <- .factor_scores(x, .assessment_draws(x), cores)
+    cost <- scores$cost
+    draws$log_likelihood <- scores$log_likelihood
+    dim(draws$log_likelihood) <- c(dim(draws$fixed)[1:2], length(x$model$factors))
+  }
+  out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), draws,
                     cores, repetitions, seed, method)
-  if (!is.null(model)) out$cost <- .add_cost(out$cost, cost)
+  if (!is.null(cost)) {
+    out$cost <- .add_cost(out$cost, cost)
+    out$wall_seconds <- proc.time()[[3L]] - start
+  }
   out$model <- x$model
-  out$likelihood_probe <- .likelihood_probe(x$draws$log_likelihood)
+  out$likelihood_probe <- .bridge_probe(x$draws)
   out$observations <- lapply(providers, `[[`, "observations")
   if (any(!out$converged)) warning("Bridge equation did not converge; inspect overlap and effective draws")
   structure(out, class = "byom_bridge")
@@ -67,7 +90,7 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
 .bridge_check <- function(bridge, x) {
   if (!inherits(bridge, "byom_bridge") || !inherits(x, "byom_fit") ||
       !identical(bridge$model, x$model) ||
-      !identical(bridge$likelihood_probe, .likelihood_probe(x$draws$log_likelihood)) ||
+      !identical(bridge$likelihood_probe, .bridge_probe(x$draws)) ||
       !identical(bridge$observations, lapply(x$likelihoods, `[[`, "observations")))
     stop("bridge must be a bridge_sampling() result for this fit")
   bridge

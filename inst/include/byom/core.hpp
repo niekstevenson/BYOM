@@ -88,6 +88,15 @@ struct Cost {
 };
 inline Cost operator+(Cost a,const Cost& b) { return a+=b; }
 using CostMap = std::map<std::string,Cost>;
+// One row per candidate. Subsets and repeated proposals can refer back to
+// the same current row. The scorer owns all views for the duration of the call.
+struct ProposalBatch {
+    const Mat* current = nullptr;
+    const int* indices = nullptr;
+    int copies = 1, group = 0, row = 0;
+    int candidate() const { return indices ? indices[row] : row; }
+};
+
 struct Likelihood {
     std::function<Vec(int,const Mat&)> evaluate;
     // Called once on the sampling thread to prepare the requested worker count.
@@ -98,6 +107,7 @@ struct Likelihood {
     // Optional assessment entry point: candidate rows × unweighted observation
     // contributions. Called only by post-fit scoring or holdout refits.
     std::function<Mat(int,const Mat&,int)> pointwise;
+    std::function<Vec(int,const Mat&,int,const ProposalBatch&)> propose;
     explicit operator bool() const { return bool(evaluate); }
     Vec operator()(int factor, const Mat& rows) const { return evaluate(factor, rows); }
 };

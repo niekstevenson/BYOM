@@ -2,8 +2,8 @@
 #include <byom/bridge_evaluator.hpp>
 #include <byom/diagnostics.hpp>
 #include <byom/parallel.hpp>
-#include "bridge_prior.hpp"
-#include "bridge_transport.hpp"
+#include "bridge_prior.h"
+#include "bridge_transport.h"
 #include <tbb/global_control.h>
 
 namespace byom {

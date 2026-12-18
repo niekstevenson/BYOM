@@ -9,6 +9,17 @@ posterior_fixture <- function(model, values) {
   x
 }
 
+# The interaction is a difference of differences, independent of the coding.
+joint <- byom_model(cbind(pos, neg) ~ contrast(valence) * condition,
+                    data.frame(condition = 0:1), fixed_prior_scale = .5)
+stopifnot(identical(names(prior_template(joint)$valence),
+                    c("average", "valence", "condition", "valence:condition")))
+gap <- qnorm((seq_len(2000) - .5) / 2000, .15, .25)
+example <- posterior_fixture(joint, cbind(1, -.5, .75, gap))
+interaction <- hypothesis(example, cbind(pos, neg) ~ contrast(valence):condition)
+stopifnot(abs(interaction$estimate - .15) < 1e-12,
+          abs(interaction$prior_density - dnorm(0, sd = .5)) < 1e-12)
+
 n <- 20000L
 model <- byom_model(location ~ 1, data.frame(row = 1),
                     fixed_prior_mean = .4, fixed_prior_scale = 1.2)
@@ -183,6 +194,7 @@ stopifnot(abs(hyperbolic$log_BF01 - point$log_BF01) < 1e-12,
 # Large offsets neither erase slopes nor merge cells distinguished by offsets.
 offset_model <- byom_model(location ~ 1, data.frame(row = 1:2))
 offset_model$graph$linear_offset <- matrix(c(1e16, 2e16), 2, 1)
+offset_model$graph$grids <- BYOM:::cpp_parameter_grids(offset_model$graph, list(character()))
 offset_prior <- sample_prior(offset_model, 1)
 offset_design <- BYOM:::.hypothesis_mean_design(offset_prior, "linear", NULL)
 stopifnot(nrow(offset_design) == 2L, all(offset_design[, 2L] == 1),

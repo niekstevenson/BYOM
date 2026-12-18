@@ -286,6 +286,49 @@ int main() {
     check(std::abs(first(2, 0) - (std::exp(9.5) + 2)) < 1e-10);
     check((first.col(1).array() == coefficients[0]).all());
     check((first.col(2) - plan.data.col(0)).norm() == 0);
+    // Two likelihood groups read one learner. Only changes to its inputs
+    // require replay, including changes upstream of a link.
+    int replays = 0;
+    auto history = plan;
+    history.operations[1].apply = [&](const Mat& x, Eigen::Ref<Mat> y, void* work) {
+        ++replays;
+        learning.apply(x, y, work);
+    };
+    history.compile();
+    auto share = history.share("learning", {0, 3});
+    auto group = [&](std::vector<int> rows) {
+        MappingPlan local;
+        local.rows = rows.size();
+        local.data.resize(local.rows, 0);
+        local.coefficient_names = plan.coefficient_names;
+        local.operations = {share(rows)};
+        local.output_names = {"coef:b"};
+        local.compile();
+        return local;
+    };
+    auto odd = group({0, 2}), even = group({1});
+    Vec proposal = coefficients;
+    Mat current = coefficients.transpose();
+    auto shared_value = [&](const MappingPlan& group, const Vec& candidate) {
+        MappingScratch work;
+        group.prepare(work);
+        *work.proposal = {&current};
+        Vec output(group.rows);
+        group.evaluate_into(candidate, work, output.data());
+        return output[group.rows - 1];
+    };
+    check(shared_value(odd, proposal) == 2.5);
+    proposal[0] += 1;
+    check(shared_value(even, proposal) == 2 && replays == 1);
+    proposal[2] += 1;
+    check(shared_value(odd, proposal) > 2.5 && replays == 2);
+    check(shared_value(odd, coefficients) == 2.5 && replays == 2); // reject
+    current = proposal.transpose();
+    check(shared_value(odd, proposal) > 2.5 && replays == 2); // accept
+    bool unsafe = false;
+    try { history.share("learning", {2}); } catch (const std::invalid_argument&) { unsafe = true; }
+    check(unsafe);
+
     MappingCursor cursor;
     plan.prepare(cursor);
     Mat incremental(first.rows(), first.cols());

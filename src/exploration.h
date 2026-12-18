@@ -1,5 +1,5 @@
 #pragma once
-#include "local_hmc.hpp"
+#include "local_hmc.h"
 
 namespace byom {
 struct SweepStats {

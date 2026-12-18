@@ -1,4 +1,4 @@
-#include "bridge_transport.hpp"
+#include "bridge_transport.h"
 #include <byom/parallel.hpp>
 #include <byom/kernels.hpp>
 #include <Eigen/SparseCholesky>
@@ -891,6 +891,14 @@ PowerWarp::PowerWarp(const Mat& samples, int chains, int iterations, int trainin
         mean_[j] = x.mean();
         x.array() -= mean_[j];
         scale_[j] = std::sqrt(x.squaredNorm() / n);
+        // A short adaptation window can be constant. Center this coordinate
+        // and let the regularized proposal supply its scale. Bridge fits still
+        // require variation in their training half.
+        if (training == iterations && scale_[j] == 0) {
+            scale_[j] = inverse_scale_[j] = power_[j] = 1;
+            log_scale_[j] = 0;
+            return;
+        }
         if (!(scale_[j] > 0) || !std::isfinite(scale_[j]))
             throw std::invalid_argument("power fitting draws need finite, nonzero variance in every coefficient");
         inverse_scale_[j] = 1 / scale_[j];

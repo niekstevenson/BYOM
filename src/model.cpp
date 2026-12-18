@@ -89,24 +89,14 @@ void compile_local_blocks(RandomTerm& term) {
     }
 }
 
-bool same_columns(const std::vector<Mat> &left, const std::vector<Mat> &right) {
-    if (left.size() != right.size() || left.empty())
-        return false;
-    const int rows = left.front().rows(), cols = left.front().cols();
-    for (std::size_t f = 0; f < left.size(); ++f)
-        if (left[f].rows() != rows || right[f].rows() != rows || left[f].cols() != cols ||
-            right[f].cols() != cols || !left[f].allFinite() || !right[f].allFinite())
+// Check each entry in its own units, including exact structural zeros.
+bool same_columns(const Mat& left, const Mat& right) {
+    for (Eigen::Index i = 0; i < left.size(); ++i) {
+        const double expected = left.data()[i];
+        if (!std::isfinite(expected) ||
+            !(std::abs(expected - right.data()[i]) <= tolerance * std::abs(expected)))
             return false;
-    // Each factor is an independently scaled black-box likelihood. Certify
-    // every entry in its own units; no other factor or channel supplies a floor.
-    for (std::size_t f = 0; f < left.size(); ++f)
-        for (int row = 0; row < rows; ++row)
-            for (int column = 0; column < cols; ++column) {
-                const double expected = left[f](row, column);
-                const double error = std::abs(expected - right[f](row, column));
-                if (expected == 0.0 ? error != 0.0 : error > tolerance * std::abs(expected))
-                    return false;
-            }
+    }
     return true;
 }
 
@@ -117,31 +107,26 @@ bool certify(const std::vector<Mat> &fixed, const RandomTerm &term, const std::v
         if (map.rows() != term.dimension() || map.cols() != fixed.front().cols() ||
             !map.allFinite())
             return false;
-    std::vector<Mat> represented;
-    for (int f = 0; f < static_cast<int>(fixed.size()); ++f) {
-        int level = term.membership[f];
-        if (level < 0)
-            represented.push_back(Mat::Zero(fixed[f].rows(), fixed[f].cols()));
-        else
-            represented.push_back(term.design[f] * maps[maps.size() == 1 ? 0 : level]);
+    Mat represented;
+    for (int f = 0; f < int(fixed.size()); ++f) {
+        const int level = term.membership[f];
+        if (level < 0) {
+            if (!fixed[f].isZero(0)) return false;
+            continue;
+        }
+        represented.noalias() = term.design[f] * maps[maps.size() == 1 ? 0 : level];
+        if (!same_columns(fixed[f], represented)) return false;
     }
-    return same_columns(fixed, represented);
+    return true;
 }
 
-Mat solve_map(const std::vector<Mat> &fixed, const RandomTerm &term, int level) {
-    int rows = 0;
-    for (int f = 0; f < static_cast<int>(fixed.size()); ++f)
-        if (term.membership[f] >= 0 && (level < 0 || term.membership[f] == level))
-            rows += fixed[f].rows();
+Mat solve_map(const std::vector<Mat>& fixed, const RandomTerm& term, const std::vector<int>& factors) {
     const int d = term.dimension(), q = fixed.front().cols();
-    if (rows == 0)
-        return Mat::Zero(d, q);
+    if (factors.empty()) return Mat::Zero(d, q);
+    const int n = fixed.front().rows(), rows = n * factors.size();
     Mat matrix(rows, d), target(rows, q);
     int start = 0;
-    for (int f = 0; f < static_cast<int>(fixed.size()); ++f) {
-        if (term.membership[f] < 0 || (level >= 0 && term.membership[f] != level))
-            continue;
-        int n = fixed[f].rows();
+    for (int f : factors) {
         matrix.middleRows(start, n) = term.design[f];
         target.middleRows(start, n) = fixed[f];
         start += n;
@@ -176,16 +161,24 @@ std::vector<Mat> absorption_maps(const std::vector<Mat> &fixed, const RandomTerm
             nonzero = true;
             if (term.membership[f] < 0)
                 return {};
+            // No linear combination can fill an absent response channel.
+            for (int p = 0; p < fixed[f].rows(); ++p)
+                if (term.design[f].row(p).isZero(0) && !fixed[f].row(p).isZero(0))
+                    return {};
         }
     }
     if (!nonzero)
         return {};
-    std::vector<Mat> maps{solve_map(fixed, term, -1)};
-    if (certify(fixed, term, maps))
-        return maps;
+    std::vector<int> factors;
+    for (int f = 0; f < int(fixed.size()); ++f)
+        if (term.membership[f] >= 0) factors.push_back(f);
+    std::vector<Mat> maps;
+    maps.push_back(solve_map(fixed, term, factors));
+    if (certify(fixed, term, maps)) return maps;
+    std::vector<std::vector<int>> levels(term.levels());
+    for (int f : factors) levels[term.membership[f]].push_back(f);
     maps.clear();
-    for (int g = 0; g < term.levels(); ++g)
-        maps.push_back(solve_map(fixed, term, g));
+    for (const auto& group : levels) maps.push_back(solve_map(fixed, term, group));
     return certify(fixed, term, maps) ? maps : std::vector<Mat>{};
 }
 
@@ -261,8 +254,49 @@ void Model::prepare_draws(bool prior) {
         throw std::invalid_argument("parameter links must match predictor channels");
     if (linear_offset.size() && (linear_offset.rows() != F || linear_offset.cols() != P))
         throw std::invalid_argument("linear offsets must match factors and channels");
-    if ((design_data.rows != 0 || !design_data.columns.empty()) && design_data.rows != F)
+    if ((design_data.rows != 0 || !design_data.columns.empty()) && design_data.rows != row_count())
         throw std::invalid_argument("design data must have one row per factor");
+}
+
+// The first column is the known offset. Priors and contrasts use this same layout.
+void Model::fixed_design(int row, Mat& out) const {
+    out.setZero(response_count(), fixed_dimension + 1);
+    if (reporting.empty()) {
+        if (linear_offset.size()) out.col(0) = linear_offset.row(row).transpose();
+        for (const auto& block : fixed)
+            out.middleCols(1 + block.offset, block.dimension()) = block.design[row];
+        return;
+    }
+    const int i = reporting.row(row);
+    for (int b = 0; b < 2; ++b)
+        for (const auto& x : reporting.blocks[b])
+            out(x.parameter, b + x.coefficient) = reporting.value(x, i);
+}
+
+void Model::prepare_factors() {
+    const int F = factor_count(), P = response_count();
+    for (const auto &factor : factors) {
+        if (factor.evaluator < 0 || factor.data_index < 0 || factor.observations < 0)
+            throw std::invalid_argument("invalid likelihood factor");
+        std::set<int> columns;
+        for (int column : factor.columns)
+            if (column < 0 || column >= P || !columns.insert(column).second)
+                throw std::invalid_argument("factor columns must select distinct predictor channels");
+    }
+    for (auto& block : fixed) {
+        block.affected.clear();
+        for (int f = 0; f < F; ++f)
+            if (!block.design[f].isZero(0.0))
+                block.affected.push_back(f);
+    }
+    for (auto& term : terms) {
+        term.affected.clear();
+        for (int f = 0; f < F; ++f) {
+            if (term.design[f].isZero(0)) continue;
+            if (term.membership[f] < 0) throw std::invalid_argument("invalid incidence in " + term.name);
+            term.affected.push_back(f);
+        }
+    }
 }
 
 void Model::compile() {
@@ -284,24 +318,13 @@ void Model::compile() {
         if (!design_data.columns.count(name))
             throw std::invalid_argument("grouping variable is absent from design data: " + name);
     std::vector<std::string> factor_names, block_names;
-    for (const auto &factor : factors) {
-        factor_names.push_back(factor.name);
-        if (factor.evaluator < 0 || factor.data_index < 0 || factor.observations < 1)
-            throw std::invalid_argument("invalid likelihood factor");
-        std::set<int> columns;
-        for (int column : factor.columns)
-            if (column < 0 || column >= P || !columns.insert(column).second)
-                throw std::invalid_argument("factor columns must select distinct predictor channels");
-    }
+    for (const auto& factor : factors) factor_names.push_back(factor.name);
     names(factor_names, "factor names");
     prepare_draws(true);
-    for (auto &block : fixed) {
+    prepare_factors();
+    for (const auto& block : fixed) {
         block_names.push_back(block.name);
         names(block.coefficient_names, "fixed coefficients");
-        block.affected.clear();
-        for (int f = 0; f < F; ++f)
-            if (!block.design[f].isZero(0.0))
-                block.affected.push_back(f);
     }
     std::vector<int> measured_term(fixed.size(), -1);
     for (int t = 0; t < int(terms.size()); ++t) {
@@ -322,18 +345,11 @@ void Model::compile() {
                 throw std::invalid_argument("invalid observed block in " + term.name);
             measured_term[b] = t;
         }
-        term.affected.clear();
         term.level_factors.assign(G, {});
-        for (int f = 0; f < F; ++f) {
-            const int g = term.membership[f];
-            if (!term.design[f].rightCols(term.observed.cols()).isZero(0))
+        for (int f : term.affected) {
+            if (term.observed.size() && !term.design[f].rightCols(term.observed.cols()).isZero(0))
                 throw std::invalid_argument("observed coordinates must have zero predictor weights");
-            if (g < 0 && !term.design[f].isZero(0.0))
-                throw std::invalid_argument("invalid incidence in " + term.name);
-            if (g >= 0 && !term.design[f].isZero(0.0)) {
-                term.affected.push_back(f);
-                term.level_factors[g].push_back(f);
-            }
+            term.level_factors[term.membership[f]].push_back(f);
         }
         compile_local_blocks(term);
     }
@@ -408,15 +424,13 @@ void Model::compile() {
             !shift.negative_direction.tail(b.observed.cols()).isZero(0) ||
             shift.positive_direction.isZero(0.0) || shift.negative_direction.isZero(0.0))
             throw std::invalid_argument("invalid invariant-shift directions");
-        std::vector<Mat> left, right;
+        Mat left(P, 1), right(P, 1);
         for (int f = 0; f < F; ++f) {
-            left.push_back(a.membership[f] < 0 ? Vec::Zero(P).eval()
-                                               : (a.design[f] * shift.positive_direction).eval());
-            right.push_back(b.membership[f] < 0 ? Vec::Zero(P).eval()
-                                                : (b.design[f] * shift.negative_direction).eval());
+            left.noalias() = a.design[f] * shift.positive_direction;
+            right.noalias() = b.design[f] * shift.negative_direction;
+            if (!same_columns(left, right))
+                throw std::invalid_argument("invariant shift fails predictor identity");
         }
-        if (!same_columns(left, right))
-            throw std::invalid_argument("invariant shift fails predictor identity");
         shift_names.push_back(shift.name);
     }
     names(shift_names, "invariant shifts");
@@ -437,7 +451,7 @@ const Mat& FactorDesigns::inputs(int f, const Eigen::Ref<const Mat>& draws, Scra
     if (model.linear_offset.size()) rows.rowwise() += model.linear_offset.row(f);
     for (const auto& d : designs[f])
         rows.noalias() += draws.middleCols(d.offset, d.matrix->cols()) * d.matrix->transpose();
-    return model.factors[f].inputs(rows, scratch.selected);
+    return model.inputs(f, rows, scratch.selected);
 }
 
 std::vector<Mat> Model::predictors(const Mat &fixed_values, const Mat &effects) const {

@@ -4,7 +4,7 @@
 \alias{design_matrix}
 \title{Specify a mixed model}
 \description{
-Use \code{byom_model()} to write one formula for each model parameter.
+Use \code{byom_model()} to describe how model parameters vary across observations.
 For example, \code{drift ~ condition + (1 + condition | participant)}
 lets both the baseline drift rate and the effect of condition vary
 across participants.
@@ -18,18 +18,19 @@ byom_model(formulas, data, likelihood = NULL, fixed_prior_mean = 0,
   fixed_prior_scale = 10, huang_wand_df = 2, huang_wand_scale = 1,
   observation_count = 1L, target_id = "", contrasts = list(),
   links = character(), offset = 0, multiplier = 1, covariance = NULL,
-  observed = NULL, simulator = NULL)
+  observed = NULL, simulator = NULL, post_transform = NULL, covariance_blocks = NULL)
 byom_graph(response_names, factors, fixed = list(), random = list(),
   likelihoods = list(), target_id = "", associations = list(), shifts = list(),
   data = NULL, grouping = character(), links = character(),
   offset = 0, multiplier = 1, covariance = NULL, observed = NULL,
-  simulator = NULL, formulas = NULL)
+  simulator = NULL, formulas = NULL, post_transform = NULL)
 design_matrix(formula, data, contrasts = list())
 }
 \arguments{
 \item{formulas, formula}{Supply a formula or string to
 \code{design_matrix()}. For \code{byom_model()}, supply one formula
-or a list of formulas, one per model parameter. For \code{byom_graph()},
+or a list of formulas, or use \code{\link{mixed}} to specify a regression for each grouping factor. Use \code{cbind()} to share coefficients and
+\code{\link{derive}} to calculate parameters from others. For \code{byom_graph()},
 optionally describe the fixed effects of each parameter, for example
 \code{list(drift ~ condition, threshold ~ 1)}. Specify random effects
 in \code{random} and grouping columns in \code{grouping}.}
@@ -45,6 +46,10 @@ population variance/covariance/correlation.}
 or a named subset.}
 \item{offset, multiplier}{Constants in
 \code{offset + multiplier * link(value)}. Specify them as for \code{links}.}
+\item{post_transform}{Optional named square matrix of weights. Each row
+defines a natural-scale parameter as a sum of the linked parameters in
+the columns. Use the same parameter names on both axes. Omitted parameters
+keep their linked values.}
 \item{likelihood, likelihoods}{A compiled likelihood for \code{byom_model()}
 or a list of likelihoods for \code{byom_graph()}. For prior draws you
 can omit the likelihood. For fitting, supply one for every factor.}
@@ -58,6 +63,8 @@ a name, positive and negative term indices and direction vectors.
 Use one-based indices.}
 \item{fixed_prior_mean, fixed_prior_scale}{Mean and standard deviation of
 the independent Gaussian priors for fixed effects in the formula model.}
+\item{covariance_blocks}{Optional partition of the coefficients in each
+\code{\link{mixed}} section into independent covariance matrices.}
 \item{covariance}{Prior for variation across levels. Use
 \code{\link{huang_wand}()} (default), \code{\link{lkj}()} or
 \code{\link{covariance_model}()}. Supply a named list to set different
@@ -75,7 +82,8 @@ default Huang--Wand prior. Omit both arguments when you supply
 \code{covariance}.}
 \item{observation_count}{Number of elementary observations represented by each factor.}
 \item{target_id}{A unique name for this model, data and priors. Set it to save checkpoints.}
-\item{contrasts}{Named list of factor contrast matrices. For \code{design_matrix},
+\item{contrasts}{Named list of contrast matrices or functions for factors
+and named parameter comparisons. For \code{design_matrix},
 contrast functions or their names are also accepted, as in \code{stats::model.matrix}.}
 \item{response_names}{Names of the linear predictors supplied to the likelihood,
 one per model parameter.}
@@ -109,8 +117,8 @@ see multiple items and items appear for multiple participants.
 
 Use \code{\link{coefficient_model}} when the likelihood takes the
 combined coefficients of one participant and uses them across trials.
-Use \code{byom_graph()} to supply design matrices directly, for example
-to estimate a covariance between random effects for two model parameters.
+Use \code{\link{mixed}} to estimate correlations across parameters or
+\code{byom_graph()} to supply design matrices directly.
 
 With explicit matrices, \code{formulas} tells \code{\link{prior_template}}
 which comparisons to offer for each parameter. BYOM keeps the predictors
@@ -129,13 +137,18 @@ Use \code{0} or \code{-1} to omit it.}
 \item{\code{A + B}}{Include both predictors.}
 \item{\code{A:B}}{Include their interaction.}
 \item{\code{A * B}}{Include both predictors and their interaction.}
+\item{\code{cbind(pos, neg) ~ contrast(valence) + x}}{Give two parameters
+different intercepts and a common slope. See \code{\link{design_matrices}}
+for examples with two or more parameters.}
 \item{\code{(1 + x | participant)}}{Estimate the correlation between
 the participant intercept and slope. With \code{(1 + x || participant)}
 the two deviations are independent.}
 \item{\code{(1 | site/participant)}}{Nest participants within sites.}
 }
 For \code{byom_model()}, create transformed predictors as columns in
-\code{data}. Each parameter formula defines its own random-effects terms.
+\code{data}. Separate bar terms are independent. Give terms a
+shared name, as in \code{(1 | p | participant)}, to estimate their correlations
+across parameters. See \code{\link{mixed}}.
 BYOM keeps the predictor and grouping columns so that \code{\link{draws}}
 can average over observed conditions.
 
@@ -143,7 +156,14 @@ Use \code{design_matrix()} to inspect the columns and contrasts of a
 fixed-effects formula or to create a matrix for \code{\link{coefficient_model}}.
 It uses R's \code{stats::model.frame} and \code{stats::model.matrix} and
 accepts transformations in the formula. Supply complete, finite predictor
-values. A name on the left identifies the model parameter.
+values. With \code{cbind()} on the left, \code{design_matrix()} stacks
+the rows for each parameter in the order given. \code{design_matrices()}
+returns the same rows in separate matrices.
+
+In \code{byom_model()}, the likelihood and simulator receive one column
+per parameter in formula order, including inputs to \code{derive()}.
+The columns contain linear predictors except for definitions declared on
+the natural scale. The number of likelihood factors stays the same.
 
 Both \code{design_matrix()} and \code{byom_model()} order text labels by
 first appearance. To choose a different order, supply a
@@ -157,6 +177,14 @@ The prior describes the coefficients on the linear scale. The likelihood
 can transform the linear predictor, for example by exponentiating a log
 rate. Specify the same transformation in \code{links} so that
 \code{\link{draws}} reports the rate on its natural scale.
+
+For example, suppose \code{lower} is a threshold and the predictor for
+\code{upper} is the log distance to the next threshold. Use
+\code{links = c(upper = "exp")} and
+\code{post_transform = rbind(lower = c(lower = 1, upper = 0), upper = c(lower = 1, upper = 1))}.
+The reported upper threshold is the lower threshold plus the distance.
+Native providers receive the original predictors and can use
+\code{byom::post_transform_operation} in their mapping plans.
 }
 \value{
 \code{byom_model()} and \code{byom_graph()} return a \code{byom_model}

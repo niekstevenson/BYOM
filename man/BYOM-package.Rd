@@ -11,7 +11,9 @@ that let you ask both questions about the same parameter.
 
 Use \code{\link{byom_model}} to describe your design. A formula for each
 model parameter specifies its predictors and which effects vary across
-participants, items or other grouping factors. Use \code{\link{sample_prior}}
+participants, items or other grouping factors. Use \code{\link{mixed}}
+to specify a different regression for each grouping factor.
+Use \code{\link{sample_prior}}
 to see what your priors imply. To fit the model, supply a likelihood and
 call \code{\link{sample_mcmc}}. Use \code{\link{draws}} to explore the
 results on the coefficient, linear or natural scale. With a simulator,

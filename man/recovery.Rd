@@ -2,6 +2,7 @@
 \encoding{UTF-8}
 \alias{recovery}
 \alias{sbc}
+\alias{read_replication}
 \alias{summary.byom_recovery}
 \alias{print.byom_recovery}
 \alias{plot.byom_recovery}
@@ -18,11 +19,15 @@ simulate and refit a new dataset in each replication.
 \usage{
 recovery(model, truth = NULL, simulations = NULL, iterations = 1000L,
   selection = "fixed", scale = NULL, formula = NULL, parameters = NULL,
-  level = .95, cores = 1L, seed = 20261018, ...)
+  level = .95, cores = 1L, seed = 20261018,
+  samples_folder = NULL, save_fits = TRUE, ...)
 
 sbc(model, simulations, iterations = 1000L, selection = "fixed",
   scale = NULL, formula = NULL, parameters = NULL,
-  level = .95, cores = 1L, seed = 20261018, ...)
+  level = .95, cores = 1L, seed = 20261018,
+  samples_folder = NULL, save_fits = TRUE, ...)
+
+read_replication(model, samples_folder, simulation)
 
 \method{summary}{byom_recovery}(object, ...)
 \method{print}{byom_recovery}(x, ...)
@@ -33,7 +38,10 @@ sbc(model, simulations, iterations = 1000L, selection = "fixed",
 \arguments{
 \item{model}{A BYOM model with a \code{\link[=predict.byom_fit]{simulator}}
 and a \code{rebuild} function in each \code{\link{native_likelihood}}.
-BYOM reuses the design and priors and replaces the observations.}
+BYOM reuses the design and priors and replaces the observations.
+For learning models, keep any unscored responses that drive later learning
+fixed during simulation. See the \code{refit} option for
+\code{\link[=predict.byom_fit]{simulator factories}}.}
 \item{truth}{Generating values for recovery. The default draws from the
 prior. Supply a vector of fixed coefficients, a list of generating values
 (see below), draws from \code{\link{sample_prior}}, or a fit from
@@ -57,6 +65,12 @@ confidence level for the calibration plot.}
 and shares the available threads across them.}
 \item{seed}{Seed for generating values, simulating observations, fitting
 and computing ranks.}
+\item{samples_folder}{Directory for one study. Use the same path to resume
+or extend it. The default, \code{NULL}, keeps results in memory only.}
+\item{save_fits}{With a folder, save the generating draw, simulated data
+and posterior draws for each replication by default. Set to \code{FALSE}
+to save only the estimates, diagnostics, seeds and sampling costs.}
+\item{simulation}{Number of the completed replication to open, starting at 1.}
 \item{x, object}{A result from \code{recovery()} or \code{sbc()}.}
 \item{type}{\code{"recovery"} plots posterior means and intervals against
 generating values, or by replication for a constant truth. For SBC,
@@ -85,8 +99,25 @@ model. For example, fixing the covariance and leaving out \code{random}
 generates new participants in each replication.
 
 With supplied draws, each dataset uses a single joint draw, keeping all
-coefficients and random effects together. BYOM samples without replacement
-unless more simulations are requested than there are draws.
+coefficients and random effects together. BYOM takes supplied prior draws
+in order and posterior draws in random order without replacement. Once
+all supplied draws have been used, BYOM samples with replacement.
+}
+\section{Resuming a study}{
+Choose a new or empty folder for each study. BYOM saves each successful
+replication as it finishes. Repeat the call to retry missing, failed or
+interrupted fits. Completed fits count toward \code{simulations}, including
+those that reached the draw limit. For example, increasing the total from
+20 to 100 adds 80 fits if the first 20 finished.
+
+You can change \code{cores} and \code{progress}. Keep the model, generating
+values, seed, sampling settings, reported quantities and \code{save_fits}
+the same. For custom models, use the model's \code{target_id} to identify
+settings held inside the likelihood or simulator, such as a known noise SD.
+
+To inspect a replication in a new R session, recreate the original model
+and call \code{read_replication()}. BYOM uses the saved observations to
+rebuild the likelihood. Resuming a study reads only its summaries.
 }
 \section{Reading a calibration plot}{
 If posterior draws are independent and calibrated, the generating value's
@@ -125,6 +156,12 @@ absolute gap between the empirical and uniform cumulative distributions
 draw limit remain in the summaries. Failed replications are listed in
 \code{runs} and excluded from summaries. Individual fits are released
 after summarizing each batch.
+
+\code{read_replication()} returns \code{run} and \code{estimates} for
+one replication. With \code{save_fits = TRUE} it also returns \code{truth}
+(one generating draw), \code{data} (the simulator output) and \code{fit}
+(a BYOM posterior fit). Use \code{\link{draws}} on either \code{truth}
+or \code{fit}.
 }
 \references{
 S\enc{ä}{a}ilynoja, B\enc{ü}{u}rkner and Vehtari (2022).
@@ -151,11 +188,15 @@ check <- recovery(model, truth = list(fixed = c(.1, .4), covariance = matrix(.09
 summary(check)
 plot(check)
 
-cal <- sbc(model, simulations = 100, selection = c("fixed", "variance"), cores = 2)
+folder <- "score-sbc"
+cal <- sbc(model, simulations = 20, samples_folder = folder, cores = 2)
+# Continue to 100 replications, keeping the first 20.
+cal <- sbc(model, simulations = 100, samples_folder = folder, cores = 2)
 plot(cal)
 plot(cal, type = "histogram")
-# Reproduce the first simulated dataset.
-p <- sample_prior(model, 1, seed = cal$runs$truth_seed[1])
-predict(p, seed = cal$runs$simulation_seed[1])
+
+one <- read_replication(model, folder, 1)
+one$estimates
+plot_chains(one$fit)
 }
 }

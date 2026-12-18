@@ -1,16 +1,18 @@
 # One joint generating draw, one new dataset and a fresh fit per replication.
 recovery <- function(model, truth = NULL, simulations = NULL, iterations = 1000L,
                      selection = "fixed", scale = NULL, formula = NULL, parameters = NULL,
-                     level = .95, cores = 1L, seed = 20261018, ...) {
+                     level = .95, cores = 1L, seed = 20261018,
+                     samples_folder = NULL, save_fits = TRUE, ...) {
   .replications(model, truth, simulations, iterations, selection, scale, formula,
-                parameters, level, cores, seed, FALSE, list(...))
+                parameters, level, cores, seed, FALSE, list(...), samples_folder, save_fits)
 }
 
 sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
                 scale = NULL, formula = NULL, parameters = NULL,
-                level = .95, cores = 1L, seed = 20261018, ...) {
+                level = .95, cores = 1L, seed = 20261018,
+                samples_folder = NULL, save_fits = TRUE, ...) {
   .replications(model, NULL, simulations, iterations, selection, scale, formula,
-                parameters, level, cores, seed, TRUE, list(...))
+                parameters, level, cores, seed, TRUE, list(...), samples_folder, save_fits)
 }
 
 # Explicit values are on the coefficient scale. Generate any unspecified
@@ -61,8 +63,7 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
       chains <- dim(x)[1L]
       x[(index - 1L) %% chains + 1L, (index - 1L) %/% chains + 1L, , drop = FALSE]
     })
-    return(structure(list(model = model$graph, reporting_graph = model$reporting_graph,
-                          mapping = model$mapping, draws = draws), class = "byom_prior"))
+    return(.prior_draws(model, draws))
   }
   p <- sample_prior(model, 1L, seed, effects = is.null(truth$covariance) || !is.null(truth$random))
   if (!is.null(truth$fixed)) p$draws$fixed[] <- truth$fixed
@@ -78,12 +79,11 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
 
 # Each provider sees its own factors in design order. Two factors sharing an
 # original data index still generate different responses in the new experiment.
-.replication_design <- function(model) {
+.replication_design <- function(model, mapped = FALSE) {
   providers <- model$likelihoods
-  simulator <- .simulators(model$simulator, names(providers))
-  if (!length(providers) || length(simulator) != length(providers) ||
-      !all(vapply(providers, function(x) is.function(x$rebuild), TRUE)))
-    stop("Each likelihood needs a simulator and a rebuild function in native_likelihood()")
+  if (!length(providers) || !all(vapply(providers, function(x) is.function(x$rebuild), TRUE)))
+    stop("Each likelihood needs a rebuild function in native_likelihood()")
+  refresh <- mapped && length(model$reports) == length(providers)
   factors <- model$graph$factors
   evaluator <- vapply(factors, `[[`, 0L, "evaluator")
   original <- vapply(factors, `[[`, 0L, "data_index")
@@ -100,20 +100,31 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
   offsets <- c(0, cumsum(vapply(terms, function(t) length(t$coefficient_names) * length(t$level_names), 0L)))
   measured <- which(vapply(terms, function(t) !is.null(t$observed), TRUE))
 
-  function(draw, seed, cores) {
-    data <- predict(draw, simulator = simulator, seed = seed, cores = cores)
-    f <- as.integer(data$.factor)
-    data$postn <- NULL
-    data$.data_index <- original[f]
-    data$.factor <- local[f]
-    if (length(providers) > 1L) rows <- split(seq_along(f), evaluator[f])
+  function(draw, data) {
+    if (is.data.frame(data)) data <- list(data)
     out <- model
     for (i in seq_along(providers)) {
-      part <- if (length(providers) == 1L) data else data[rows[[i]], , drop = FALSE]
-      provider <- providers[[i]]$rebuild(part)
+      part <- data[[i]]
+      f <- as.integer(part$.factor)
+      part$postn <- NULL
+      part$.data_index <- original[f]
+      part$.factor <- local[f]
+      rebuild <- providers[[i]]$rebuild
+      remap <- refresh && "mapped" %in% names(formals(rebuild))
+      provider <- if (remap) rebuild(part, mapped = TRUE) else rebuild(part)
       .check_provider(provider)
+      if (remap && !is.null(provider$mapping)) out$reports[[i]]$mapping <- provider$mapping
       if (identical(provider$pointer, providers[[i]]$pointer))
         stop("rebuild must create a fresh likelihood for the simulated data")
+      # Simulated responses may collapse into different numbers of unique rows.
+      obs <- provider$observations
+      if (!is.null(obs)) {
+        counts <- vapply(split(obs$.observation, obs$.factor), max, 0)
+        for (j in groups[[i]]) {
+          if (!factors[[j]]$observation_count) next
+          out$graph$factors[[j]]$observation_count <- as.integer(counts[as.character(local[j])])
+        }
+      }
       out$likelihoods[[i]] <- provider
     }
     # A jointly modelled measurement equals its population mean plus the
@@ -126,7 +137,6 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
       effects <- matrix(draw$draws$effects[1, 1, (offsets[j] + 1):offsets[j + 1L]], k)
       values <- t(effects[k - r + seq_len(r), , drop = FALSE] + mu)
       out$graph$random[[j]]$observed <- values
-      if (!is.null(out$reporting_graph)) out$reporting_graph$random[[j]]$observed <- values
     }
     out
   }
@@ -194,28 +204,27 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
 }
 
 .replications <- function(model, truth, simulations, iterations, selection, scale, formula,
-                          parameters, level, cores, seed, sbc, settings) {
+                          parameters, level, cores, seed, sbc, settings, samples_folder, save_fits) {
   if (!inherits(model, "byom_model")) stop("Supply a BYOM model")
-  rebuild <- .replication_design(model)
   scale <- .reporting_scale(scale, formula)
-  selection <- match.arg(selection, eval(formals(draws)$selection), several.ok = TRUE)
+  selection <- match.arg(selection, eval(formals(draws.default)$selection), several.ok = TRUE)
   if (anyDuplicated(selection) || (length(selection) > 1L && !is.null(parameters)))
     stop("Use one selection with parameters, or distinct selections without parameters")
   if (length(level) != 1L || !is.finite(level) || level <= 0 || level >= 1)
     stop("level must be between zero and one")
   allowed <- setdiff(names(formals(sample_mcmc)), c("checkpoint", "checkpoint_every", "resume",
-    "store_predictors", "model"))
+    "store_predictors", "model", "seed", "cores", "iterations"))
   if (length(settings) && (is.null(names(settings)) || any(!names(settings) %in% allowed)))
     stop("Supply named sampling options for independent refits")
   settings$iterations <- .replicate_count(iterations, "iterations")
   if (iterations < 6L) stop("Diagnostics need at least six draws per chain")
-  if (!"max_iterations" %in% names(settings)) settings$max_iterations <- iterations
+  if (!"max_iterations" %in% names(settings)) settings$max_iterations <- settings$iterations
   settings$cores <- .replicate_count(cores, "cores")
   settings$study <- TRUE
   extract <- .study_quantities(selection, scale, formula, parameters)
   source <- inherits(truth, c("byom_prior", "byom_fit"))
   if (source) {
-    if (!identical(truth$model, model$graph) || !identical(truth$reporting_graph, model$reporting_graph))
+    if (!identical(truth$model, model$graph) || !identical(truth$reports, model$reports))
       stop("Use generating draws from this model")
     if (length(model$graph$random) && !length(truth$draws$effects))
       stop("Generating draws must include random effects")
@@ -227,40 +236,72 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
   if (is.null(simulations)) simulations <- 1L
   n <- .replicate_count(simulations, "simulations")
   set.seed(seed)
-  indices <- if (!source) rep(NA_integer_, n) else if (n == size) seq_len(n) else
-    sample.int(size, n, replace = n > size)
+  # The draw order and the replication seeds must each have a stable prefix.
   seeds <- matrix(sample.int(.Machine$integer.max, 4L * n), ncol = 4L, byrow = TRUE)
+  indices <- rep(NA_integer_, n)
+  if (source) {
+    set.seed(seeds[1L, 1L])
+    indices <- if (inherits(truth, "byom_fit")) sample.int(size, min(n, size)) else seq_len(min(n, size))
+    if (n > size) indices <- c(indices, sample.int(size, n - size, replace = TRUE))
+  }
   runs <- data.frame(simulation = seq_len(n), draw = indices, truth_seed = seeds[, 1L],
     simulation_seed = seeds[, 2L], fit_seed = seeds[, 3L], rank_seed = seeds[, 4L],
     iterations = NA_integer_, stopping = NA_character_, max_rhat = NA_real_,
     min_bulk_ess = NA_real_, seconds = NA_real_, error = NA_character_)
   for (field in .cost_fields) runs[[field]] <- 0
   estimates <- vector("list", n)
+  pending <- seq_len(n)
+  if (!is.null(samples_folder)) {
+    files <- .study_files(samples_folder, n, model, truth, sbc, seed, settings,
+                          selection, scale, formula, parameters, level, save_fits)
+    done <- file.exists(files$summary)
+    if (save_fits) done <- done & file.exists(files$fit)
+    if (any(done)) {
+      saved <- lapply(files$summary[done], readRDS)
+      runs[done, ] <- do.call(rbind, lapply(saved, `[[`, "run"))
+      estimates[done] <- lapply(saved, `[[`, "estimates")
+      pending <- which(!done)
+      rm(saved)
+    }
+  }
+  if (length(pending)) {
+    rebuild <- .replication_design(model, scale != "coefficient")
+    simulator <- .simulators(model$simulator, names(model$likelihoods), refit = TRUE)
+    if (length(simulator) != length(model$likelihoods)) stop("Supply one simulator per likelihood")
+  }
   progress <- if (is.null(settings$progress)) interactive() else settings$progress
   if (progress) {
     bar <- utils::txtProgressBar(max = n, style = 3)
     on.exit(close(bar))
   }
   width <- min(cores, 2L)
-  for (start in seq.int(1L, n, by = width)) {
-    if (progress) utils::setTxtProgressBar(bar, start - 1L)
-    batch <- start:min(start + width - 1L, n)
+  completed <- n - length(pending)
+  for (batch in split(pending, ceiling(seq_along(pending) / width))) {
+    if (progress) utils::setTxtProgressBar(bar, completed)
+    completed <- completed + length(batch)
     draws <- lapply(batch, function(i) .generating_draw(model, truth, indices[i], seeds[i, 1L]))
-    targets <- lapply(draws, function(p) {
-      y <- extract(p)
-      stats::setNames(as.vector(y), colnames(y))
-    })
-    models <- lapply(seq_along(batch), function(j)
-      tryCatch(rebuild(draws[[j]], seeds[batch[j], 2L], cores), error = identity))
+    models <- lapply(seq_along(batch), function(j) tryCatch({
+      data <- predict(draws[[j]], simulator = simulator, seed = seeds[batch[j], 2L], cores = cores)
+      refit <- rebuild(draws[[j]], data)
+      if (!is.null(samples_folder) && save_fits) refit$simulated <- data
+      refit
+    }, error = identity))
     ok <- !vapply(models, inherits, TRUE, "error")
     if (any(!ok)) runs$error[batch[!ok]] <- vapply(models[!ok], conditionMessage, "")
     if (!any(ok)) next
+    successful <- which(ok)
+    targets <- lapply(successful, function(j) {
+      p <- draws[[j]]
+      p$reports <- models[[j]]$reports
+      y <- extract(p)
+      stats::setNames(as.vector(y), colnames(y))
+    })
     packed <- if (sbc) do.call(rbind, lapply(draws[ok], function(p) c(p$draws$fixed, p$draws$effects)))
     fits <- .sample_refits(models[ok], settings, seeds[batch[ok], 3L], packed)
     for (k in seq_along(fits)) {
-      j <- which(ok)[k]
+      j <- successful[k]
       i <- batch[j]
-      fit <- fits[[k]]
+      fit <- .byom_fit(fits[[k]], models[[j]], settings)
       runs[i, .cost_fields] <- fit$cost[.cost_fields]
       runs$seconds[i] <- fit$wall_seconds
       if (!is.null(fit$error)) {
@@ -269,9 +310,18 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
       }
       runs[i, c("stopping", "iterations", "max_rhat", "min_bulk_ess")] <- fit$stopping
       if (sbc) set.seed(seeds[i, 4L])
-      stats <- tryCatch(.recovery_stats(fit, targets[[j]], extract, level, sbc), error = identity)
-      if (inherits(stats, "error")) runs$error[i] <- conditionMessage(stats)
-      else estimates[[i]] <- data.frame(simulation = i, stats)
+      stats <- tryCatch(.recovery_stats(fit, targets[[k]], extract, level, sbc), error = identity)
+      if (inherits(stats, "error")) {
+        runs$error[i] <- conditionMessage(stats)
+        next
+      }
+      estimates[[i]] <- data.frame(simulation = i, stats)
+      if (!is.null(samples_folder)) {
+        if (save_fits)
+          .write_study(list(truth = draws[[j]]$draws, data = models[[j]]$simulated,
+                            fit = fits[[k]]), files$fit[i])
+        .write_study(list(run = runs[i, ], estimates = estimates[[i]]), files$summary[i])
+      }
     }
     rm(fits, fit)
   }

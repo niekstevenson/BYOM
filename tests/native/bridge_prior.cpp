@@ -1,7 +1,7 @@
 #include <byom/bridge.hpp>
 #include <byom/prior.hpp>
 #include <byom/kernels.hpp>
-#include "bridge_prior.hpp"
+#include "bridge_prior.h"
 #include <atomic>
 #include <iostream>
 

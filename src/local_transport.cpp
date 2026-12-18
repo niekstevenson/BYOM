@@ -1,8 +1,8 @@
 #include <byom/local_transport.hpp>
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
-#include "bridge_transport.hpp"
-#include "scatter.hpp"
+#include "bridge_transport.h"
+#include "scatter.h"
 #include <Eigen/SVD>
 #include <array>
 

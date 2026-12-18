@@ -19,6 +19,10 @@ struct DrawArray {
             Rcpp::stop("draw arrays must have chain, iteration and model-coordinate dimensions");
         chains = dim[0]; iterations = dim[1];
     }
+    void match(const DrawArray& other) const {
+        if (chains != other.chains || iterations != other.iterations)
+            Rcpp::stop("joint draw arrays have different chain or iteration counts");
+    }
     void read(R_xlen_t i, byom::Vec& row) const {
         const R_xlen_t stride = R_xlen_t(chains) * iterations;
         for (int j = 0; j < row.size(); ++j) row[j] = values[i + stride * j];
@@ -29,8 +33,10 @@ byom::Mat matrix(SEXP);
 byom::Vec vector(SEXP);
 byom::DataFrame data_frame(SEXP);
 Rcpp::List model_list(const byom::Model&);
+Rcpp::List coefficient_report(const byom::Model&, const Rcpp::List&);
+std::vector<byom::DerivedParameter> read_expressions(SEXP, const std::vector<std::string>&);
 void parameter_options(byom::Model&, const Rcpp::List&);
-enum class ModelUse { Sampling, Reporting, Coefficients, Prior };
+enum class ModelUse { Sampling, Evaluation, Reporting, Coefficients, Prior };
 byom::Model model_value(const Rcpp::List&, ModelUse use = ModelUse::Sampling);
 std::vector<std::string> fixed_names(const byom::Model&);
 std::vector<std::string> effect_names(const byom::Model&);

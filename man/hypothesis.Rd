@@ -60,6 +60,11 @@ Testing several equalities jointly requires their joint density.
 Choose one quantity per test. BYOM uses the design and level order,
 so you can test a difference even if each condition has its own coefficient.
 \describe{
+\item{\code{cbind(pos, neg) ~ contrast(valence)}}{Compare \code{neg - pos}
+averaged over conditions. For three or more parameters, choose the pair
+with \code{from} and \code{to}.}
+\item{\code{cbind(pos, neg) ~ contrast(valence):condition}}{Test how the
+difference between the two parameters changes across conditions.}
 \item{\code{time ~ condition}}{Second level minus first, averaged over
 the other predictors. With more than two levels, specify \code{from} and
 \code{to}. Factor levels follow their declared order. Text labels follow

@@ -1,5 +1,5 @@
-#include "directional.hpp"
-#include "scatter.hpp"
+#include "directional.h"
+#include "scatter.h"
 #include <byom/diagnostics.hpp>
 #include <numeric>
 

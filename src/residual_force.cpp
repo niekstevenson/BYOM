@@ -1,4 +1,4 @@
-#include "local_hmc.hpp"
+#include "local_hmc.h"
 #include <array>
 
 namespace byom {

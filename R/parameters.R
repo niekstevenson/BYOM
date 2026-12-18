@@ -4,7 +4,27 @@
   stop("x must be a BYOM model, posterior fit or prior draws")
 }
 
-# Draw arrays start with chain and iteration, then coefficient or row and parameter.
+# A linked input and the resulting parameter have different supports when
+# the latter combines several inputs, e.g. a threshold plus a positive gap.
+.has_post_transform <- function(graph, i) {
+  A <- graph$post_transform
+  !is.null(A) && (A[i, i] != 1 || any(A[i, -i] != 0))
+}
+
+.natural_range <- function(graph, i) {
+  limits <- function(j, weight) {
+    link <- graph$parameter_links[[j]]
+    if (link$multiplier == 0) return(rep(weight * link$offset, 2L))
+    if (link$link == 0L) return(c(-Inf, Inf))
+    upper <- if (link$link == 1L) Inf else 1
+    sort(weight * c(link$offset, link$offset + link$multiplier * upper))
+  }
+  if (is.null(graph$post_transform)) return(limits(i, 1))
+  w <- graph$post_transform[i, ]
+  rowSums(vapply(which(w != 0), function(j) limits(j, w[j]), numeric(2L)))
+}
+
+# Flatten either a shared grid or a vector of named quantities.
 .draw_labels <- function(labels, k = seq_len(prod(lengths(labels)))) {
   if (length(labels) == 1L) return(labels[[1L]][k])
   rows <- length(labels[[1L]])
@@ -14,21 +34,23 @@
 
 # Plots and hypotheses apply the design when a formula is supplied.
 .reporting_scale <- function(scale, formula) {
-  if (!is.null(scale)) return(match.arg(scale, eval(formals(draws)$scale)))
+  if (!is.null(scale)) return(match.arg(scale, eval(formals(draws.default)$scale)))
   if (is.null(formula)) "coefficient" else "linear"
 }
 
 # Every selection retains joint chain/iteration alignment.
-draws <- function(x, selection = c("combined", "fixed", "random", "mean",
-                                  "variance", "covariance", "correlation"),
-                   scale = c("natural", "linear", "coefficient"), formula = NULL,
-                   regenerate = NULL, seed = 20260812) {
-  if (inherits(x, "byom_average")) {
-    if (!missing(selection) || !missing(scale) || !missing(formula) ||
-        !missing(regenerate) || !missing(seed))
-      stop("Define draw options inside the model average's quantity functions")
-    return(.average_draws(x))
-  }
+draws <- function(x, ...) UseMethod("draws")
+
+draws.byom_average <- function(x, ...) {
+  if (...length()) stop("Define draw options inside the model average's quantity functions")
+  .average_draws(x)
+}
+
+draws.default <- function(x, selection = c("combined", "fixed", "random", "mean",
+                                           "variance", "covariance", "correlation"),
+                          scale = c("natural", "linear", "coefficient"), formula = NULL,
+                          regenerate = NULL, seed = 20260812, ...) {
+  rlang::check_dots_empty()
   if (!inherits(x, "byom_fit") && !inherits(x, "byom_prior"))
     stop("x must contain posterior or prior draws")
   selection <- match.arg(selection)
@@ -58,15 +80,53 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
       return(list(values$fixed[, , columns, drop = FALSE]))
     }
     return(cpp_draws(x$model, values, selection, scale, NULL, select = select,
-                     grouped = selection == "combined" && !is.null(x$reporting_graph)))
+                     grouped = selection == "combined" && !is.null(x$reports) &&
+                       length(x$model$grouping_variables) == 1L &&
+                       (length(x$model$factors) == length(x$model$random[[1L]]$level_names) ||
+                        length(x$model$factors[[1L]]$columns) > 0L)))
   }
-  graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
-  mapping <- if (!is.null(x$mapping))
-    x$mapping(population = !selection %in% c("combined", "fixed", "random")) else NULL
-  if (!is.null(mapping) && selection == "random")
-    stop("A custom mapping can mix fixed and random effects. Use scale = 'coefficient'.")
-  cpp_draws(graph, values, selection, scale, formula, mapping,
-            if (!is.null(mapping)) x$model, select)
+  reports <- .reports(x)
+  derived <- any(vapply(reports, function(g) length(g$derived) > 0L, TRUE))
+  if (derived && selection == "mean" && !length(x$model$random)) selection <- "fixed"
+  if (derived && !selection %in% c("fixed", "combined"))
+    stop("For nonlinear definitions use fixed or combined draws, or the coefficient scale.")
+  mapping <- lapply(reports, function(g) {
+    if (is.null(g$mapping)) return(NULL)
+    if (selection == "random")
+      stop("A custom mapping can mix fixed and random effects. Use scale = 'coefficient'.")
+    g$mapping(population = !selection %in% c("combined", "fixed"))
+  })
+  cpp_draws(reports, values, selection, scale, formula, mapping, x$model, select)
+}
+
+# Formula and numerical models report directly from their sampling design.
+.reports <- function(x) {
+  if (!is.null(x$reports)) x$reports else list(.model_graph(x))
+}
+
+.report_names <- function(reports) {
+  if (is.null(names(reports))) return(reports[[1L]]$response_names)
+  unlist(Map(function(key, g) paste(key, g$response_names, sep = "."), names(reports), reports),
+         use.names = FALSE)
+}
+
+# Resolve a parameter or a labelled condition to its design and local column.
+.report_parameter <- function(reports, label) {
+  parameters <- .report_names(reports)
+  i <- match(label, parameters)
+  if (is.na(i)) {
+    matches <- which(startsWith(label, paste0(parameters, "[")))
+    if (!length(matches)) stop("Unknown parameter ", label)
+    i <- matches[which.max(nchar(parameters[matches]))]
+  }
+  ends <- cumsum(vapply(reports, function(g) length(g$response_names), 0L))
+  h <- findInterval(i - 1L, ends) + 1L
+  list(graph = reports[[h]], column = i - c(0L, ends)[h])
+}
+
+.report_range <- function(reports, label) {
+  p <- .report_parameter(reports, label)
+  .natural_range(p$graph, p$column)
 }
 
 # Shared by mapped extraction and provider-level response simulation.
@@ -89,14 +149,18 @@ draws <- function(x, selection = c("combined", "fixed", "random", "mean",
 }
 
 # Independent draws from the declared hierarchy. No likelihood is evaluated.
-sample_prior <- function(model, iterations = 1000L, seed = 20260812, effects = TRUE) {
-  graph <- .model_graph(model)
-  if (length(iterations) != 1L || !is.finite(iterations) || iterations < 1 ||
-      iterations != floor(iterations) || iterations > .Machine$integer.max)
-    stop("iterations must be a positive integer")
-  structure(list(draws = cpp_prior(graph, iterations, seed, effects), model = graph,
-                 reporting_graph = model$reporting_graph, mapping = model$mapping,
-                 simulator = model$simulator, provider_names = names(model$likelihoods),
+sample_prior <- function(model, ...) UseMethod("sample_prior")
+
+sample_prior.default <- function(model, iterations = 1000L, seed = 20260812, effects = TRUE, ...) {
+  rlang::check_dots_empty()
+  iterations <- .replicate_count(iterations, "iterations")
+  .prior_draws(model, cpp_prior(.model_graph(model), iterations, seed, effects))
+}
+
+.prior_draws <- function(model, draws) {
+  keys <- if (inherits(model, "byom_prior")) model$provider_names else names(model$likelihoods)
+  structure(list(draws = draws, model = .model_graph(model), reports = model$reports,
+                 simulator = model$simulator, provider_names = keys,
                  cost = list(factor_rows = 0, observation_rows = 0, physical_callbacks = 0)),
             class = "byom_prior")
 }

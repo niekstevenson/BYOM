@@ -28,6 +28,16 @@ For \code{\link{coefficient_model}} and \code{\link{byom_graph}}, supply
 \code{formulas} when constructing the model to name the condition
 differences and interactions you want to use in \code{prior()}.
 
+For \code{cbind(pos, neg) ~ contrast(valence) * condition}, the template
+groups the effects under \code{valence}. The average covers both rates and
+conditions. The valence effect compares \code{neg} with \code{pos}. If
+the two links differ, specify coefficient priors. Set priors on the inputs
+to \code{\link{derive}}.
+
+For parameters combined by \code{post_transform}, the template asks
+for the underlying coefficients. For example, when the second threshold
+is the first plus an exponential gap, its intercept controls the log gap.
+
 Suppose an experiment compares control and treatment. With a time parameter
 in seconds, \code{average = c(mean = .30, sd = .05)} puts the prior average
 at 300 ms with an uncertainty of 50 ms. The entry
@@ -106,8 +116,8 @@ quantiles. Nonlinear contrast quantiles, logit moments and large designs
 use deterministic Sobol points for numerical calibration. Inspect the
 implied distribution with \code{\link{sample_prior}}.
 
-Use the model's coefficient prior directly for shared coefficients,
-custom mappings beyond the declared links, or a specific joint covariance.
+Use the model's coefficient prior directly for a specific joint covariance
+or a custom mapping beyond the declared links.
 }
 \value{
 \code{prior_template()} returns a named list and prints an editable R call.

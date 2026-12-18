@@ -1,5 +1,5 @@
 #include "byom/kernels.hpp"
-#include "scatter.hpp"
+#include "scatter.h"
 #include <array>
 
 namespace byom {

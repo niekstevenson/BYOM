@@ -23,24 +23,31 @@ assess <- function(x, ...) UseMethod("assess")
 
 .assessment_observations <- function(x) {
   graph <- x$model
-  provider_rows <- lapply(x$likelihoods, function(p) {
-    if (is.null(p$observations)) NULL else split(seq_len(nrow(p$observations)), p$observations$.factor)
-  })
-  parts <- lapply(seq_along(graph$factors), function(f) {
-    factor <- graph$factors[[f]]
-    data <- x$likelihoods[[factor$evaluator]]$observations
+  factors <- graph$factors
+  provider <- vapply(factors, `[[`, 0L, "evaluator")
+  active <- which(vapply(factors, function(f) f$observation_count > 0L, TRUE))
+  # Preserve the provider's trial order, even when a sequence spans factors.
+  parts <- lapply(split(active, provider[active]), function(ids) {
+    data <- x$likelihoods[[provider[ids[1L]]]]$observations
     if (is.null(data)) {
-      data <- data.frame(.factor = factor$data_index, .observation = 1L)
-      data$.opaque <- factor$observation_count > 1L
+      data <- data.frame(.factor = ids, .observation = 1L,
+                         .opaque = vapply(factors[ids], function(f) f$observation_count > 1L, TRUE))
     } else {
-      data <- data[provider_rows[[factor$evaluator]][[as.character(factor$data_index)]], , drop = FALSE]
-      if (!nrow(data)) stop("Likelihood observation metadata omit factor ", factor$name)
+      keys <- vapply(factors[ids], `[[`, 0L, "data_index")
+      if (!all(keys %in% data$.factor)) stop("Likelihood observation metadata omit active factors")
+      if (anyDuplicated(keys)) {
+        rows <- split(seq_len(nrow(data)), data$.factor)[as.character(keys)]
+        data <- data[unlist(rows, use.names = FALSE), , drop = FALSE]
+        data$.factor <- rep.int(ids, lengths(rows))
+      } else {
+        data$.factor <- ids[match(data$.factor, keys)]
+        data <- data[!is.na(data$.factor), , drop = FALSE]
+      }
       data$.opaque <- FALSE
     }
-    data$.factor <- f
     labels <- graph$design_data
     if (nrow(labels)) for (name in setdiff(names(labels), names(data)))
-      data[[name]] <- labels[[name]][f]
+      data[[name]] <- labels[[name]][data$.factor]
     data
   })
   columns <- unique(unlist(lapply(parts, names)))
@@ -48,15 +55,15 @@ assess <- function(x, ...) UseMethod("assess")
     for (name in setdiff(columns, names(d))) d[[name]] <- NA
     d[columns]
   })
-  data <- do.call(rbind, parts)
+  data <- if (length(parts) == 1L) parts[[1L]] else do.call(rbind, parts)
   rownames(data) <- NULL
   if (!".id" %in% names(data)) data$.id <- seq_len(nrow(data))
   if (anyDuplicated(data$.id)) stop("Observation identities must be unique across likelihood factors")
   attr(data, "factor_counts") <- tabulate(data$.factor, length(graph$factors))
   attr(data, "level_counts") <- lapply(graph$random, function(t)
     tabulate(t$membership[data$.factor], length(t$level_names)))
-  attr(data, "ordered_factors") <- which(vapply(graph$factors, function(f)
-    isTRUE(attr(x$likelihoods[[f$evaluator]]$observations, "ordered")), logical(1)))
+  ordered <- vapply(x$likelihoods, function(p) isTRUE(attr(p$observations, "ordered")), TRUE)
+  attr(data, "ordered_factors") <- which(ordered[provider])
   data
 }
 
@@ -185,20 +192,9 @@ assess <- function(x, ...) UseMethod("assess")
 .assessment_refit_model <- function(x, data, training) {
   plan <- .assessment_plan(x, data, training, integrate = FALSE)
   pointer <- cpp_assessment_mask(x$model, lapply(x$likelihoods, `[[`, "pointer"), plan)
-  graph <- x$model
-  active <- sort(unique(data$.factor[training]))
+  active <- vapply(plan$parts, function(p) as.integer(p$factor), 0L)
   if (!length(active)) stop("A holdout split must leave training observations")
-  for (f in seq_along(graph$factors)) {
-    graph$factors[[f]]$evaluator <- 1L
-    graph$factors[[f]]$data_index <- f
-  }
-  graph$factors <- graph$factors[active]
-  graph$fixed <- lapply(graph$fixed, function(b) { b$design <- b$design[active]; b })
-  graph$random <- lapply(graph$random, function(t) {
-    t$design <- t$design[active]; t$membership <- t$membership[active]; t
-  })
-  if (nrow(graph$design_data)) graph$design_data <- graph$design_data[active, , drop = FALSE]
-  if (nrow(graph$linear_offset)) graph$linear_offset <- graph$linear_offset[active, , drop = FALSE]
+  graph <- .factor_graph(x$model, active, active)
   structure(list(graph = graph, likelihoods = list(native_likelihood(pointer))), class = "byom_model")
 }
 
@@ -215,22 +211,13 @@ assess <- function(x, ...) UseMethod("assess")
 
 .assessment_refits <- function(x, data, training, settings, seeds) {
   models <- lapply(training, function(rows) .assessment_refit_model(x, data, rows))
-  .sample_refits(models, settings, seeds)
+  fitted <- .sample_refits(models, settings, seeds)
+  lapply(seq_along(fitted), function(i) .byom_fit(fitted[[i]], models[[i]], settings))
 }
 
 .sample_refits <- function(models, settings, seeds, truth = NULL) {
-  fitted <- cpp_sample_refits(lapply(models, `[[`, "graph"),
+  cpp_sample_refits(lapply(models, `[[`, "graph"),
     lapply(models, function(m) lapply(m$likelihoods, `[[`, "pointer")), settings, seeds, truth)
-  lapply(seq_along(fitted), function(i) {
-    fit <- fitted[[i]]
-    fit$model <- models[[i]]$graph
-    fit$reporting_graph <- models[[i]]$reporting_graph
-    fit$mapping <- models[[i]]$mapping
-    fit$likelihoods <- models[[i]]$likelihoods
-    fit$sampling <- settings
-    class(fit) <- "byom_fit"
-    fit
-  })
 }
 
 .assessment_refit_diagnostics <- function(x) {
@@ -250,7 +237,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     model = NULL, bridge = NULL, repetitions = 1L, ...) {
   method <- match.arg(method, .assessment_methods, several.ok = TRUE)
   score <- match.arg(score)
-  if (length(list(...))) stop("Unused assessment arguments")
+  rlang::check_dots_empty()
   evidence <- "evidence" %in% method
   if (is.null(holdout)) holdout <- if (evidence) "all" else "observation"
   if (evidence) {
@@ -322,7 +309,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     score_index <- seq_along(groups)
     if (!length(target$variables)) {
       # Compressed duplicates share scores, but remain separate holdout units.
-      key <- .assessment_key(data, c(".factor", ".observation"))
+      key <- .level_id(data, c(".factor", ".observation"))
       first <- which(!duplicated(key))
       score_index <- match(key, key[first])
       scoring_groups <- groups[first]
@@ -348,7 +335,8 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
       }
     }
     if (any(!cached)) {
-      value <- .assessment_call(x, rbind(packed, anchor), plans[!cached], packed,
+      value <- .assessment_call(x, if (is.null(anchor)) packed else rbind(packed, anchor),
+                                plans[!cached], packed,
                                 integration_draws, seed, cores)
       if (!any(cached)) evaluated <- value else {
         evaluated$log_likelihood[, !cached] <- value$log_likelihood
@@ -483,7 +471,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     if (length(initial) != 1L || !is.finite(initial) || initial < 1 || initial != as.integer(initial) || initial >= maximum)
       stop("initial must be a positive integer leaving future observations")
     return(lapply(seq.int(initial, maximum - 1L, by = horizon), function(end) {
-      list(train = unlist(lapply(sequences, head, end), use.names = FALSE),
+      list(train = unlist(lapply(sequences, utils::head, end), use.names = FALSE),
            test = unlist(lapply(sequences, function(i)
              if (length(i) > end) i[seq.int(end + 1L, min(length(i), end + horizon))] else integer()), use.names = FALSE))
     }))

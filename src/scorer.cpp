@@ -62,7 +62,8 @@ Scorer::Scorer(const Model& m, std::vector<Likelihood> callbacks, int cores, int
 
 Scorer::Scorer(const Scorer& parent, int cores, int worker_offset)
     : model(parent.model), plan(parent.plan), factors_(model.factor_count()),
-      cores_(cores), worker_offset_(worker_offset) {}
+      cores_(cores), worker_offset_(worker_offset),
+      group_(parent.worker_offset_ < 0 ? std::max(0, worker_offset) / parent.cores_ : parent.group_) {}
 
 void Scorer::prepare(int cores, int workers) {
     cores_ = cores;
@@ -118,12 +119,24 @@ void Scorer::charge(int f, const Cost& used, Account account) {
     cost += used;
 }
 
-Vec Scorer::score(int f, const Mat &rows, Account counters) {
+Vec Scorer::evaluate(int f, const Mat& inputs, int worker, ProposalBatch batch) const {
+    const auto& factor = model.factors[f];
+    const auto& provider = plan->evaluators[factor.evaluator];
+    if (provider.propose && batch.current) {
+        Mat selected;
+        batch.current = &model.inputs(f, *batch.current, selected);
+        batch.group = group_;
+        return provider.propose(factor.data_index, inputs, worker, batch);
+    }
+    return worker < 0 ? provider(factor.data_index, inputs)
+                      : provider.evaluate_worker(factor.data_index, inputs, worker);
+}
+
+Vec Scorer::score(int f, const Mat &rows, Account counters, ProposalBatch batch) {
     if (rows.rows() == 0)
         return Vec(0);
     const auto &factor = model.factors[f];
-    const auto &evaluator = plan->evaluators[factor.evaluator];
-    const Mat& input = factor.inputs(rows, input_);
+    const Mat& input = model.inputs(f, rows, input_);
     if (worker_offset_ >= 0 && cores_ > 1 && rows.rows() > 1) {
         const int count = std::min(cores_, int(rows.rows()));
         Vec result(rows.rows());
@@ -143,8 +156,10 @@ Vec Scorer::score(int f, const Mat &rows, Account counters) {
                 used.same_factor_grouped_rows = end - begin > 1 ? end - begin : 0;
                 const auto start = std::chrono::steady_clock::now();
                 try {
-                    result.segment(begin, end - begin) = evaluator.evaluate_worker(
-                        factor.data_index, input.middleRows(begin, end - begin), worker_offset_ + worker);
+                    auto part = batch;
+                    part.row = begin;
+                    result.segment(begin, end - begin) = evaluate(
+                        f, input.middleRows(begin, end - begin), worker_offset_ + worker, part);
                 } catch (...) {
                     used.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     throw;
@@ -168,8 +183,7 @@ Vec Scorer::score(int f, const Mat &rows, Account counters) {
     };
     Vec result;
     try {
-        result = worker_offset_ >= 0 ? evaluator.evaluate_worker(factor.data_index, input, worker_offset_)
-                                    : evaluator(factor.data_index, input);
+        result = evaluate(f, input, worker_offset_, batch);
     } catch (...) {
         charge();
         throw;
@@ -209,7 +223,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
         if (cores_ > 1 && F > 1 && plan->evaluators[model.factors[f].evaluator].evaluate_worker)
             native.push_back(j);
         else
-            values[j] = score(f, rows[j], counters);
+            values[j] = score(f, rows[j], counters, {&state.predictors[f], selected[j].data()});
     }
     auto record = [&] {
         for (int j : native)
@@ -223,7 +237,7 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                  task < int(native.size()); task = next.fetch_add(1, std::memory_order_relaxed)) {
                 const int j = native[task];
                 const auto& factor = model.factors[factors[j]];
-                const Mat& input = factor.inputs(rows[j], panel_.inputs[j]);
+                const Mat& input = model.inputs(factors[j], rows[j], panel_.inputs[j]);
                 auto& count = used[j];
                 count.factor_rows = rows[j].rows();
                 count.observation_rows = count.factor_rows * factor.observations;
@@ -231,7 +245,8 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
                 count.same_factor_grouped_rows = rows[j].rows() > 1 ? rows[j].rows() : 0;
                 const auto start = std::chrono::steady_clock::now();
                 try {
-                    values[j] = plan->evaluators[factor.evaluator].evaluate_worker(factor.data_index, input, std::max(0, worker_offset_) + worker);
+                    values[j] = evaluate(factors[j], input, std::max(0, worker_offset_) + worker,
+                                         {&state.predictors[factors[j]], selected[j].data()});
                 } catch (...) {
                     count.callback_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     throw;
@@ -261,11 +276,12 @@ Mat Scorer::changed_panel(const std::vector<int>& factors, const State& state,
     }
     return result;
 }
-Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs, Account counters) {
+Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &old_logs, Account counters, ProposalBatch batch) {
+    if (!batch.current) batch.current = &old_rows;
     if (new_rows.rows() == 1) {
         if (!input_changed(model.factors[f], old_rows, new_rows, 0))
             return old_logs;
-        Vec result = score(f, new_rows, counters);
+        Vec result = score(f, new_rows, counters, batch);
         if (observer) observer(f, old_rows, new_rows, old_logs, result);
         return result;
     }
@@ -276,7 +292,7 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     if (selected.empty())
         return old_logs;
     if (selected.size() == static_cast<size_t>(new_rows.rows())) {
-        Vec result = score(f, new_rows, counters);
+        Vec result = score(f, new_rows, counters, batch);
         if (observer)
             observer(f, old_rows, new_rows, old_logs, result);
         return result;
@@ -285,7 +301,12 @@ Vec Scorer::changed(int f, const Mat &old_rows, const Mat &new_rows, const Vec &
     Mat proposed(selected.size(), new_rows.cols());
     for (size_t j = 0; j < selected.size(); ++j)
         proposed.row(j) = new_rows.row(selected[j]);
-    Vec values = score(f, proposed, counters);
+    std::vector<int> indices;
+    if (batch.indices) {
+        for (int i : selected) indices.push_back(batch.indices[i]);
+        batch.indices = indices.data();
+    } else batch.indices = selected.data();
+    Vec values = score(f, proposed, counters, batch);
     if (observer) {
         Mat incumbent(selected.size(), new_rows.cols());
         Vec previous(selected.size());

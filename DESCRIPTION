@@ -1,7 +1,7 @@
 Package: BYOM
 Type: Package
 Title: Bayesian Mixed Models with User-Supplied Likelihoods
-Version: 0.1.0
+Version: 0.1.0.9000
 Authors@R: person("Niek", "Stevenson", role = c("aut", "cre"), email = "niek.stevenson@gmail.com")
 Description: Fit Bayesian mixed models with a user-supplied likelihood.
     Specify how experimental conditions and other predictors affect model
@@ -16,7 +16,7 @@ Description: Fit Bayesian mixed models with a user-supplied likelihood.
 License: GPL-3
 Encoding: UTF-8
 Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo,
-    nleqslv, qrng
+    nleqslv, qrng, rlang
 Suggests: knitr, jsonlite
 VignetteBuilder: knitr
 LinkingTo: Rcpp, RcppEigen, BH, RcppParallel

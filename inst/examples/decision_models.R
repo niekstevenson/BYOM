@@ -182,7 +182,7 @@ print(c(original = slope_sd(prior), narrower = slope_sd(sample_prior(narrow))))
 # Each row of X turns those two coefficients into the advantage on one trial.
 X <- design_matrix(~ clear, trials)$matrix
 print(unique(X))
-designs <- parameter_designs(list(advantage = X))
+designs <- list(advantage = X)
 custom <- covariance_model(
   list(s = half_normal(0.5, dim = 2), z = normal(0, 0.5, dim = 1)),
   function(s, z) {

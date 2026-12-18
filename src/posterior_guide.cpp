@@ -1,6 +1,6 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
-#include "local_hmc.hpp"
+#include "local_hmc.h"
 
 namespace byom {
 void MapTraining::record(const State& state, int adapt_sweep) {

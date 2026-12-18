@@ -1,4 +1,4 @@
-#include "exploration.hpp"
+#include "exploration.h"
 #include <byom/parallel.hpp>
 
 namespace byom {

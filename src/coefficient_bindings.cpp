@@ -1,10 +1,38 @@
-#include "r_api.hpp"
+#include "r_api.h"
 #include <byom/coefficient_model.hpp>
 #include <byom/mapping_api.hpp>
+#include <byom/expression.hpp>
 #include <set>
 
 using namespace Rcpp;
 using namespace byom_r;
+std::vector<byom::DerivedParameter> byom_r::read_expressions(
+    SEXP spec, const std::vector<std::string>& parameters) {
+    auto index = [&](const std::string& name) {
+        auto it = std::find(parameters.begin(), parameters.end(), name);
+        if (it == parameters.end()) stop("Unknown parameter in derive(): " + name);
+        return int(it - parameters.begin());
+    };
+    List specs(spec);
+    CharacterVector targets = specs.names();
+    std::vector<byom::DerivedParameter> result;
+    for (int i = 0; i < specs.size(); ++i) {
+        List definition(specs[i]);
+        byom::DerivedParameter expr{index(as<std::string>(targets[i])), as<bool>(definition["natural"])};
+        expr.expression = byom::read_expression(definition["expr"], [&](const std::string& name) {
+            int j = index(name);
+            auto it = std::find(expr.sources.begin(), expr.sources.end(), j);
+            int slot = it - expr.sources.begin();
+            if (it == expr.sources.end()) expr.sources.push_back(j);
+            return slot;
+        });
+        for (const auto& node : expr.expression.nodes)
+            if (!std::isfinite(node.value)) stop("Use finite numeric constants in derive()");
+        result.push_back(std::move(expr));
+    }
+    return result;
+}
+
 namespace {
 std::vector<std::string> names(SEXP value) {
     SEXP raw = Rf_getAttrib(value, R_NamesSymbol);
@@ -18,16 +46,13 @@ std::vector<std::string> axis_names(SEXP value, int axis) {
     return Rf_isNull(dn[axis]) ? std::vector<std::string>{}
                                : as<std::vector<std::string>>(dn[axis]);
 }
-std::vector<byom::ParameterDesign> parameter_designs(const List &values) {
+std::vector<byom::ParameterDesign> read_designs(const List &values) {
     auto labels = names(values);
     if (labels.size() != size_t(values.size()))
         stop("designs must be a named list");
     std::vector<byom::ParameterDesign> result;
-    for (int j = 0; j < values.size(); ++j) {
-        SEXP declared = Rf_getAttrib(values[j], Rf_install("parameter_design"));
-        bool mapped = !Rf_isNull(declared) && as<bool>(declared);
-        result.push_back({labels[j], axis_names(values[j], 1), matrix(values[j]), mapped});
-    }
+    for (int j = 0; j < values.size(); ++j)
+        result.push_back({labels[j], axis_names(values[j], 1), matrix(values[j])});
     return result;
 }
 byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
@@ -36,6 +61,24 @@ byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
                                   const std::vector<byom::LinkTransform> &coefficient_links) {
     return new byom::MappingPlan(
         byom::coefficient_mapping(coefficients, designs, links, coefficient_links));
+}
+// Replace the design operation itself so that even a premap kernel sees
+// the derived value on its first read. The link then runs exactly once.
+void derive_mapping(byom::MappingPlan* plan, SEXP definitions) {
+    const auto& names = plan->output_names;
+    for (auto& expr : read_expressions(definitions, names)) {
+        const std::string target = "design:" + names[expr.target];
+        auto op = std::find_if(plan->operations.begin(), plan->operations.end(),
+                               [&](const auto& item) { return item.name == target; });
+        op->inputs.clear();
+        for (int j : expr.sources)
+            op->inputs.push_back(expr.natural ? names[j] : "linear:" + names[j]);
+        op->rowwise = true;
+        op->apply = [expression = std::move(expr.expression)](const byom::Mat& in, Eigen::Ref<byom::Mat> out, void*) {
+            for (int i = 0; i < in.rows(); ++i)
+                out(i, 0) = expression.evaluate([&](int j) { return in(i, j); }, expression.nodes.size() - 1);
+        };
+    }
 }
 void compile_mapping(byom::MappingPlan *plan) { plan->compile(); }
 void prepare_mapping(const byom::MappingPlan *plan, byom::MappingScratch &scratch) {
@@ -50,39 +93,34 @@ std::vector<std::vector<int>> mapping_output_groups(const byom::MappingPlan *pla
     return plan->output_groups(column);
 }
 const byom::MappingAPI *native_mapping_api() {
-    static const byom::MappingAPI api{create_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
+    static const byom::MappingAPI api{create_mapping, derive_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
         destroy_mapping, mapping_output_groups,
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->prepare(c); },
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->reset(c); },
         [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r, Eigen::Ref<byom::Mat> out) {
             p->evaluate_row(v, c, r, out);
         },
-        [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r) { p->advance_row(v, c, r); }};
+        [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r) { p->advance_row(v, c, r); },
+        [](const byom::MappingPlan* p, const std::string& name, const std::vector<int>& varying) {
+            return p->share(name, varying);
+        }};
     return &api;
 }
 } // namespace
 
-// [[Rcpp::init]]
-void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_4", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+List byom_r::coefficient_report(const byom::Model& model, const List& spec) {
+    NumericVector constants = spec["constants"];
+    IntegerVector groups = spec["groups"];
+    auto report = byom::coefficient_report(model, read_designs(spec["designs"]),
+        data_frame(spec["data"]), Eigen::Map<const byom::IVec>(groups.begin(), groups.size()).array() - 1,
+        {names(constants), vector(constants)});
+    parameter_options(report, spec["options"]);
+    return model_list(report);
 }
 
-// [[Rcpp::export]]
-Rcpp::List cpp_parameter_designs(Rcpp::List designs, Rcpp::CharacterVector outputs) {
-    auto prepared = byom::compose_parameter_designs(parameter_designs(designs),
-                                                    as<std::vector<std::string>>(outputs));
-    List result(prepared.size());
-    CharacterVector labels(prepared.size());
-    for (int j = 0; j < int(prepared.size()); ++j) {
-        const auto &d = prepared[j];
-        NumericMatrix values(d.values.rows(), d.values.cols());
-        std::copy_n(d.values.data(), d.values.size(), values.begin());
-        colnames(values) = wrap(d.coefficients);
-        result[j] = values;
-        labels[j] = d.parameter;
-    }
-    result.attr("names") = labels;
-    return result;
+// [[Rcpp::init]]
+void register_mapping_api(DllInfo *) {
+    R_RegisterCCallable("BYOM", "mapping_api_8", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]
@@ -92,7 +130,7 @@ Rcpp::List cpp_coefficient_model(Rcpp::List designs, SEXP data, std::string grou
                                  Rcpp::List likelihood_blocks,
                                  Rcpp::IntegerVector observations, Rcpp::List options,
                                  std::string target_id) {
-    auto declared = parameter_designs(designs);
+    auto declared = read_designs(designs);
     std::vector<byom::MeanDesign> mean;
     auto mean_names = names(mean_designs);
     if (mean_names.size() != size_t(mean_designs.size()))

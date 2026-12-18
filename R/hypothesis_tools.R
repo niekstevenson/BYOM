@@ -8,20 +8,14 @@
   a
 }
 
-.check_natural_null <- function(link, H0, order = 0L) {
-  point <- (H0 - link$offset) / link$multiplier
-  bounded <- link$link %in% 2:3
-  outside <- if (order > 0L) {
-    bounded && abs(H0) >= abs(link$multiplier) * 2^(order - 1L)
-  } else {
-    (link$link == 1L && point <= 0) || (bounded && (point <= 0 || point >= 1))
-  }
-  if (link$multiplier == 0 || outside)
+.check_natural_null <- function(bounds, H0, order = 0L) {
+  if (order > 0L) bounds <- c(-1, 1) * diff(bounds) * 2^(order - 1L)
+  if (H0 <= bounds[1L] || H0 >= bounds[2L])
     stop("H0 must be inside the range of the transformed quantity")
 }
 
 .hypothesis_mean_design <- function(x, scale, formula) {
-  if (scale == "natural" || (scale == "linear" && !is.null(x$mapping))) return(NULL)
+  if (scale == "natural") return(NULL)
   coefficients <- dimnames(x$draws$fixed)[[3L]]
   d <- dim(x$draws$fixed)[3L]
   if (scale == "coefficient") {
@@ -29,9 +23,11 @@
     dimnames(out) <- list(coefficients, c("(offset)", coefficients))
     return(out)
   }
-  graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
+  reports <- .reports(x)
+  if (any(vapply(reports, function(g) !is.null(g$mapping) || length(g$derived) > 0L, TRUE)))
+    return(NULL)
   rhs <- if (is.null(formula)) NULL else paste(deparse(formula[[2L]]), collapse = " ")
-  cpp_hypothesis_design(graph, rhs)
+  do.call(rbind, lapply(unname(reports), cpp_hypothesis_design, formula = rhs))
 }
 
 # Recognize arithmetic whose affine form follows from its syntax, never from

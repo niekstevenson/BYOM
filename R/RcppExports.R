@@ -17,10 +17,6 @@ cpp_assessment_moments <- function(log_likelihood, draws, waic, cores) {
     .Call(`_BYOM_cpp_assessment_moments`, log_likelihood, draws, waic, cores)
 }
 
-cpp_reporting_terms <- function(formulas) {
-    .Call(`_BYOM_cpp_reporting_terms`, formulas)
-}
-
 cpp_compile_formula <- function(formulas, data, observations, options, target_id) {
     .Call(`_BYOM_cpp_compile_formula`, formulas, data, observations, options, target_id)
 }
@@ -47,10 +43,6 @@ cpp_sample_refits <- function(graphs, likelihoods, options, seeds, truth = NULL)
 
 cpp_bridge <- function(graph, providers, draws, cores, repetitions, seed, method) {
     .Call(`_BYOM_cpp_bridge`, graph, providers, draws, cores, repetitions, seed, method)
-}
-
-cpp_parameter_designs <- function(designs, outputs) {
-    .Call(`_BYOM_cpp_parameter_designs`, designs, outputs)
 }
 
 cpp_coefficient_model <- function(designs, data, group, mean_designs, prior, constants, covariance_blocks, likelihood_blocks, observations, options, target_id) {
@@ -87,6 +79,10 @@ cpp_pack_covariance <- function(covariance) {
 
 cpp_covariance_parameters <- function(graph, coordinates) {
     .Call(`_BYOM_cpp_covariance_parameters`, graph, coordinates)
+}
+
+cpp_parameter_grids <- function(graph, predictors) {
+    .Call(`_BYOM_cpp_parameter_grids`, graph, predictors)
 }
 
 cpp_draws <- function(graph, draws, selection, scale, formula, mapping = NULL, source = NULL, select = NULL, grouped = FALSE) {

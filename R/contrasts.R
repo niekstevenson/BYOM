@@ -45,10 +45,25 @@
 
 # A two-sided formula specifies one average, difference or interaction.
 .formula_contrast <- function(x, formula, from, to, scale, selection, H0) {
-  graph <- if (is.null(x$reporting_graph)) x$model else x$reporting_graph
-  if (!is.name(formula[[2L]]) || !as.character(formula[[2L]]) %in% graph$response_names)
-    stop("Choose a model parameter on the left of the formula")
-  parameter <- as.character(formula[[2L]])
+  reports <- .reports(x)
+  if (is.name(formula[[2L]])) {
+    parameter <- as.character(formula[[2L]])
+    key <- NULL
+  } else {
+    joint <- .joint_formula(formula)
+    formula <- joint$formula
+    parameter <- joint$outputs
+    key <- joint$key
+  }
+  if (!all(parameter %in% .report_names(reports)))
+    stop("Choose model parameters on the left of the formula")
+  parts <- lapply(parameter, function(label) .report_parameter(reports, label))
+  graph <- parts[[1L]]$graph
+  if (!all(vapply(parts, function(x) identical(x$graph, graph), TRUE)))
+    stop("Use fun to compare parameters from different designs.")
+  p <- vapply(parts, `[[`, 0L, "column")
+  if (length(key) && key %in% names(graph$design_data))
+    stop("Choose a contrast name distinct from data columns")
   rhs <- formula[[3L]]
   variables <- all.vars(rhs)
   if (!(identical(rhs, 1) || is.name(rhs) ||
@@ -56,20 +71,26 @@
          identical(gsub(" ", "", deparse1(rhs)), paste(variables, collapse = ":")))))
     stop("Use one term, such as ~ 1, ~ condition or ~ condition:difficulty")
   if (scale == "coefficient") stop("Choose linear or natural for a condition comparison")
-  if (any(!variables %in% setdiff(names(graph$design_data), graph$grouping_variables)))
+  predictors <- setdiff(variables, key)
+  if (any(!predictors %in% setdiff(names(graph$design_data), graph$grouping_variables)))
     stop("Choose predictors from the model design")
-  D <- cpp_hypothesis_design(graph, deparse1(rhs))
+  query <- if (length(predictors)) stats::reformulate(predictors) else ~ 1
+  D <- cpp_hypothesis_design(graph, deparse1(query[[2L]]))
   rows <- attr(D, "rows")
-  contrast <- .effect_contrast(graph$design_data[rows, , drop = FALSE], variables, from, to)
-  p <- match(parameter, graph$response_names)
-  columns <- (p - 1L) * length(rows) + seq_along(rows)
+  data <- graph$design_data[rows, , drop = FALSE]
+  if (length(key)) data <- .joint_cells(data, key, parameter)
+  contrast <- .effect_contrast(data, variables, from, to)
+  columns <- as.vector(outer(seq_along(rows), (p - 1L) * length(rows), "+"))
   w <- contrast$weights
-  link <- graph$parameter_links[[p]]
-  if (scale == "natural")
-    .check_natural_null(link, H0, length(variables))
-  label <- paste(parameter, contrast$label)
-  linear <- scale == "linear" || link$link == 0L
-  if (linear && is.null(x$mapping)) {
+  links <- graph$parameter_links[p]
+  link <- links[[1L]]
+  same <- all(vapply(links, identical, TRUE, link)) &&
+    !any(vapply(p, function(j) .has_post_transform(graph, j), TRUE))
+  if (scale == "natural" && (length(p) == 1L || same))
+    .check_natural_null(.natural_range(graph, p[1L]), H0, length(variables))
+  label <- paste(paste(parameter, collapse = ", "), contrast$label)
+  linear <- scale == "linear" || (same && link$link == 0L)
+  if (linear && is.null(graph$mapping) && !any(graph$response_names[p] %in% names(graph$derived))) {
     a <- drop(.contrast_design(w, D[columns, , drop = FALSE]))
     if (scale == "natural") {
       a <- a * link$multiplier
@@ -79,8 +100,8 @@
   } else {
     a <- NULL
     keep <- which(w != 0)
-    query <- stats::as.formula(call("~", rhs))
     evaluate <- function(object) {
+      object$reports <- list(graph)
       values <- .extract_draws(object, selection, scale, query,
                                select = function(axes) list(columns[keep]))[[1L]]
       dim(values) <- c(prod(dim(values)[1:2]), length(keep))

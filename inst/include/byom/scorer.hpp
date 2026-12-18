@@ -41,11 +41,11 @@ public:
     void prepare(int cores, int workers = 0);
     int worker_offset() const { return worker_offset_; }
     void collect(Scorer& other);
-    Vec score(int factor, const Mat& rows, Account);
+    Vec score(int factor, const Mat& rows, Account, ProposalBatch = {});
     Vec score(int factor, const Mat& rows, const std::string& kernel, Stage stage) {
         return score(factor, rows, account(kernel, stage));
     }
-    Vec changed(int factor, const Mat& old_rows, const Mat& new_rows, const Vec& old_logs, Account);
+    Vec changed(int factor, const Mat& old_rows, const Mat& new_rows, const Vec& old_logs, Account, ProposalBatch = {});
     Vec changed(int factor,const Mat& old_rows,const Mat& new_rows,const Vec& old_logs,
                 const std::string& kernel,Stage stage) {
         return changed(factor, old_rows, new_rows, old_logs, account(kernel, stage));
@@ -68,7 +68,8 @@ private:
     std::array<Cost, static_cast<size_t>(Stage::count)> stages_{};
     std::vector<Cost> factors_;
     std::vector<int> touched_;
-    int cores_ = 1, worker_offset_ = -1;
+    int cores_ = 1, worker_offset_ = -1, group_ = 0;
+    Vec evaluate(int factor, const Mat& inputs, int worker, ProposalBatch) const;
     void charge(int factor, const Cost& used, Account);
 };
 }

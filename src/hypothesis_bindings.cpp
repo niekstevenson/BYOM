@@ -1,5 +1,5 @@
-#include "r_api.hpp"
-#include "scatter.hpp"
+#include "r_api.h"
+#include "scatter.h"
 #include <byom/kernels.hpp>
 #include <byom/summary.hpp>
 #include <byom/moments.hpp>
@@ -9,10 +9,23 @@ using namespace Rcpp;
 // [[Rcpp::export]]
 Rcpp::NumericMatrix cpp_hypothesis_design(Rcpp::List graph, SEXP formula) {
     auto model = byom_r::model_value(graph, byom_r::ModelUse::Reporting);
-    std::optional<std::string> rhs;
-    if (!Rf_isNull(formula)) rhs = as<std::string>(formula);
+    if (Rf_isNull(formula)) {
+        List grids = List(graph["grids"])["linear"];
+        int n = 0;
+        for (SEXP rows : grids) n += Rf_length(rows);
+        NumericMatrix out(n, 1 + model.fixed_dimension);
+        byom::Mat design;
+        int k = 0;
+        for (int p = 0; p < grids.size(); ++p)
+            for (int r : IntegerVector(grids[p])) {
+                model.fixed_design(r, design);
+                for (int j = 0; j < design.cols(); ++j) out(k, j) = design(p, j);
+                ++k;
+            }
+        return out;
+    }
     // Keep a source row for each label. Different conditions can share a design.
-    const auto plan = byom::summary_plan(model, rhs, byom::DrawSelection::Mean, rhs.has_value());
+    const auto plan = byom::summary_plan(model, as<std::string>(formula), byom::DrawSelection::Mean, true);
     const auto& cells = plan.profiles.front().cells;
     const int Q = cells.size(), P = model.response_count();
     NumericMatrix out(Q * P, 1 + model.fixed_dimension);
@@ -20,24 +33,23 @@ Rcpp::NumericMatrix cpp_hypothesis_design(Rcpp::List graph, SEXP formula) {
     columns[0] = "(offset)";
     const auto names = byom_r::fixed_names(model);
     for (int j = 0; j < model.fixed_dimension; ++j) columns[j + 1] = names[j];
-    for (int p = 0; p < P; ++p) for (int q = 0; q < Q; ++q) {
-        const int target = q + Q * p;
-        rows[target] = model.response_names[p] + (Q == 1 ? "" : "[" + cells[q].name + "]");
+    byom::Mat design, average(P, 1 + model.fixed_dimension);
+    for (int q = 0; q < Q; ++q) {
+        average.setZero();
         for (int i = 0; i < int(cells[q].rows.size()); ++i) {
-            const int row = cells[q].rows[i];
-            const double weight = cells[q].weights[i];
-            if (model.linear_offset.size()) out(target, 0) += weight * model.linear_offset(row, p);
-            for (const auto& block : model.fixed)
-                for (int j = 0; j < block.dimension(); ++j)
-                    out(target, 1 + block.offset + j) += weight * block.design[row](p, j);
+            model.fixed_design(cells[q].rows[i], design);
+            average += cells[q].weights[i] * design;
+        }
+        for (int p = 0; p < P; ++p) {
+            const int target = q + Q * p;
+            rows[target] = model.response_names[p] + (Q == 1 ? "" : "[" + cells[q].name + "]");
+            for (int j = 0; j < average.cols(); ++j) out(target, j) = average(p, j);
         }
     }
     out.attr("dimnames") = List::create(rows, columns);
-    if (rhs) {
-        IntegerVector source(Q);
-        for (int q = 0; q < Q; ++q) source[q] = cells[q].rows.front() + 1;
-        out.attr("rows") = source;
-    }
+    IntegerVector source(Q);
+    for (int q = 0; q < Q; ++q) source[q] = cells[q].rows.front() + 1;
+    out.attr("rows") = source;
     return out;
 }
 
@@ -61,10 +73,7 @@ Rcpp::List cpp_prior_design(Rcpp::List graph) {
     for (const auto& cell : plan.profiles.front().cells) {
         std::map<std::vector<double>, int> seen;
         for (int row : cell.rows) {
-            design.col(0).setZero();
-            if (model.linear_offset.size()) design.col(0) = model.linear_offset.row(row).transpose();
-            for (const auto& b : model.fixed)
-                design.middleCols(1 + b.offset, b.dimension()) = b.design[row];
+            model.fixed_design(row, design);
             auto slot = seen.try_emplace(std::vector<double>(design.data(), design.data() + design.size()), rows.size());
             if (slot.second) {
                 rows.push_back(row + 1);
@@ -75,15 +84,13 @@ Rcpp::List cpp_prior_design(Rcpp::List graph) {
         for (const auto& slot : seen) weights[slot.second] /= cell.rows.size();
     }
     List matrices(P);
-    for (int p = 0; p < P; ++p) {
-        NumericMatrix x(rows.size(), D + 1);
-        for (int i = 0; i < int(rows.size()); ++i) {
-            const int row = rows[i] - 1;
-            if (model.linear_offset.size()) x(i, 0) = model.linear_offset(row, p);
-            for (const auto& b : model.fixed)
-                for (int j = 0; j < b.dimension(); ++j) x(i, 1 + b.offset + j) = b.design[row](p, j);
-        }
-        matrices[p] = x;
+    std::vector<NumericMatrix> outputs;
+    for (int p = 0; p < P; ++p)
+        matrices[p] = outputs.emplace_back(rows.size(), D + 1);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        model.fixed_design(rows[i] - 1, design);
+        for (int j = 0; j <= D; ++j)
+            for (int p = 0; p < P; ++p) outputs[p](i, j) = design(p, j);
     }
     matrices.attr("names") = model.response_names;
     return List::create(_["rows"] = rows, _["weights"] = weights, _["designs"] = matrices);
@@ -142,23 +149,17 @@ Rcpp::List cpp_hypothesis_normal(Rcpp::List graph, Rcpp::List draws,
 
     const auto& block = model.fixed[active];
     const auto& term = model.terms[association->term];
-    NumericVector beta = draws["fixed"], effects = draws["effects"], covariance = draws["covariance_coordinates"];
-    IntegerVector shape = beta.attr("dim");
-    if (shape.size() != 3 || shape[0] < 1 || shape[1] < 1 || shape[2] != model.fixed_dimension)
-        stop("posterior arrays do not match the model");
-    const int chains = shape[0], iterations = shape[1];
+    byom_r::DrawArray beta(draws["fixed"], model.fixed_dimension);
+    byom_r::DrawArray effects(draws["effects"], model.effect_dimension);
+    byom_r::DrawArray covariance(draws["covariance_coordinates"], model.covariance_dimension);
+    effects.match(beta);
+    covariance.match(beta);
+    const int chains = beta.chains, iterations = beta.iterations;
     const R_xlen_t count = R_xlen_t(chains) * iterations;
-    auto check_array = [&](const NumericVector& values, int width) {
-        IntegerVector dim = values.attr("dim");
-        if (dim.size() != 3 || dim[0] != chains || dim[1] != iterations || dim[2] != width)
-            stop("posterior arrays must have matching dimensions");
-    };
-    check_array(effects, model.effect_dimension);
-    check_array(covariance, model.covariance_dimension);
-    auto row = [&](const NumericVector& values, R_xlen_t sample, int start, int width) {
-        byom::Vec result(width);
-        for (int j = 0; j < width; ++j) result[j] = values[sample + count * (start + j)];
-        return result;
+    auto row = [&](const byom_r::DrawArray& x, R_xlen_t sample, int start, int width) {
+        using Stride = Eigen::InnerStride<Eigen::Dynamic>;
+        return Eigen::Map<const byom::Vec, 0, Stride>(x.values.begin() + sample + count * start,
+                                                     width, Stride(count));
     };
     const byom::Vec contrast = w.segment(block.offset, block.dimension());
     const byom::Mat prior_precision = byom::precision(block.prior_cholesky);
@@ -231,8 +232,7 @@ Rcpp::List cpp_hypothesis_covariance(Rcpp::List graph, Rcpp::List draws, int blo
     NumericVector effects, transformed;
     if (conditional) {
         byom_r::DrawArray b(draws["effects"], model.effect_dimension);
-        if (b.chains != coordinates.chains || b.iterations != coordinates.iterations)
-            stop("posterior arrays must have matching dimensions");
+        b.match(coordinates);
         effects = b.values;
         logs = NumericMatrix(b.chains, b.iterations);
         out["conditional_log_density"] = logs;

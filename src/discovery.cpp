@@ -1,4 +1,4 @@
-#include "scatter.hpp"
+#include "scatter.h"
 #include <byom/guides.hpp>
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
@@ -216,7 +216,7 @@ BlockUpdate block_update(Scorer &scorer, const State &state, std::vector<RNG> &r
       for (int k = 0; k < rows.rows(); ++k)
         eta.row(k) = state.predictors[factors[j]].row(pending[k]) +
                      (design[j] * (rows.row(k) - current.row(pending[k])).transpose()).transpose();
-      const Vec logs = scorer.score(factors[j], eta, counters);
+      const Vec logs = scorer.score(factors[j], eta, counters, {&state.predictors[factors[j]], pending.data()});
       values += logs;
       for (int k = 0; k < rows.rows(); ++k) {
         out.predictors[j].row(pending[k]) = eta.row(k);

@@ -170,9 +170,11 @@ setting all random effects to zero. See `?draws` for a numerical example.
 | Question | R help |
 |---|---|
 | How do I let a condition effect vary across participants? | `?byom_model` |
+| How do I share coefficients across parameters or define a learning-rate difference? | `?design_matrices` |
 | How do I set priors on the size and correlation of random effects? | `?huang_wand`, `?lkj` |
 | How do I check convergence or continue a fit? | `?sample_mcmc` |
 | Can I recover known values, and are the posterior intervals calibrated? | `?recovery`, `?sbc` |
+| How do I resume a study or inspect one simulated dataset and its fit? | `?read_replication` |
 | How much evidence is there for a particular difference? | `?hypothesis` |
 | Which model predicts new trials or new participants better? | `?assess`, `?compare` |
 | How do I compare models using their full priors? | `?bridge_sampling` |

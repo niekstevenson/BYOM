@@ -1,5 +1,6 @@
 #include <byom/mapping.hpp>
 #include <set>
+#include <mutex>
 #include <optional>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +53,8 @@ double LinkTransform::apply(double value) const {
 void MappingPlan::compile() {
     if (rows < 1 || data.rows() != rows || data.cols() != static_cast<int>(data_names.size()))
         throw std::invalid_argument("mapping data dimensions are invalid");
+    for (int row : output_rows)
+        if (row < 0 || row >= rows) throw std::invalid_argument("invalid mapping output row");
     std::unordered_map<std::string, Channel> channels;
     auto declare = [&](const std::string& name, Channel channel) {
         if (name.empty() || channels.count(name)) throw std::invalid_argument("duplicate mapping input channel: " + name);
@@ -190,9 +193,139 @@ void MappingPlan::compile() {
     if (outputs_.empty()) throw std::invalid_argument("mapping needs final outputs");
 }
 
+namespace {
+// A sequence spans multiple likelihood factors. Keep its current output and
+// the candidates in one proposal batch. The next call supplies the accepted
+// inputs, so accepting a proposal only swaps buffers.
+struct SharedHistory {
+    struct Entry {
+        Vec key;
+        Mat values;
+        bool matches(const Mat& inputs) const {
+            if (!values.size()) return false;
+            for (int j = 0; j < inputs.cols(); ++j)
+                if (row_key(key[j]) != row_key(inputs(0, j))) return false;
+            return true;
+        }
+    };
+    struct Slot { Entry current; std::vector<Entry> proposed; };
+    MappingPlan plan;
+    MappingScratch scratch;
+    std::vector<int> columns;
+    std::vector<std::vector<Slot>> groups;
+    Entry standalone;
+    std::mutex mutex;
+
+    const Mat& evaluate(Entry& entry, const Mat& inputs) {
+        if (entry.matches(inputs)) return entry.values;
+        entry.key = inputs.row(0).transpose();
+        entry.values.resize(plan.rows, plan.output_names.size());
+        try {
+            plan.evaluate_into(entry.key, scratch, entry.values.data());
+        } catch (...) {
+            entry.values.resize(0, 0);
+            throw;
+        }
+        return entry.values;
+    }
+
+    const Mat& lookup(const Mat& inputs, const ProposalBatch& batch) {
+        if (!batch.current) return evaluate(standalone, inputs);
+        const int candidate = batch.candidate();
+        const int chain = candidate / batch.copies, copy = candidate % batch.copies;
+        if (batch.group >= int(groups.size())) groups.resize(batch.group + 1);
+        auto& slots = groups[batch.group];
+        slots.resize(batch.current->rows());
+        auto& slot = slots[chain];
+        if (slot.current.matches(inputs)) return slot.current.values;
+        if (copy < int(slot.proposed.size()) && slot.proposed[copy].matches(inputs))
+            return slot.proposed[copy].values;
+
+        // Only the sampled columns can change. Constants follow them.
+        auto accepted = [&](auto read) {
+            for (int j = 0; j < int(columns.size()); ++j) {
+                const int col = columns[j];
+                if (col < batch.current->cols() &&
+                    row_key(read(j)) != row_key((*batch.current)(chain, col))) return false;
+            }
+            return true;
+        };
+        for (auto& trial : slot.proposed) {
+            if (trial.values.size() && accepted([&](int j) { return trial.key[j]; })) {
+                std::swap(slot.current, trial);
+                break;
+            }
+        }
+        if (accepted([&](int j) { return inputs(0, j); }))
+            return evaluate(slot.current, inputs);
+        slot.proposed.resize(batch.copies);
+        return evaluate(slot.proposed[copy], inputs);
+    }
+};
+
+struct SharedOperation {
+    std::shared_ptr<SharedHistory> history;
+    std::vector<int> rows;
+    void operator()(const Mat& in, Eigen::Ref<Mat> out, void* work) const {
+        std::lock_guard<std::mutex> lock(history->mutex);
+        const auto& values = history->lookup(in, *static_cast<ProposalBatch*>(work));
+        for (int r = 0; r < out.rows(); ++r) out.row(r) = values.row(rows[r]);
+    }
+};
+}
+
+MappingPlan::SharedRows MappingPlan::share(const std::string& name, const std::vector<int>& varying) const {
+    auto history = std::make_shared<SharedHistory>();
+    auto& plan = history->plan;
+    // Follow resolved channels, including coefficient links and earlier trends.
+    std::vector<bool> keep(operations.size()), used(coefficient_names.size());
+    for (auto it = bound_.rbegin(); it != bound_.rend(); ++it) {
+        const auto& op = operations[it->declaration];
+        if (op.name == name) {
+            plan.output_names = op.outputs;
+            keep[it->declaration] = true;
+        }
+        if (!keep[it->declaration]) continue;
+        for (const auto& input : it->inputs) {
+            if (input.source == Channel::Source::Operation)
+                keep[bound_[input.operation].declaration] = true;
+            if (input.source == Channel::Source::Coefficient) used[input.column] = true;
+        }
+    }
+    for (int j : varying) if (used.at(j))
+        throw std::invalid_argument(name + " depends on " + coefficient_names[j] +
+                                    " which varies within the shared history");
+    plan.rows = rows;
+    plan.data = data;
+    plan.data_names = data_names;
+    for (int j = 0; j < int(used.size()); ++j)
+        if (used[j]) {
+            plan.coefficient_names.push_back(coefficient_names[j]);
+            history->columns.push_back(j);
+        }
+    for (int k = 0; k < int(operations.size()); ++k)
+        if (keep[k]) plan.operations.push_back(operations[k]);
+    plan.compile();
+    plan.prepare(history->scratch);
+    MappingOperation op;
+    op.name = name;
+    op.phase = MappingPhase::Premap;
+    op.outputs = plan.output_names;
+    op.inputs = plan.coefficient_names;
+    return [history, op](std::vector<int> rows) {
+        for (int r : rows) if (r < 0 || r >= history->plan.rows)
+            throw std::invalid_argument("Invalid row in shared history");
+        auto local = op;
+        local.rows = rows.size();
+        local.apply = SharedOperation{history, std::move(rows)};
+        return local;
+    };
+}
+
 void MappingPlan::prepare(MappingScratch& scratch) const {
     if (bound_.size() != operations.size() || outputs_.empty())
         throw std::invalid_argument("mapping is uncompiled");
+    scratch.proposal.reset();
     scratch.inputs.resize(bound_.size());
     scratch.outputs.resize(bound_.size());
     scratch.workspace.resize(bound_.size());
@@ -200,7 +333,10 @@ void MappingPlan::prepare(MappingScratch& scratch) const {
         scratch.inputs[k].resize(bound_[k].representatives.size(), bound_[k].inputs.size());
         const auto& operation = operations[bound_[k].declaration];
         scratch.outputs[k].resize(bound_[k].representatives.size(), operation.outputs.size());
-        scratch.workspace[k] = operation.prepare ? operation.prepare() : nullptr;
+        if (operation.apply.target<SharedOperation>()) {
+            if (!scratch.proposal) scratch.proposal = std::make_shared<ProposalBatch>();
+            scratch.workspace[k] = scratch.proposal;
+        } else scratch.workspace[k] = operation.prepare ? operation.prepare() : nullptr;
     }
 }
 
@@ -243,12 +379,7 @@ void MappingPlan::evaluate_row(const Vec& coefficients, MappingCursor& cursor, i
         row_inputs(coefficients, cursor, k, row);
         bound_[k].step(cursor.inputs[k], cursor.outputs[k].middleRows(row, 1), cursor.workspace[k].get(), row);
     }
-    for (int j = 0; j < int(outputs_.size()); ++j) {
-        const auto& channel = outputs_[j];
-        output(0, j) = channel.source == Channel::Source::Coefficient ? coefficients[channel.column] :
-            channel.source == Channel::Source::Data ? cursor.data(row, channel.column) :
-            cursor.outputs[channel.operation](row, channel.column);
-    }
+    read_row(coefficients, cursor, row, output);
 }
 
 void MappingPlan::advance_row(const Vec& coefficients, MappingCursor& cursor, int row) const {
@@ -265,14 +396,15 @@ std::vector<std::vector<int>> MappingPlan::output_groups(int column) const {
     const auto& channel = outputs_.at(column);
     std::map<uint64_t, int> groups;
     std::vector<std::vector<int>> result;
-    for (int row = 0; row < rows; ++row) {
+    for (int i = 0; i < output_count(); ++i) {
+        const int row = output_rows.empty() ? i : output_rows[i];
         uint64_t key = 0;
         if (channel.source == Channel::Source::Data) key = row_key(data(row, channel.column));
         else if (channel.source == Channel::Source::Operation)
             key = bound_[channel.operation].row_index[row];
         auto entry = groups.emplace(key, int(groups.size()));
         if (entry.second) result.emplace_back();
-        result[entry.first->second].push_back(row);
+        result[entry.first->second].push_back(i);
     }
     return result;
 }
@@ -299,7 +431,12 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
             copy_channel(bound.inputs[j], inputs.col(j), bound.representatives);
         bound.apply(inputs, scratch.outputs[k], scratch.workspace[k].get());
     }
-    Eigen::Map<Mat> result(output, rows, outputs_.size());
+    Eigen::Map<Mat> result(output, output_count(), outputs_.size());
+    if (!output_rows.empty()) {
+        for (int j = 0; j < result.cols(); ++j)
+            copy_channel(outputs_[j], result.col(j), output_rows);
+        return;
+    }
     for (int j = 0; j < static_cast<int>(outputs_.size()); ++j) {
         const auto& channel = outputs_[j];
         if (channel.source == Channel::Source::Coefficient)
@@ -319,7 +456,7 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
 Mat MappingPlan::evaluate(const Vec& coefficients) const {
     MappingScratch scratch;
     prepare(scratch);
-    Mat result(rows, outputs_.size());
+    Mat result(output_count(), outputs_.size());
     evaluate_into(coefficients, scratch, result.data());
     return result;
 }
@@ -331,7 +468,7 @@ std::vector<Mat> MappingPlan::evaluate_batch(const Mat& coefficients) const {
     Vec candidate(coefficients.cols());
     for (int row = 0; row < coefficients.rows(); ++row) {
         candidate = coefficients.row(row).transpose();
-        result.emplace_back(rows, outputs_.size());
+        result.emplace_back(output_count(), outputs_.size());
         evaluate_into(candidate, scratch, result.back().data());
     }
     return result;

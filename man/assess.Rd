@@ -182,7 +182,8 @@ Bayesian model averaging combines model evidence with prior model weights.
 comparison where available.
 
 \code{\link[=predict.byom_fit]{predict()}} selects one model for each complete
-simulated dataset and uses that model's simulator.
+simulated dataset. With several providers, it returns a list of data frames.
+The model choice is shared across frames for each replicate.
 \code{draws()} selects complete draws of the common quantity defined by
 \code{quantity}. For example, two models with different predictors can
 both estimate the mean score for the same set of conditions.

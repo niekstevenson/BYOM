@@ -18,10 +18,13 @@
 // pointwise optionally returns candidate rows by compact observations, before
 // multiplicity weights. Assessment metadata map original observations to these
 // columns. It uses worker-local scratch and is never called by ordinary sampling.
+// propose optionally scores candidates with access to the current inputs.
+// Providers return the same scores as evaluate. The worker is -1 for a full
+// batch. Otherwise only the supplied worker's workspace is available.
 // See examples/custom_likelihood.cpp.
 
 namespace byom {
-inline constexpr char likelihood_pointer_tag[] = "BYOM::Likelihood/4";
+inline constexpr char likelihood_pointer_tag[] = "BYOM::Likelihood/5";
 inline constexpr char simulator_pointer_tag[] = "BYOM::Simulator/1";
 
 // A factor writes its observations directly into the replicated datasets.

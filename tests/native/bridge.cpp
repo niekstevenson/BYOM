@@ -1,6 +1,6 @@
 #include <byom/bridge.hpp>
 #include <byom/kernels.hpp>
-#include "bridge_transport.hpp"
+#include "bridge_transport.h"
 #include <atomic>
 #include <iostream>
 #include <thread>
