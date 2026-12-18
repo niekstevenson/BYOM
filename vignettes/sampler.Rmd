@@ -1,0 +1,578 @@
+---
+title: "How BYOM samples a hierarchical model"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{How BYOM samples a hierarchical model}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+Suppose the estimated condition effect is too small in one chain.
+Should we move the population mean, all the participants' condition
+effects, or both? The answer depends on how precisely each participant's
+data determine the effect.
+
+We'll follow a model through `sample_mcmc()`, derive the updates that
+move these quantities together, and inspect the work the sampler did.
+The example has a Gaussian likelihood so we can calculate several
+answers by hand. BYOM only asks the likelihood for values.
+
+## One fit to follow
+
+Ten participants judge six items in two conditions. The score changes
+by .4 on average in the simulation. We allow the fitted change to vary
+between participants even though the simulated change was constant.
+
+```{r}
+library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp",
+                            package = "BYOM"), echo = FALSE)
+set.seed(12)
+d <- expand.grid(condition = 0:1, participant = factor(1:10), item = factor(1:6))
+score <- with(d, .4 * condition + rnorm(10, 0, .35)[participant] +
+              rnorm(6, 0, .2)[item] + rnorm(nrow(d), 0, .5))
+model <- byom_model(
+  location ~ condition + (1 + condition | participant) + (1 | item),
+  d, likelihood = normal_likelihood(score, sd = .5),
+  fixed_prior_scale = 1, covariance = huang_wand(scale = .3)
+)
+fit <- sample_mcmc(model, iterations = 500, rhat = 1.05, ess = 150,
+                   max_iterations = 1500, cores = 2, seed = 72, progress = FALSE)
+fit$stopping
+```
+
+The C++ example takes one log likelihood per proposed location at a
+given observation. You can inspect it with
+`file.show(system.file("examples", "normal_likelihood.cpp", package = "BYOM"))`.
+More elaborate models can use one likelihood contribution for an
+entire sequence of trials.
+
+## What distribution are we sampling?
+
+For participant $i$, item $j$ and condition $c\in\{0,1\}$, write
+
+$$
+\begin{aligned}
+\alpha_i &= \mu + b_i, & b_i &\sim N_2(0,\Sigma), \\
+\eta_{ijc} &= (1,c)\alpha_i + u_j, & u_j &\sim N(0,\tau^2),\\
+y_{ijc} &\sim N(\eta_{ijc},.5^2).
+\end{aligned}
+$$
+
+$\mu$ contains the fixed intercept and slope, $b_i$ their deviations
+and $\alpha_i$ the participant's combined coefficients. A change to
+$b_i$ affects 12 scores. A change to $u_j$ affects 20. Changing
+$\mu$ alone affects all 120.
+
+In a general model let $f$ index a **likelihood factor**, a contribution
+that can be evaluated on its own. Let $t$ index a random-effects block
+and $g_t(f)$ identify the level contributing to factor $f$. The
+predictor can be a vector. Writing $\beta$ for all fixed coefficients,
+
+$$
+\eta_f=X_f\beta+\sum_t Z_{ft}b_{t,g_t(f)},\qquad
+\pi(\beta,b,\Sigma\mid y)\propto
+\prod_f L_f(\eta_f)\ p(\beta)
+\prod_t\left[p(\Sigma_t)\prod_g N(b_{tg};0,\Sigma_t)\right].
+$$
+
+The fixed coefficients have Gaussian priors. A factor can use just a
+subset of the predictors. BYOM stores the current predictors and log
+likelihoods. To change one block $x$ it forms
+$\eta'_f=\eta_f+D_f(x'-x)$ for the affected factors. The other
+contributions stay in place. On acceptance the proposed values replace
+the corresponding stored values.
+
+If the likelihood evaluates a positive rate as $\exp(\eta)$, a prior
+specified on $\eta$ is already a density in the sampled coordinate.
+There is no extra $\exp(\eta)$ multiplier in the likelihood. A change
+of variables **inside the sampler** has different accounting, as we'll
+see for the transport steps.
+
+## From initialization to retained draws
+
+| Phase | What BYOM learns or does | What ends it |
+|:--|:--|:--|
+| Construction | Finds plausible joint states and local likelihood shapes | Stability of the initial reference distributions |
+| Warmup | Compares local updates and tunes scales and frequencies | Two readiness checks or `warmup` |
+| Adaptation | Fits conditional maps and measures the value of more training | Two reviews without a detectable gain or `adapt` |
+| Final pilots | Calibrates population moves and looks for separated peaks | Completion of the selected pilots |
+| Sampling | Runs the frozen transitions and saves the cold chain endpoints | Requested diagnostics or the retained draw limit |
+
+### Construction
+
+BYOM draws complete states from the prior and retries states with
+nonfinite likelihood. It splits an ensemble in half, fits robust Student
+references to one half and uses them to update the other. Then the
+halves exchange roles. Holding the reference half fixed gives a
+well-defined conditional update. This is the idea behind
+[generalized elliptical slice sampling](https://arxiv.org/abs/1210.7477).
+Unresolved slice proposals for the same factor can be scored together.
+
+Every 50 sweeps BYOM compares the fitted references with those 25
+sweeps earlier. A bootstrap over whole ensemble members estimates how
+much change to expect from fitting noise. Once the change is consistent
+with that noise, the sampler uses the ensemble to initialize chains
+and construct four local quadratics per factor.
+
+### Learn the shape of each likelihood
+
+Near a point $a_f$, approximate the log likelihood by
+
+$$
+\widetilde\ell_f(a_f+\delta)
+=\ell_f(a_f)+r_f^\mathsf{T}\delta
+-\tfrac12\delta^\mathsf{T}Q_f\delta.
+$$
+
+Batched central differences estimate the slope $r_f$ and curvature
+$Q_f$. For $p$ active inputs the axial probes cost $2p$ evaluations
+and the mixed terms cost $4\binom{p}{2}$, giving $2p^2$ per quadratic
+when the centre is cached. BYOM clips negative eigenvalues of $Q_f$
+to zero while keeping the slope. A flat direction in the approximation
+can still point uphill.
+
+During warmup, even a rejected proposal supplies an observed difference
+$\ell_f(\eta'_f)-\ell_f(\eta_f)$. A regularized regression fits the
+error in the predicted differences. Weighting each squared error by
+$(1+|\Delta\ell_f|)^{-2}$ keeps occasional extreme penalties from
+dominating the fit. Later proposals test the candidate before it
+replaces an existing quadratic. The weights affect training only.
+
+### When does training stop?
+
+During warmup, each level can try Metropolis proposals, slice updates
+on a subset of coordinates, or resampling among the current point and
+eight independent candidates. Movement of predictor features at lags
+1, 4 and 16 is scored against the number of likelihood rows used.
+The chains' log scores are averaged within a window. Variation between
+windows supplies the uncertainty in these comparisons.
+
+With adaptation enabled, warmup starts checking after 128 sweeps.
+Two consecutive windows must have maximum split $\widehat R<1.2$ and
+minimum bulk ESS at least $2(d+1)$, where $d$ is the largest fixed
+or local block dimension. The default cap is 500. With `adapt = 0`
+the readiness check also uses folded ESS and changes in tuning.
+
+```{r}
+fit$learning$warmup$history[, c("iteration", "rhat", "bulk_ess", "stable_windows")]
+round(fit$learning$adapt$reviews, 4)
+```
+
+Adaptation uses full-block mapped slice. At the default cap of 4,096
+sweeps, reviews start at 252, then 378, 567, 850 and so on. For the
+likelihood guide the first two thirds of the history supply one long
+fit and two half-length fits. All predict the same later differences.
+A second comparison evaluates population locations and spreads.
+
+For each comparison BYOM takes the long fit's advantage over the better
+short fit in each held-out time block. The reported gain is the average
+advantage minus one standard error across blocks. If neither improves
+and $\widehat R>1.1$, a further comparison replays local Hamiltonian
+moves from the same states and momenta. `NaN` in `hmc_gain` means the
+comparison was skipped.
+
+`refitted` asks whether the candidate beat the current guide.
+`improving` asks whether **more history** helped. A new guide can beat
+the incumbent even when half the training data would have sufficed.
+Two successive reviews with `improving = 0` end adaptation. The
+requested number of retained draws never enters this comparison.
+
+## One ordinary sweep
+
+The sampler first moves fixed effects, then the random-effects blocks
+one at a time, then population parameters and deviations together.
+We'll derive these moves for the participant block. Item effects
+enter the held part of the predictor throughout that block's update.
+
+### 1. Change the population mean without touching the likelihood
+
+Hold $\alpha_i=\mu+b_i$ fixed. Given a prior $\mu\sim N(m_0,V_0)$
+and $G$ participants, completing the square gives
+
+$$
+V_*^{-1}=V_0^{-1}+G\Sigma^{-1},\qquad
+m_*=V_*\left(V_0^{-1}m_0+\Sigma^{-1}\sum_i\alpha_i\right).
+$$
+
+Draw $\mu'\sim N(m_*,V_*)$ and set $b_i'=\alpha_i-\mu'$.
+Every predictor is unchanged. Here is the conditional distribution
+at the first saved state, using the example's $m_0=0$ and $V_0=I$.
+
+```{r}
+alpha <- draws(fit, "combined", "coefficient")$participant[1, 1, , ]
+Sigma <- draws(fit, "covariance", "coefficient")[[1]][1, 1, , ]
+precision <- solve(Sigma)
+V <- solve(diag(2) + nrow(alpha) * precision)
+M <- V %*% precision %*% colSums(alpha)
+cbind(conditional_mean = drop(M), conditional_sd = sqrt(diag(V)),
+      saved_value = draws(fit, "fixed", "coefficient")[1, 1, ])
+```
+
+For $\alpha_i=H_i\beta+b_i$, each level instead contributes
+$H_i^\mathsf{T}\Sigma^{-1}H_i$ to precision and
+$H_i^\mathsf{T}\Sigma^{-1}\alpha_i$ to the precision-weighted mean.
+The compiler checks the design identity that permits this change.
+
+The sampler also proposes fixed coefficients while holding the
+deviations fixed. These proposals change fitted values and require
+scoring. Blocks with an exact recentering step get these extra moves at
+learned frequencies. Fixed-only models can use a fitted transformation
+and generalized elliptical slice directly on the fixed coefficients.
+
+### 2. Update levels conditionally or integrate out the covariance
+
+Conditional on $\Sigma$, the participant prior factors across people.
+Given the items, the likelihood also factors across people. These
+updates can run concurrently. Items then update given the new people.
+Updating people and items simultaneously from their old values would
+reuse the same observations in dependent updates.
+
+The default Huang–Wand prior also permits a **collapsed** update. For
+a block of dimension $d$, degrees of freedom $\nu$ and scales $A_j$,
+
+$$
+a_j\sim IG(1/2,A_j^{-2}),\qquad
+\Sigma\mid a\sim IW_d(\nu+d-1,\,2\nu\operatorname{diag}(1/a_j)).
+$$
+
+Here $IG(s,r)$ has density proportional to $a^{-s-1}\exp(-r/a)$.
+Draw $a_j$ given the current covariance with shape $(\nu+d)/2$
+and $r=A_j^{-2}+\nu(\Sigma^{-1})_{jj}$. Now integrate out $\Sigma$.
+The prior for one participant, given all the others, becomes
+
+$$
+\begin{aligned}
+V_{-i}&=2\nu\operatorname{diag}(1/a_j)+\sum_{k\ne i} b_k b_k^\mathsf{T},\\
+b_i\mid b_{-i},a&\sim t_\kappa(0,V_{-i}/\kappa),\qquad \kappa=\nu+G-1.
+\end{aligned}
+$$
+
+$V_{-i}/\kappa$ is the Student scale matrix. The current participant
+can move without being tied to one draw of $\Sigma$. Each accepted
+change enters the next participant's scatter, so the default collapsed
+scan is sequential. A square-root calculation combines the updated
+prefix and untouched suffix of the scan.
+
+After the levels have moved, restore the covariance from
+
+$$
+\Sigma\mid b,a\sim IW_d\left(\nu+d-1+G,\,
+2\nu\operatorname{diag}(1/a_j)+\sum_i b_i b_i^\mathsf{T}\right).
+$$
+
+The frequency of collapsing is learned separately for each eligible
+block. Under an LKJ prior the sampler conditions on covariance for the
+level updates. The SD priors and the correlation density
+$p(R)\propto |R|^{\eta-1}$ enter a Hamiltonian update of its Cholesky
+factor. A `covariance_model()` supplies its own free coordinates and
+priors.
+
+#### What does `collapsed_batch` change?
+
+For a batch $B$ of size $k$, omit all $k$ levels from the scatter.
+The marginal prior $r_i$ for each proposed level has $\nu+G-k$ degrees
+of freedom. Run reversible local updates concurrently against these
+marginals and their respective likelihoods. The correct joint prior
+$h_B$ still couples the levels. Write
+
+$$
+R(B)=\log h_B(b_B\mid b_{-B},a)-\sum_{i\in B}\log r_i(b_i).
+$$
+
+Accept the batch with probability
+$\min\{1,\exp[R(B')-R(B)]\}$. Local detailed balance cancels the
+likelihoods and proposal terms. The correction costs a determinant
+calculation and no new likelihoods. For $k=1$ it is identically one.
+Larger batches create parallel work at the cost of a shared rejection.
+
+### 3. How one participant actually moves
+
+Let $x$ be the local coefficient block, $C$ everything held fixed
+and $\mathcal F_x$ the affected factors. The conditional target is
+
+$$
+\pi_x(x\mid C)\propto p(x\mid C)
+\prod_{f\in\mathcal F_x} L_f(o_f+D_fx),\qquad
+o_f=\eta_f-D_fx.
+$$
+
+The prior is Gaussian or the collapsed Student above. The subtraction
+in $o_f$ removes the current block. A proposal can therefore depend on
+the other coefficients without depending on the value it replaces.
+
+An affine change gives coordinates $z$. A triangular map $S$ adds
+polynomial shifts based on earlier coordinates, with unit determinant.
+A coordinatewise Yeo–Johnson map $P$ adjusts skewness. In the common
+$z$ coordinates the proposal is a mixture
+
+$$
+q(z\mid C)=\sum_{k=1}^4 w_k\,
+t_{\nu_k}\{T_k(z);m_k(C),V_k(C)\}\,|\det DT_k(z)|.
+$$
+
+| Component | $T_k$ | Degrees of freedom | Where the location comes from |
+|:--|:--|:--:|:--|
+| Learned | $P\circ S$ | 5 | Regression on the held contributions and prior geometry |
+| Guided, fully transformed | $P\circ S$ | 30 | Likelihood quadratic and conditional prior |
+| Guided, shifted | $S$ | 30 | Same calculation before the power map |
+| Guided, affine | Identity | 30 | Same calculation before either nonlinear map |
+
+The guided components calibrate their residuals on discarded states.
+Time splits select regression regularization and mixture weights.
+For each update, BYOM recomputes the conditional locations and scales
+with those fitted rules held fixed.
+
+Let $\pi_z$ denote the target in affine coordinates.
+Draw $h$ uniformly between zero and $\pi_z(z)/q(z)$.
+Try an independent draw $z'$ from $q$ and keep it if
+$\pi_z(z')/q(z')\ge h$. A perfect reference would succeed on every
+attempt. If the attempt fails, retain the height and proceed as follows.
+
+1. Select component $k$ with probability $w_k q_k(z)/q(z)$.
+2. Whiten $T_k(z)$ to a Student vector $v$. Keep its direction and
+   match its radius to a Gaussian radius. In $d$ dimensions
+   $\|v\|^2/d$ follows $F_{d,\nu_k}$ under the reference, so use
+   $\|y\|^2=F_{\chi^2_d}^{-1}(F_{d,\nu_k}(\|v\|^2/d))$, with $F$
+   here denoting a cumulative distribution function.
+3. Draw $\xi\sim N(0,I)$ and follow the ellipse
+   $y(\phi)=y\cos\phi+\xi\sin\phi$. Invert the maps and shrink the
+   angle bracket until the candidate lies above the same height.
+
+Why is this legitimate? At fixed height the desired density is
+$q(z)\,\mathbf 1\{\pi_z(z)/q(z)\ge h\}$. An independent success has
+exactly that density after normalization. The probability of failure
+depends only on the height and held context. Given the component label,
+the Gaussian ellipse preserves the restricted component density by
+[elliptical slice sampling](https://proceedings.mlr.press/v9/murray10a.html).
+The slice test still divides by the **whole mixture**, including the
+power Jacobians. This lets candidates move between regions served by
+different components.
+
+### 4. Move the hierarchy along a ridge
+
+After the local moves, four Gibbs sweeps recenter the hierarchy and
+refresh covariances without changing predictors. Where the design
+allows it, shifts can also transfer a common offset between crossed
+effects while preserving their sum.
+
+To move the fitted values themselves, consider one participant's
+combined intercept $\alpha\sim N(\mu,\tau^2)$ and a likelihood
+guide $N(y;\alpha,s^2)$. Its Gaussian conditional has
+
+$$
+m=\frac{s^2\mu+\tau^2 y}{s^2+\tau^2},\qquad
+v=\frac{s^2\tau^2}{s^2+\tau^2}.
+$$
+
+When the population changes from $(\mu,\tau)$ to $(\mu',\tau')$,
+keep the standardized residual fixed. Propose
+$\alpha'=m'+\sqrt{v'/v}(\alpha-m)$. If only the population mean moves
+by one, $\alpha$ moves by $s^2/(s^2+\tau^2)$.
+
+```{r carry, fig.width=6, fig.height=3.2}
+ratio <- 10^seq(-2, 2, length.out = 200)
+op <- par(mar = c(4, 4, .5, .5))
+plot(ratio, ratio^2 / (1 + ratio^2), type = "l", log = "x", lwd = 2,
+     xlab = "Measurement SD / population SD",
+     ylab = "Change in fitted intercept", col = "#245B79")
+points(1, .5, pch = 16)
+par(op)
+```
+
+A precise participant estimate barely moves. An imprecise estimate
+follows the population. At equal SDs the participant moves halfway.
+The multivariate version uses conditional covariance roots $L_i$,
+
+$$
+b'_i=m'_i+L'_i L_i^{-1}(b_i-m_i),\qquad
+\log |J|=\sum_i\{\log|L'_i|-\log|L_i|\}.
+$$
+
+Here the conditional means refer to **deviations**. The likelihood
+guide chooses a useful path. For a reversible Hamiltonian proposal
+the endpoint log acceptance ratio is
+
+$$
+\Delta\log L+\Delta\log p(\beta,b,\Sigma)+\log|J|-\Delta K,
+$$
+
+where $K$ is kinetic energy, $\Delta$ means proposed minus current,
+and the prior density includes the covariance coordinate Jacobian.
+$\Delta\log L$ uses the supplied likelihood. A poor quadratic can
+lower acceptance even when the numerical integration of the guide is
+very accurate.
+
+BYOM uses several ways to propose the population endpoint.
+
+* **Covariance moves.** Each ordinary sweep uses slice sampling
+  on one covariance coordinate under the guide's marginal density
+  $\widetilde p$. Reversibility gives the log proposal correction
+  $-\Delta\log\widetilde p$ in place of $-\Delta K$ above.
+  Every second ordinary sweep adds a Hamiltonian move with three
+  leapfrog steps using the guide's covariance derivatives. In each
+  move only the endpoint needs the supplied likelihood.
+* **Coordinate transport.** A learned basis includes overlapping
+  fixed effects and covariance coordinates. The sampler shuffles the
+  selected directions and makes two passes. For momentum $p_j$ with
+  density proportional to $\exp(-|p_j|)$, try one step in its signed
+  direction. If the rise $\Delta U$ in the true transformed negative
+  log density is below $|p_j|$, move and set
+  $|p'_j|=|p_j|-\Delta U$. Otherwise stay and reverse the momentum.
+  This [Laplace momentum update](https://arxiv.org/abs/1705.08510)
+  queries the likelihood along the path. A blocked direction can
+  reflect while other coordinates keep moving.
+* **Individual means, scales and learned directions.** Discarded
+  pilots compare movement per likelihood row. For instance, multiplying
+  one SD and all its deviations by the same factor leaves their
+  standardized values unchanged. The Gaussian normalization cancels
+  the effect Jacobian. The prior on the scale and the affected
+  likelihoods still enter the decision.
+
+The tuning targets are `transport_acceptance = .65` for the
+surrogate Hamiltonian move and `coordinate_acceptance = .75` for
+coordinate transport.
+Training uses a single coordinate pass. Persistent disagreement raises
+the allocation to coordinate moves. The schedule and step sizes freeze
+before retention.
+
+## When chains settle in different regions
+
+A good local fit can miss a second peak. BYOM probes conditional
+profiles, looking for peaks with appreciable area on both sides of
+a valley. Where warranted, annealed particle searches supply additional
+starting points for quadratic fits. The profile scores allocate search
+effort. They do not estimate posterior mode probabilities.
+
+For a fitted mixture $q=\sum w_iq_i$, select the source $i$ by its
+responsibility at $x$ and a different destination $j$ with probability
+$w_j/(1-w_i)$. Transfer the standardized residual to that component.
+After cancelling the component determinants against the Jacobian, the
+acceptance ratio is
+
+$$
+\frac{\pi(y)}{\pi(x)}\frac{q(x)}{q(y)}
+\frac{1-w_i}{1-w_j}.
+$$
+
+Here the target includes every factor affected by the block, with
+the other crossed effects held fixed.
+
+A maximum $\widehat R>1.1$ at the last adaptation review activates
+two further procedures. This is an internal training decision,
+separate from `rhat` in the sampling call.
+
+**Local Hamiltonian pilot.** For $\alpha=\mu+b$ let
+$g=\Sigma^{-1}b$. Where the boundary terms vanish, integration by
+parts under the posterior gives
+$E[\nabla\log L]=E[g]$ and
+$\operatorname{Cov}(\nabla\log L,\alpha)
+=\operatorname{Cov}(g,\alpha)-I$.
+Discarded draws estimate a linear force from these identities.
+Pairwise surfaces fitted to cached likelihood values capture residual
+curvature. The pilot compares local trajectories with ordinary sweeps.
+Selected trajectories alternate Gaussian rotations and residual kicks.
+Their Metropolis step scores the true endpoint, prior and kinetic energy.
+
+**Replica exchange.** Each chain gets three additional states with
+targets $p(x)L(x)^\lambda$ for $\lambda<1$. A pilot sets the spacing
+from observed swap rejections. During sampling, each heated state
+updates with probability one quarter per sweep. Neighbouring powers
+exchange states with log ratio
+$(\lambda_i-\lambda_j)(\log L_j-\log L_i)$.
+This uses the cached log likelihoods. Each chain exchanges within its
+own ladder. Only $\lambda=1$ contributes posterior draws.
+
+```{r}
+fit$exploration$powers
+length(fit$exploration$modes)
+fit$local_hmc_frequency
+```
+
+A single power of 1 means the ordinary target ran alone. The
+construction ensemble, proposal histories and pilot runs are
+discarded. Retained chains share read-only fitted proposals. Updating
+a conditional mean from the other variables in the current state is
+part of the frozen transition.
+
+## Read the output
+
+### Agreement and precision
+
+```{r slope-trace, fig.width=7, fig.height=3}
+plot_chains(fit, parameters = 2)
+checks <- diagnostics(fit)
+checks$fixed
+sapply(checks, function(z)
+  c(max_rhat = max(z$rhat), min_bulk_ess = min(z$bulk_ess)))
+```
+
+BYOM splits chains, ranks the pooled values and converts ranks to
+normal scores. The scale diagnostic repeats the calculation after
+folding around the pooled median. The larger $\widehat R$ detects
+disagreement in location or spread. Bulk ESS accounts for serial
+dependence in the rank-normalized draws. See
+[Vehtari et al.](https://arxiv.org/abs/1903.08008).
+
+`iterations` is the minimum per chain. The default requires every
+monitored $\widehat R<1.1$. Optional `ess` sets the minimum bulk ESS
+pooled over chains for **each** quantity. BYOM monitors fixed coefficients,
+deviations and distinct covariance entries, or free coordinates for
+custom covariances. It checks at the minimum with at least six draws,
+then after each 25% extension and at `max_iterations`. Check
+`fit$stopping$reason` to see whether all targets passed together.
+Passing these checks describes agreement in the regions visited.
+
+For a scientific contrast, check its own draws. Here is the condition
+effect for participant 1, conditional on the same item.
+
+```{r}
+slope <- draws(fit, "combined", "coefficient")$participant[, , "1", "condition", drop = FALSE]
+diagnostics(slope)
+quantile(slope, c(.025, .5, .975))
+```
+
+### How many draws went into the mean?
+
+Each ordinary hierarchical sweep contributes four restored Gibbs states
+and the endpoint to `posterior_mean` with weight $1/5$ each. A local
+Hamiltonian sweep with $k$ steps uses weight $1/k$ per corrected state.
+A rejection contributes the state that stayed put. Every sweep still
+has total weight one. `draws()` and `diagnostics()` use one endpoint
+per sweep.
+
+```{r}
+fit$posterior_mean$intermediate_per_chain
+rbind(endpoints = apply(draws(fit, "fixed", "coefficient"), 3, mean),
+      including_intermediates = fit$posterior_mean$fixed)
+```
+
+### Where did the likelihood work go?
+
+```{r}
+cost <- t(vapply(fit$stage_cost, function(x)
+  c(factor_rows = x$factor_rows, observations = x$observation_rows,
+    calls = x$physical_callbacks), numeric(3)))
+cost
+fit$cost[c("mean_rows_per_same_factor_call", "grouped_row_fraction")]
+round(1e6 * min(checks$fixed$bulk_ess) / fit$cost$factor_rows, 1)
+```
+
+One factor row is one candidate for one likelihood factor. A single
+call can score several candidates for that factor. If the factor
+contains 100 trials, eight candidates count as eight factor rows and
+800 observation evaluations. Here the two row counts agree because
+each score is its own factor. The last line reports the lowest
+fixed-effect ESS per million factor rows, including construction,
+training, pilots and rejected proposals. `cores` is the shared thread
+budget across chains and within-chain work.
+
+For a long run, give the model a unique `target_id` and pass a file
+path as `checkpoint`. Recreate the same model, likelihood and settings
+to continue with `resume = TRUE`. Requesting `iterations = 1500`
+after 1,000 saved draws per chain asks for at least 500 more per chain.
+The checkpoint includes the frozen proposals and the state needed
+to continue the schedule.

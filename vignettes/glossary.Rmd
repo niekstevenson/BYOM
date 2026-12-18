@@ -1,0 +1,249 @@
+---
+title: "A glossary of mixed models in BYOM"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{A glossary of mixed models in BYOM}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+Consider a study of reading speed. Each participant reads each text
+once, practises, then reads it again. We write
+
+```{r}
+library(BYOM)
+d <- expand.grid(condition = 0:1, participant = c("P1", "P2"),
+                 item = c("A", "B"))
+model <- byom_model(
+  rate ~ condition + (1 + condition | participant) + (1 | item),
+  d, links = c(rate = "exp")
+)
+summary(model)
+```
+
+Read the formula from left to right. The model parameter is `rate`.
+Practice can change it. Participants can differ in their starting rate
+and in how much they improve. Texts can differ in difficulty.
+
+## From a design to a reading rate
+
+A **predictor** is a recorded or calculated variable used in a
+regression. Here `condition` is 0 on the first reading and 1 on the
+repeat. A **design matrix** gives the weights used to combine
+coefficients for each observation.
+
+```{r}
+X <- design_matrix(~ condition, d[1:2, ])$matrix
+X
+```
+
+The ones in the first column say to include the intercept on both
+readings. The zero and one in the second column say to add the
+practice effect on the second reading only.
+
+A **coefficient** is a number that multiplies a column. Suppose the
+fixed coefficients in one draw are .7 and .2.
+
+```{r}
+beta <- c(intercept = .7, practice = .2)
+cbind(X, log_rate = drop(X %*% beta))
+```
+
+| Term | Meaning in this model |
+|:--|:--|
+| **Intercept** | Value when the predictors are zero. The first log rate is .7. |
+| **Slope** | Change for a one-unit increase in a numeric predictor. Practice adds .2 to the log rate. |
+| **Contrast** | A comparison. The second log rate minus the first is .2. |
+| **Average** | Giving each reading equal weight gives $(.7+.9)/2=.8$ on the log scale. |
+| **Interaction** | A change in an effect. A practice by instruction interaction asks if the practice gain differs between instructions. |
+| **Coding** | How values become design columns. Coding the readings $-.5,+.5$ moves the intercept to .8 and keeps the difference at .2. |
+
+With an exponential transformation the same linear difference of .2
+corresponds to a ratio of $\exp(.2)=1.22$. The difference in words
+per second depends on the starting rate.
+
+### Who shares what?
+
+| Term | Example |
+|:--|:--|
+| **Grouping factor** | `participant` identifies observations sharing one person's deviations. `item` identifies observations sharing one text's deviation. |
+| **Level** | `P1` is one level of `participant`. A condition factor also has levels, even when it only enters the fixed design. |
+| **Crossed** | The same texts appear for different participants. Partial overlap also permits crossing. |
+| **Nested** | If each lab numbers its participants from 1, `lab:participant` identifies the person. Lab A's participant 1 and lab B's participant 1 are different people. |
+| **Fixed effect** | A coefficient shared across levels. Its posterior uncertainty appears across draws. |
+| **Random effect** | A level's deviation from the fixed contribution. A random slope lets the practice effect differ across people. |
+| **Random-effects term** | `(1 + condition | participant)` specifies which deviations each participant has. |
+| **Covariance block** | A collection of deviations whose variances and correlations are modelled together. A block can span several model parameters. |
+| **Combined coefficient** | The fixed coefficient plus the deviation for a given level. |
+
+Let's fill in a single draw for P1 reading text A. Suppose P1 starts
+.1 above the average log rate and improves .05 less than average.
+Text A reduces the log rate by .15.
+
+```{r}
+b <- c(intercept = .1, practice = -.05)
+u <- -.15
+fixed <- drop(X %*% beta)
+random <- drop(X %*% b) + u
+eta <- fixed + random
+data.frame(reading = c("first", "repeat"), fixed, random, eta,
+           words_per_second = exp(eta))
+```
+
+P1's combined coefficients are $(.8,.15)$. Text A's are $(.55,.2)$.
+Each pair includes the fixed part. For a particular trial, add the
+two **deviations** to the fixed part once.
+
+## Three scales
+
+| Scale | What `draws()` returns |
+|:--|:--|
+| **Coefficient** | Numbers multiplying design columns, such as the practice slope. |
+| **Linear** | Weighted sums of coefficients. The full linear predictor is $\eta=X\beta+Zb$, where $Zb$ includes all random contributions. |
+| **Natural** | Parameters after transformation, here rates in words per second. |
+
+A **link** relates the model parameter to the linear predictor.
+BYOM names `links` by the transformation from the predictor to the
+parameter, often called the inverse link. A log link therefore uses
+`"exp"`. Identity leaves the predictor unchanged. Probit and logit
+use `pnorm` and `plogis`. An offset and multiplier can move their
+outputs into an interval, for example $.05+.40\,\Phi(\eta)$ seconds.
+
+A **shared coefficient** enters more than one parameter's design.
+`cbind(early, late) ~ condition` gives the two parameters the same
+linear predictor. Adding `contrast(period)` allows their intercepts
+to differ. A **derived parameter**, such as
+`derive(gap ~ late - early)`, is calculated from other parameters.
+It adds no free coefficient.
+
+## Population variation and posterior uncertainty
+
+A **population** describes possible new levels of a grouping factor.
+There are two populations here, readers and texts. A **population
+parameter** such as a mean or a covariance describes that distribution.
+A **draw** is one joint set of values for the unknowns.
+
+Suppose at one draw the first log rate has fixed value .7, reader
+SD .3 and text SD .2. For independent Gaussian deviations,
+
+```{r}
+c(at_zero_deviations = exp(.7),
+  mean_over_readers_and_texts = exp(.7 + (.3^2 + .2^2) / 2))
+```
+
+| Question | Quantity |
+|:--|:--|
+| What is the rate when both deviations are zero? | **Fixed** natural value. |
+| What is P1's rate on A? | **Combined** natural value for that row. |
+| What is the expected rate across new readers and texts at this draw? | **Population mean**. |
+| How much do readers differ after averaging over texts? | **Participant variance**. Its square root is the participant standard deviation (SD). |
+| Do faster readers tend to improve more? | **Covariance** between starting rate and gain. Its sign gives the direction. Dividing by both SDs gives the **correlation**. |
+| What is our estimate of the population mean given the data? | **Posterior mean** of the population means, obtained by averaging over posterior draws. |
+| How uncertain is that estimate? | Summarize the spread across posterior draws, for example with a **credible interval** between the 5th and 95th percentiles. |
+
+**Marginalizing** means averaging over something. Specify what gets
+averaged. `draws(fit, "mean", formula = ~ condition)` integrates over
+new readers and texts within each condition. `draws(fit, "combined",
+formula = ~ condition | participant)` keeps the fitted readers and
+averages over their observed texts. See `vignette("mapping", package = "BYOM")`
+for the complete table of selections and scales.
+
+## What goes into the fit?
+
+| Term | Meaning |
+|:--|:--|
+| **Observation** | A recorded unit, such as a trial. A choice and response time can form one observation. |
+| **Likelihood** | The probability or density assigned to the observed data as a function of the unknowns. |
+| **Likelihood factor** | A contribution that can be evaluated separately. One factor may score a single trial or a complete learning sequence. |
+| **Provider** | Compiled code that evaluates one or more factors. A **callback** is one invocation. It may evaluate a batch of proposed values. |
+| **Prior** | Distribution of unknowns before observing these data. A prior draw includes the dependence implied by the model. |
+| **Posterior** | Distribution of unknowns given the data, proportional to likelihood times prior. |
+| **Partial pooling** | Participants inform one another through the estimated population. A participant with little information is generally pulled further towards the fitted population mean. |
+| **Simulator** | Code that generates observations given parameter values. `predict()` uses it to repeat the experiment. |
+
+Use `byom_model()` for formulas with one design row per likelihood
+factor. `coefficient_model()` passes whole vectors to a provider
+that uses them across observation rows. `byom_graph()` accepts
+explicit blocks, memberships and matrices. `mixed()` organizes the
+regressions by grouping factor.
+
+A **prior target** in `prior_template()` can describe a fixed
+parameter in meaningful units, such as a 30 ms change, or a
+`coefficient()` on its fitted scale. A **covariance prior** describes
+variation between levels. Under `huang_wand()`, SDs have half-Student
+marginals and can depend on correlations. `lkj()` specifies the
+correlation distribution independently of the SD priors.
+`covariance_model()` expresses a covariance matrix through named
+parameters, for example a shared SD across several slopes.
+
+## Reading a sampler report
+
+| Term | Interpretation |
+|:--|:--|
+| **Chain** | A sequence of joint states generated by Markov chain Monte Carlo (MCMC). |
+| **Sweep** | A pass through the scheduled updates. BYOM saves one endpoint per retained iteration. |
+| **Proposal** | A possible new value. A rejected proposal leaves the current value in place. |
+| **Guide** | An approximation to the shape of a log likelihood used to construct proposals. |
+| **Transport** | A change of coordinates that moves related quantities together. A participant with little information can move along with the population mean. |
+| **Conditional update** | An update holding other unknowns at their current values. |
+| **Collapsed update** | An update that integrates out another unknown, here a covariance matrix, and restores it afterwards. |
+| **Warmup and adaptation** | Discarded phases that tune the transitions. Their lengths can differ between fits. |
+| **Tempering** | Exploring flatter versions of the likelihood to help move between separated regions. The cold state uses the full likelihood. |
+| **Split $\widehat R$** | Compares within-chain and between-chain variation after splitting chains. Values near 1 indicate agreement. |
+| **Bulk effective sample size (ESS)** | Estimated number of independent draws carrying similar information about the centre of a distribution. It accounts for serial dependence. |
+| **Monte Carlo standard error (MCSE)** | Uncertainty in a numerical estimate from finite simulation. More effective draws reduce this error even when posterior uncertainty stays the same. |
+| **Checkpoint** | Saved state for continuing sampling with the same model and proposal settings. |
+
+`diagnostics(fit)` reports agreement and precision by quantity.
+`fit$stopping` records the reason sampling ended. See
+`vignette("sampler", package = "BYOM")` for the transition equations.
+
+## Testing, predicting and comparing
+
+**Hypothesis.** `hypothesis(fit, rate ~ condition)` tests whether
+the fixed linear change is zero. The **Savage–Dickey ratio** divides
+posterior density by prior density at the specified value. The
+resulting $BF_{01}$ favours the equality when greater than one.
+The remaining parameters under the equality have their conditional
+prior from the full model. For example, a zero fixed slope still
+allows people to differ in their slopes.
+
+**Predictive unit.** A holdout states what must be predicted.
+`~ participant` leaves out a person. `~ participant:item` leaves out
+one pairing. `~ participant + item` with K-fold prediction holds
+out both sets of levels and scores their intersection.
+
+| Term in `assess()` or `compare()` | Meaning |
+|:--|:--|
+| **ELPD** | Expected log predictive density. Higher values indicate better prediction. Information criteria often report $-2$ times this score, so lower is better. |
+| **PSIS-LOO** | Approximates leave-one-out prediction by reweighting the full fit. Pareto $k$ diagnoses unstable weights. `reloo = TRUE` refits for flagged units. |
+| **WAIC** | Estimates predictive accuracy from posterior log likelihoods and their variation. |
+| **DIC and approximate BPIC** | Add a penalty to mean deviance, where deviance is $-2$ times the log likelihood. BYOM's approximate BPIC doubles the DIC penalty. |
+| **K-fold** | Splits the units into folds. Each fold is predicted from a fit to the remainder. |
+| **Leave-future-out** | Fits the past, predicts a future window and advances the training cutoff. |
+| **Evidence** | Likelihood averaged over the full prior. `bridge_sampling()` estimates it. The prior affects the result. `assess()` reports $-2$ times the log evidence. |
+
+**Stacking** chooses model weights to predict held-out data well.
+**Bayesian model averaging** combines evidence with prior model
+probabilities to obtain posterior model probabilities. Both can
+average predictions or a quantity with the same interpretation in
+each model.
+
+## Checking a generative model
+
+**Parameter recovery** asks whether fits to simulated datasets recover
+their generating values. **Coverage** is the proportion of repeated
+intervals containing those values. **Simulation-based calibration**
+(SBC) draws the generating values from the prior and checks where they
+rank among draws from the corresponding fits. With independent,
+calibrated posterior draws those ranks are uniform across replications.
+
+In an **ECDF difference** plot, the empirical cumulative distribution
+of the ranks is plotted minus the uniform reference. A value of .06
+at .5 means that 56% of the ranks fall at or below the midpoint. The adjusted
+binomial bands apply across all plotted percentiles for one quantity.
+They narrow near the ends because the fraction of ranks near either
+extreme varies less across experiments.

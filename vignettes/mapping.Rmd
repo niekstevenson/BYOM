@@ -1,0 +1,315 @@
+---
+title: "Mapping posterior draws in BYOM"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{Mapping posterior draws in BYOM}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+Does practice increase a person's reading rate? What is the average
+gain in the population? Do fast readers gain more? All three questions
+can be answered from the same fit. They require different operations
+on the draws.
+
+## Choose the quantity, then the scale
+
+`draws(fit, selection, scale, formula)` evaluates each request
+separately for every joint draw. Read across the table to follow the
+same quantity from the fitted coefficients to the parameter's units.
+
+| `selection` | `"coefficient"` | `"linear"` | `"natural"` |
+|:--|:--|:--|:--|
+| `"fixed"` | Fixed coefficients $\beta$ | Fixed predictor $X\beta$ | Parameter at zero deviations $h(X\beta)$ |
+| `"random"` | Deviations $b$ | Contribution $Zb$ | Undefined on its own |
+| `"combined"` | Fixed coefficients plus deviations for each grouping factor | Full predictor $\eta=X\beta+Zb$ | Full parameter $h(\eta)$ |
+| `"mean"` | Fixed coefficients | Population mean of $\eta$ | Population mean of $h(\eta)$ |
+| `"variance"` | Variances of deviations | Variances of predictors | Variances of parameters |
+| `"covariance"` | Covariances of deviations | Covariances of predictors | Covariances of parameters |
+| `"correlation"` | Correlations of deviations | Correlations of predictors | Correlations of parameters |
+
+`draws(fit)` gives `"combined"` on the natural scale. The natural
+scale is the default except for `"random"`, which gives coefficients
+without a formula and linear contributions with one. A random slope
+of .2 on a log scale has no single additive effect in words per second.
+We'll calculate the change at each person's own starting rate.
+
+## A crossed experiment
+
+Ten readers each read six texts twice. Condition 0 is the first
+reading and 1 is the repeat. Let $b_{0i}$ and $b_{1i}$ be reader $i$'s
+deviations and $u_j$ the effect of text $j$. Our model is
+
+$$
+\eta_{ijc} = \beta_0 + c\beta_1 + b_{0i} + cb_{1i} + u_j,
+\qquad \log y_{ijc} \sim N(\eta_{ijc}, .25^2).
+$$
+
+The fitted reading rate $\exp(\eta_{ijc})$ is the median for repeated
+measurements at that setting. The example likelihood and simulator
+shipped with BYOM work directly on log measurements. `links` tells
+`draws()` how to report a rate.
+
+```{r}
+library(BYOM)
+Rcpp::sourceCpp(system.file("examples", "normal_likelihood.cpp",
+                            package = "BYOM"), echo = FALSE)
+set.seed(14)
+d <- expand.grid(condition = 0:1, participant = paste0("P", 1:10),
+                 item = paste0("I", 1:6))
+log_rate <- with(d, .6 + .25 * condition +
+  rnorm(10, 0, .35)[participant] + condition * rnorm(10, 0, .18)[participant] +
+  rnorm(6, 0, .2)[item] + rnorm(nrow(d), 0, .25))
+model <- byom_model(
+  rate ~ condition + (1 + condition | participant) + (1 | item),
+  d, links = c(rate = "exp"),
+  likelihood = normal_likelihood(log_rate, sd = .25),
+  simulator = normal_simulator(sd = .25),
+  fixed_prior_scale = .7, covariance = lkj(2, half_normal(.35))
+)
+fit <- sample_mcmc(model, iterations = 500, max_iterations = 1500,
+                   cores = 2, seed = 72, progress = FALSE)
+fit$stopping[c("reason", "iterations", "max_rhat")]
+```
+
+## Reconstruct one trial
+
+The first two dimensions of every draw array are chain and iteration.
+Take the first draw and inspect the first reader, text and condition.
+
+```{r}
+beta <- draws(fit, "fixed", "coefficient")[1, 1, ]
+b <- draws(fit, "random")
+names(b)
+reader <- b[[1]][1, 1, "P1", ]
+item_effect <- b[[2]][1, 1, "I1", ]
+rbind(fixed = unname(beta), deviation = reader,
+      combined = draws(fit, "combined", "coefficient")$participant[1, 1, "P1", ])
+
+cbind(d[1:2, ],
+      manual = exp(beta[1] + reader[1] + item_effect + (0:1) * (beta[2] + reader[2])),
+      mapped = draws(fit)[1, 1, 1:2, "rate"])
+```
+
+`"random"` gives one coefficient array per random-effects block.
+`"combined"` gives one per grouping factor. The item array includes
+the same fixed slope as the participant array because texts have no
+slope deviations. Adding these two arrays would count the fixed effects
+twice. On the linear scale BYOM includes each contribution once.
+
+```{r}
+cbind(random = draws(fit, "random", "linear")[1, 1, 1:2, "rate"],
+      combined = draws(fit, "combined", "linear")[1, 1, 1:2, "rate"])
+```
+
+For a `coefficient_model()`, `coefficient_draws()` gives the actual
+vectors passed to the observation design. With crossed effects this
+gives one vector per observed combination of levels.
+
+## Compare a person's two readings
+
+With no formula, combined draws keep every original row. A formula
+identifies what to keep separate while averaging. It applies after
+the design, on the requested scale.
+
+| Formula | Combined and random | Population summaries |
+|:--|:--|:--|
+| `~ condition` | Each reader and text pair by condition | Each condition |
+| `~ condition | participant` | Each reader by condition, averaged over their texts | Select participant variation |
+| `~ 1` | Each pair averaged over conditions | Average over conditions |
+| `~ A * B` | Each pair at each observed combination | Each observed combination |
+
+Omit the bar for `"fixed"` and `"mean"`. Use `~ condition | lab + participant`
+when participant numbers repeat across labs. Each distinct combination
+of omitted predictors gets equal weight. Repetitions within that
+combination share its weight. For coefficients, there's no averaging
+formula because the design hasn't been applied yet.
+
+```{r reader-change, fig.width=6, fig.height=3.6}
+readers <- draws(fit, "combined", "natural", ~ condition | participant)
+gain <- function(x) x[, , "condition=1", "rate"] - x[, , "condition=0", "rate"]
+intervals <- vapply(readers, function(x)
+  quantile(gain(x), c(.05, .5, .95)), numeric(3))
+
+id <- order(intervals[2, ])
+i <- seq_along(id)
+op <- par(mar = c(4, 3, 1, .5))
+plot(intervals[2, id], i, xlim = range(0, intervals), yaxt = "n",
+     pch = 16, xlab = "Gain in words per second", ylab = "")
+axis(2, i, levels(d$participant)[id], las = 1, tick = FALSE)
+segments(intervals[1, id], i, intervals[3, id], i)
+abline(v = 0, lty = 2, col = "grey50")
+par(op)
+```
+
+The points are posterior medians. Each line contains the central 90%
+of that reader's gains. We transformed each text's rate before averaging.
+Exponentiating a reader's average log rate would give a geometric mean.
+
+## A reader with zero deviations or the population average?
+
+For each draw, let $f_c=\beta_0+c\beta_1$. Let $P$ and $T$ be the
+two-by-two covariance matrices of the reader and text contributions
+to the log rates. New readers and texts are independent given the
+population parameters. The corresponding mean rate is
+
+$$
+m_c = \exp\{f_c + (P_{cc}+T_{cc})/2\}.
+$$
+
+The fixed rate is $\exp(f_c)$. The population mean includes the
+extra contribution of high rates in the right tail. We can reconstruct
+both values using only the first draw's population parameters.
+
+```{r}
+fixed <- draws(fit, "fixed", "natural", ~ condition)$all
+population <- draws(fit, "mean", "natural", ~ condition)$all
+V <- draws(fit, "covariance", "linear", ~ condition)
+P <- V$participant[1, 1, , "rate", , "rate"]
+T <- V$item[1, 1, , "rate", , "rate"]
+m <- fixed[1, 1, , "rate"] * exp(diag(P + T) / 2)
+rbind(fixed = fixed[1, 1, , "rate"], manual = m,
+      population = population[1, 1, , "rate"])
+
+rbind(zero_deviations = quantile(gain(fixed), c(.05, .5, .95)),
+      new_levels = quantile(gain(population), c(.05, .5, .95)))
+```
+
+For the arithmetic mean of **observed** rates in this particular
+measurement model, multiply $m_c$ by $\exp(.25^2/2)$ as well.
+The simulator adds this measurement variation when it generates data.
+
+## Do fast readers gain more?
+
+First average each reader's rates over the text population. The
+covariance across readers of those two averages is
+$C_{cd}=m_cm_d\{\exp(P_{cd})-1\}$. Swapping $P$ for $T$ gives the
+text covariance. Using $P+T$ gives the covariance for new pairs.
+On the natural scale the pair covariance can exceed the sum of
+the two separate contributions.
+
+```{r}
+C <- draws(fit, "covariance", "natural", ~ condition | participant)$participant
+C[1, 1, , "rate", , "rate"]
+outer(m, m) * expm1(P)
+draws(fit, "correlation", "natural")$participant[1, 1, , "rate", , "rate"]
+```
+
+The last correlation is between the first and second **rates**.
+To relate the first rate to the **gain**, use
+$\operatorname{Cov}(Y_0,Y_1-Y_0)=C_{01}-C_{00}$ and
+$\operatorname{Var}(Y_1-Y_0)=C_{11}+C_{00}-2C_{01}$.
+
+```{r}
+v0 <- C[, , 1, 1, 1, 1]
+v1 <- C[, , 2, 1, 2, 1]
+cross <- C[, , 1, 1, 2, 1]
+rho <- (cross - v0) / sqrt(v0 * (v1 + v0 - 2 * cross))
+quantile(rho, c(.05, .5, .95))
+mean(rho > 0)
+```
+
+In this simulation, `r round(100 * mean(rho > 0), 1)`% of draws give
+a positive association. We simulated independent intercepts and slopes
+on the **log** scale. On the rate scale the same percentage gain
+adds more words per second for a fast reader.
+
+An average also needs the cross term. For equal weights its
+variance is $(C_{00}+2C_{01}+C_{11})/4$.
+
+```{r}
+c(manual = sum(C[1, 1, , 1, , 1]) / 4,
+  mapped = draws(fit, "variance", formula = ~ 1)$participant[1, 1, 1, 1])
+```
+
+## New readers, familiar texts
+
+`regenerate` draws new deviations using each draw's covariance. Each
+new reader keeps their deviations across both conditions and all texts.
+Use `"item"` to reverse the roles, or `c("participant", "item")` to
+replace both populations' fitted levels.
+
+```{r}
+new <- draws(fit, regenerate = "participant", seed = 21)
+quantile(new[, , 1, "rate"], c(.05, .5, .95))
+replicate_data <- predict(fit, n_post = 10, regenerate = "participant", seed = 21)
+head(transform(replicate_data, observed_rate = exp(score)))
+```
+
+Regeneration simulates a finite experiment. `"mean"` integrates over
+the population. `predict()` generates observations and returns one
+table per simulator when the model has several components.
+
+## Different designs and transformations in one matrix
+
+Suppose a comprehension probability accompanies each reading rate.
+A single participant block lets ability covary with speed and practice.
+We can explore the joint prior before writing a likelihood.
+
+```{r}
+both <- byom_model(
+  mixed(participant = list(rate ~ condition, comprehension ~ 1)),
+  d, links = c(rate = "exp", comprehension = "logit"),
+  fixed_prior_scale = .4, covariance = lkj(2, half_normal(.3))
+)
+p <- sample_prior(both, 10, seed = 8, effects = FALSE)
+draws(p, "correlation")$participant[1, 1, , ]
+draws(p, "correlation", formula = ~ 1)$participant[1, 1, 1, , 1, ]
+```
+
+The first matrix has one row per distinct parameter and design
+combination. Averaging conditions leaves two quantities. In the second
+matrix the indices of 1 select the one averaged condition on each
+axis. The open indices select both parameters. When parameters
+share rows, BYOM keeps separate row and parameter dimensions. The same
+rule applies to components with different designs in a joint model.
+
+Identity, exponential, probit and logit links support population
+moments. BYOM uses analytic formulas where available and deterministic
+integration for logit moments and pairs of probits. A linear combination
+`post_transform = A` acts on linked means and covariances as
+$Am$ and $ACA^\mathsf{T}$. A linear `derive(gap ~ late - early)`
+also supports population moments. For nonlinear definitions, use
+fixed or combined draws to evaluate the definition at each draw.
+For custom observation mappings, population moments describe the
+underlying Gaussian design and links before any learning history or
+likelihood bounds.
+
+### Ordered times with a positive gap
+
+Give two positive quantities a joint prior, then report the first
+time and the sum of the two. The second coefficient now describes a
+log gap. The lower triangular matrix adds the gap after exponentiation.
+
+```{r}
+A <- rbind(early = c(1, 0), late = c(1, 1))
+colnames(A) <- rownames(A)
+times <- byom_model(
+  mixed(participant = list(early ~ 1, late ~ 1)), d,
+  links = "exp", post_transform = A, fixed_prior_scale = .3,
+  covariance = lkj(2, half_normal(.25))
+)
+p <- sample_prior(times, 5, seed = 6)
+C <- draws(p, "covariance")$participant[1, 1, 1, , 1, ]
+C
+gap <- c(-1, 1)
+drop(t(gap) %*% C %*% gap)
+```
+
+The last line recovers the population variance of the gap from the
+reported times. It includes their covariance.
+
+## Compare prior and posterior on the same scale
+
+```{r rate-prior, fig.width=7, fig.height=4.3}
+plot_posterior(fit, "fixed", "natural", ~ condition, prior = TRUE,
+               xlim = c(0, 6))
+```
+
+The dashed curves show the prior on the two fixed rates. Use
+`plot_chains(fit, "fixed", "natural", ~ condition)` to inspect their
+chains. Both plotting functions also accept `parameters` to select
+panels.

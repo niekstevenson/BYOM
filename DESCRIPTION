@@ -17,7 +17,7 @@ License: GPL-3
 Encoding: UTF-8
 Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo,
     nleqslv, qrng, rlang
-Suggests: knitr, jsonlite
+Suggests: knitr, jsonlite, rmarkdown
 VignetteBuilder: knitr
 LinkingTo: Rcpp, RcppEigen, BH, RcppParallel
 SystemRequirements: C++17
