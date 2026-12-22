@@ -172,7 +172,7 @@ QuadraticGuide fit_pairs(const Vec& center, const Vec& slope, const Mat& curvatu
 } // namespace
 
 QuadraticGuide fit_quadratic_pairs(const QuadraticGuide &chart, int factor,
-                                   const std::deque<PaidPair> &pairs) {
+                                   const ProposalPairs &pairs) {
   const Vec& center = chart.anchors[factor];
   auto pair = [&](int i, Vec& direction, Vec& midpoint) {
     const auto& x = pairs[i];
@@ -219,7 +219,7 @@ void archive_pairs(GuideFactorHistory &h) {
     h.archive_initialized = true;
   }
   const int previous = h.archive.size(), total = previous + h.window.size();
-  auto pair_at = [&](int i) -> PaidPair & {
+  auto pair_at = [&](int i) {
     return i < previous ? h.archive[i] : h.window[i - previous];
   };
   // Keep the first occurrence of each undirected pair, in arrival order.
@@ -250,11 +250,15 @@ void archive_pairs(GuideFactorHistory &h) {
     }
   }
   const int n = source.size(), keep = std::min(n, GuideController::capacity);
-  std::vector<PaidPair> archive;
-  archive.reserve(keep);
+  ProposalPairs archive;
+  archive.data.resize(2 * p + 2, keep);
+  auto save = [&](int i) {
+    auto pair = pair_at(i);
+    archive.set(archive.count, pair.old_value, pair.new_value, pair.old_log, pair.new_log, keep);
+  };
   if (n == keep) {
     for (int i : source)
-      archive.push_back(std::move(pair_at(i)));
+      save(i);
   } else {
     // Farthest-first selection only needs the nearest distance for each remaining pair.
     Vec norm = geometry.leftCols(n).colwise().squaredNorm().transpose();
@@ -262,7 +266,7 @@ void archive_pairs(GuideFactorHistory &h) {
     Eigen::Index i;
     norm.minCoeff(&i);
     for (int k = 0; k < keep; ++k) {
-      archive.push_back(std::move(pair_at(source[i])));
+      save(source[i]);
       if (k + 1 == keep)
         break;
       nearest[i] = neg_inf;
@@ -277,11 +281,11 @@ void archive_pairs(GuideFactorHistory &h) {
   }
   h.archive = std::move(archive);
 }
-Vec losses(const QuadraticGuide &chart, int f, const std::vector<PaidPair> &pairs) {
-  Vec result(pairs.size());
-  for (size_t i = 0; i < pairs.size(); ++i) {
-    const auto &p = pairs[i];
-    result[i] = overlap_loss(p.new_log - p.old_log - chart.difference(f, p.old_value, p.new_value));
+Vec losses(const QuadraticGuide &chart, int f, const ProposalPairs &pairs) {
+  Vec result = chart.differences(f, pairs);
+  for (int i = 0; i < pairs.size(); ++i) {
+    const auto p = pairs[i];
+    result[i] = overlap_loss(p.new_log - p.old_log - result[i]);
   }
   return result;
 }
@@ -292,10 +296,16 @@ void swap_factor(QuadraticGuide &a, int i, QuadraticGuide &b, int j) {
 }
 } // namespace
 
-double QuadraticGuide::difference(int factor, const Vec &old_value, const Vec &new_value) const {
-  const Vec delta = new_value - old_value,
-            midpoint = .5 * (old_value + new_value) - anchors[factor];
-  return delta.dot(gradients[factor] - precisions[factor] * midpoint);
+Vec QuadraticGuide::differences(int f, const ProposalPairs &pairs) const {
+  Vec result(pairs.size()), delta, midpoint, product;
+  for (int i = 0; i < pairs.size(); ++i) {
+    const auto p = pairs[i];
+    delta = p.new_value - p.old_value;
+    midpoint = .5 * (p.old_value + p.new_value) - anchors[f];
+    product.noalias() = precisions[f] * midpoint;
+    result[i] = delta.dot(gradients[f] - product);
+  }
+  return result;
 }
 Conditional QuadraticGuide::conditional(const Vec &current, const Mat &prior_precision,
                                         const Vec &prior_mean, const std::vector<Mat> &designs,
@@ -473,26 +483,16 @@ void GuideController::observe(int factor, const Mat &old_values, const Mat &new_
       ++h.unsupported;
       continue;
     }
-    PaidPair pair;
-    if (h.recent.size() == capacity) {
-      pair = std::move(h.recent.front());
-      h.recent.pop_front();
-    }
-    pair.old_value = old_values.row(i).transpose();
-    pair.new_value = new_values.row(i).transpose();
-    pair.old_log = old_logs[i];
-    pair.new_log = new_logs[i];
+    auto store = [&](ProposalPairs& pairs, int j) {
+      pairs.set(j, old_values.row(i).transpose(), new_values.row(i).transpose(),
+                old_logs[i], new_logs[i], capacity);
+    };
+    store(h.recent, h.recent.size());
     const long long arrival = h.window_seen++;
     const long long chosen =
         arrival < capacity ? arrival : std::uniform_int_distribution<long long>(0, arrival)(rng);
-    if (chosen < capacity) {
-      if (chosen >= static_cast<long long>(h.window.size()))
-        h.window.push_back(pair);
-      else
-        h.window[chosen] = pair;
-    }
+    if (chosen < capacity) store(h.window, chosen);
     ++h.seen;
-    h.recent.push_back(std::move(pair));
   }
 }
 void GuideController::update(bool final, int cores) {
@@ -564,15 +564,13 @@ void GuideController::update(bool final, int cores) {
       h.pending_ready = true;
       ++h.attempts;
     }
-    h.window.clear();
+    h.window.count = 0;
     h.window_seen = 0;
   });
 }
 void GuideController::finish() {
   for (auto& h : history) {
-    h.recent.clear();
-    h.window.clear(); h.window.shrink_to_fit();
-    h.archive.clear(); h.archive.shrink_to_fit();
+    h.recent = {}; h.window = {}; h.archive = {};
     h.pending = {};
     h.archive_center.resize(0); h.archive_scale.resize(0);
     h.pending_ready = h.archive_initialized = false;

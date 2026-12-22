@@ -103,6 +103,10 @@ const byom::MappingAPI *native_mapping_api() {
         [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r) { p->advance_row(v, c, r); },
         [](const byom::MappingPlan* p, const std::string& name, const std::vector<int>& varying) {
             return p->share(name, varying);
+        },
+        [](const byom::MappingPlan* p) { return p->differentiable(); },
+        [](const byom::MappingPlan* p, byom::MappingScratch& s, const double* seed, byom::Vec& g) {
+            p->pullback(s, seed, g);
         }};
     return &api;
 }
@@ -120,7 +124,7 @@ List byom_r::coefficient_report(const byom::Model& model, const List& spec) {
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_8", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_9", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]

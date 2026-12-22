@@ -1,6 +1,5 @@
 #include <byom/bridge_evaluator.hpp>
 #include <byom/parallel.hpp>
-#include <atomic>
 
 namespace byom {
 
@@ -25,24 +24,10 @@ void BatchLikelihood::evaluate_chunk(const Mat& packed, int f, int begin, int co
     const auto& factor = model_.factors[f];
     const auto& provider = providers_[factor.evaluator];
     const Mat& input = plans_.inputs(f, packed.middleRows(begin, count), scratch);
-    auto& used = scratch.used;
-    used.factor_rows += count;
-    used.observation_rows += uint64_t(count) * factor.observations;
-    ++used.physical_callbacks;
-    ++used.logical_factor_calls;
-    if (count > 1) used.same_factor_grouped_rows += count;
-    const auto start = std::chrono::steady_clock::now();
-    try {
-        values_.col(f).segment(begin, count) =
-            native ? provider.evaluate_worker(factor.data_index, input, worker)
-                   : provider.evaluate(factor.data_index, input);
-    } catch (...) {
-        used.callback_seconds +=
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        throw;
-    }
-    used.callback_seconds +=
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    LikelihoodCall call(scratch.used, count, factor.observations);
+    values_.col(f).segment(begin, count) =
+        native ? provider.evaluate_worker(factor.data_index, input, worker)
+               : provider.evaluate(factor.data_index, input);
 }
 
 const Mat& BatchLikelihood::factors(const Mat& packed) {
@@ -61,13 +46,9 @@ const Mat& BatchLikelihood::factors(const Mat& packed) {
                 evaluate_chunk(packed, f, begin, std::min(chunk_size, rows - begin), 0, false);
 
         const int tasks = int(native_.size()) * chunks;
-        std::atomic<int> next{0};
-        parallel_for(cores_, std::min(cores_, tasks), [&](int worker) {
-            for (int task = next.fetch_add(1, std::memory_order_relaxed); task < tasks;
-                 task = next.fetch_add(1, std::memory_order_relaxed)) {
-                const int f = native_[task / chunks], begin = (task % chunks) * chunk_size;
-                evaluate_chunk(packed, f, begin, std::min(chunk_size, rows - begin), worker, true);
-            }
+        parallel_tasks(cores_, tasks, [&](int worker, int task) {
+            const int f = native_[task / chunks], begin = (task % chunks) * chunk_size;
+            evaluate_chunk(packed, f, begin, std::min(chunk_size, rows - begin), worker, true);
         });
     } catch (...) {
         record();

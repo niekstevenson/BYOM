@@ -13,13 +13,14 @@ struct Candidate {
   Vec value;
   double log_correction;
 };
+struct ProposalPairs;
 struct QuadraticGuide {
   std::vector<Vec> anchors, gradients;
   std::vector<Mat> precisions;
   Conditional conditional(const Vec &current, const Mat &prior_precision, const Vec &prior_mean,
                           const std::vector<Mat> &designs, const std::vector<int> &factors,
                           const Mat &predictors) const;
-  double difference(int factor, const Vec &old_value, const Vec &new_value) const;
+  Vec differences(int factor, const ProposalPairs&) const;
   template <class A> void serialize(A &a) { a(anchors, gradients, precisions); }
 };
 struct Guide {
@@ -55,17 +56,43 @@ Guide fit_quadratic(Scorer &, const State &, int components = 4,
                     Stage stage = Stage::construction,
                     const std::vector<int> &selected = {});
 
-struct PaidPair {
-  Vec old_value, new_value;
-  double old_log = 0, new_log = 0;
-  template <class A> void serialize(A &a) { a(old_value, new_value, old_log, new_log); }
+// Two endpoints and their log likelihoods occupy one column. Only the recent
+// history wraps. Row order matters when the guide is fitted or checkpointed.
+struct ProposalPairs {
+  struct Pair {
+    Eigen::Map<const Vec> old_value, new_value;
+    double old_log, new_log;
+  };
+  Mat data;
+  int count = 0, first = 0;
+  int size() const { return count; }
+  bool empty() const { return count == 0; }
+  Pair operator[](int i) const {
+    const int p = data.rows() / 2 - 1;
+    const double* x = data.col((first + i) % count).data();
+    return {Eigen::Map<const Vec>(x, p), Eigen::Map<const Vec>(x + p, p), x[2*p], x[2*p+1]};
+  }
+  template<class X, class Y>
+  void set(int i, const X& x, const Y& y, double a, double b, int limit) {
+    if (i == count) {
+      if (count == limit) {
+        i = first;
+        first = (first + 1) % count;
+      } else {
+        if (count == data.cols())
+          data.conservativeResize(2 * x.size() + 2, std::min(limit, std::max(8, count * 2)));
+        ++count;
+      }
+    }
+    data.col(i) << x, y, a, b;
+  }
+  void serialize(class Writer&);
+  void serialize(class Reader&);
 };
-QuadraticGuide fit_quadratic_pairs(const QuadraticGuide&, int factor,
-                                   const std::deque<PaidPair>&);
+QuadraticGuide fit_quadratic_pairs(const QuadraticGuide&, int factor, const ProposalPairs&);
 QuadraticGuide fit_anchored_guide(const Mat& predictors, const Vec& loglik, const Vec& center, int anchor);
 struct GuideFactorHistory {
-  std::deque<PaidPair> recent;
-  std::vector<PaidPair> window, archive;
+  ProposalPairs recent, window, archive;
   Vec archive_center, archive_scale;
   bool archive_initialized = false, pending_ready = false;
   QuadraticGuide pending;

@@ -5,10 +5,10 @@
 #include "local_hmc.h"
 #include "proposal_tape.h"
 #include <byom/local_transport.hpp>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <atomic>
 #include <boost/math/special_functions/beta.hpp>
 #include <boost/math/special_functions/gamma.hpp>
 #include <boost/multiprecision/cpp_bin_float.hpp>
@@ -262,10 +262,11 @@ KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::
             proposal.log_correction + .5 * (old_white.squaredNorm() - new_white.squaredNorm());
     }
     const Mat change = candidate - current;
-    std::vector<Mat> predictors;
+    std::vector<Mat> predictors(b.affected.size());
     for (int j = 0; j < int(b.affected.size()); ++j) {
         int f = b.affected[j];
-        predictors.push_back(state.predictors[f] + change * b.design[f].transpose());
+        predictors[j].noalias() = change * b.design[f].transpose();
+        predictors[j] += state.predictors[f];
     }
     std::vector<int> chains(C);
     std::iota(chains.begin(), chains.end(), 0);
@@ -560,10 +561,10 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
             else initialize_ellipse(c);
         for (int j = 0; j < F; ++j)
             proposed[j].resize(C, model.response_count());
+        std::vector<Mat> eta(F);
         while (!pending.empty()) {
             const int n = pending.size();
             Mat endpoints(n, d), delta(n, d), logs(n, F);
-            std::vector<Mat> eta(F);
             for (int r = 0; r < n; ++r) {
                 int c = pending[r];
                 if (independent_attempt) {
@@ -599,15 +600,16 @@ void block_update(const Model& model, Scorer& scorer, State& state, std::vector<
                     endpoints.row(r) = current.row(c) + delta.row(r);
                 }
             }
+            Mat old(n, model.response_count());
+            Vec old_logs(n);
             for (int j = 0; j < F; ++j) {
                 int f = factors[j];
-                Mat old(n, model.response_count());
-                Vec old_logs(n);
                 for (int r = 0; r < n; ++r) {
                     old.row(r) = state.predictors[f].row(pending[r]);
                     old_logs[r] = state.loglik(pending[r], f);
                 }
-                eta[j] = old + delta * design[f].transpose();
+                eta[j] = old;
+                eta[j].noalias() += delta * design[f].transpose();
                 logs.col(j) = scorer.changed(f, old, eta[j], old_logs, counters, {&state.predictors[f], pending.data()});
             }
             std::vector<int> next;
@@ -762,6 +764,7 @@ struct LevelExecutor::Impl {
     int cores;
     std::vector<std::unique_ptr<Scorer>> workers;
     std::vector<std::vector<RNG>> rngs;
+    std::vector<LocalHMCWork> hmc;
     std::vector<std::vector<uint64_t>> seeds;
     std::vector<ProposalTape> proposals;
     std::vector<uint64_t> rows;
@@ -770,11 +773,16 @@ struct LevelExecutor::Impl {
         const int levels = plan.max_levels;
         cores = plan.native ? std::min(cores, std::max(1, levels)) : 1;
         for (int w = 0; w < cores; ++w)
-            workers.emplace_back(new Scorer(shared, 1,
-                plan.native ? std::max(0, shared.worker_offset()) + w : -1));
-        rngs.assign(levels, std::vector<RNG>(chains));
+            workers.emplace_back(new Scorer(shared, Scorer::LevelWorker{w}));
+        rngs.assign(cores, std::vector<RNG>(chains));
+        hmc.resize(cores);
         seeds.assign(levels, std::vector<uint64_t>(chains));
         rows.resize(levels);
+    }
+    std::vector<RNG>& seed(int worker, int level, int chains) {
+        auto& streams = rngs[worker];
+        for (int c = 0; c < chains; ++c) streams[c].seed(seeds[level][c]);
+        return streams;
     }
     void collect() {
         for (auto& worker : workers) shared.collect(*worker);
@@ -798,15 +806,11 @@ KernelStats LevelExecutor::local_hmc(State& state, std::vector<RNG>& rngs, int t
     }
     KernelStats stats;
     stats.accepted = stats.squared_jump = Mat::Zero(C, G);
-    std::atomic<int> next{0};
     try {
-        parallel_for(work.cores, work.cores, [&](int w) {
-            for (int j = next++; j < G; j = next++) {
-                const int g = work.shared.plan->order[term][j];
-                for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
-                local_hmc_level(model, *work.workers[w], state, work.rngs[g], term, g, charts,
-                            precision_by_chain, stats, stage, expected_jump);
-            }
+        parallel_tasks(work.cores, G, [&](int w, int j) {
+            const int g = work.shared.plan->order[term][j];
+            local_hmc_level(model, *work.workers[w], state, work.seed(w, g, C), term, g, charts,
+                            precision_by_chain, stats, stage, expected_jump, work.hmc[w]);
         });
     } catch (...) { work.collect(); throw; }
     work.collect();
@@ -855,15 +859,20 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
             std::vector<Mat> saved, predictors;
             std::vector<int> batch_factors;
             Mat logs;
-            Vec residual(C);
+            Vec residual;
             if (collapsed_batch) {
                 priors.clear();
                 const double df = t.covariance.df + G - count;
                 for (int c = 0; c < C; ++c) {
                     Mat root = scans[c].factor(first, count);
                     priors.push_back({root, df * precision(root), df, Vec::Zero(d)});
+                }
+            }
+            if (collapsed_batch && count > 1) {
+                residual.resize(C);
+                for (int c = 0; c < C; ++c) {
                     saved.push_back(values[c].middleRows(first, count));
-                    residual[c] = count > 1 ? batch_residual(saved.back(), priors.back()) : 0;
+                    residual[c] = batch_residual(saved.back(), priors[c]);
                 }
                 for (int g = first; g < first + count; ++g)
                     for (int f : t.level_factors[g]) {
@@ -883,7 +892,6 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
                 for (int task = next.fetch_add(1, std::memory_order_relaxed); task < count;
                      task = next.fetch_add(1, std::memory_order_relaxed)) {
                     const int g = collapsed_batch ? first + task : work.shared.plan->order[term][task];
-                    for (int c = 0; c < C; ++c) work.rngs[g][c].seed(work.seeds[g][c]);
                     if (recording) {
                         auto& tape = work.proposals[g];
                         tape.keys.clear();
@@ -894,7 +902,7 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
                         };
                     }
                     const auto start = local.cost.factor_rows;
-                    level_update(model, local, state, work.rngs[g], term, g, scales, methods,
+                    level_update(model, local, state, work.seed(w, g, C), term, g, scales, methods,
                                  guide, independent, counters, values, factors, level_prior, stats, {},
                                  transport, collapsed_batch && count > 1);
                     if (observer) work.rows[g] = local.cost.factor_rows - start;

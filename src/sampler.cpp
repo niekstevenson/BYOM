@@ -8,6 +8,7 @@
 #include "checkpoint.h"
 #include <filesystem>
 #include <tbb/global_control.h>
+#include <tbb/task_arena.h>
 
 namespace byom {
 void TransportCounts::add(const KernelStats& stats) {
@@ -22,10 +23,13 @@ void TransportCounts::add(const KernelStats& stats) {
 }
 
 namespace {
-uint64_t fingerprint(const Model &m, const SamplerOptions &o) {
+uint64_t fingerprint(const Model &m, const SamplerOptions &o, const Scorer& scorer) {
     Writer a;
     a(std::string("BYOM-22"), m.target_id, m.response_names, o.chains, o.warmup, o.adapt,
-      o.seed, o.store_predictors, o.transport_acceptance, o.coordinate_acceptance, o.collapsed_batch);
+      o.seed, o.store_predictors, o.transport_acceptance, o.coordinate_acceptance, o.collapsed_batch,
+      o.joint_hmc, o.gradients);
+    if (o.gradients)
+        for (const auto& fn : scorer.plan->evaluators) a(bool(fn.gradient));
     a(m.linear_offset);
     for (const auto& definition : m.derived) {
         a(definition.target, definition.natural, definition.sources);
@@ -662,17 +666,17 @@ struct ChainExecutor {
     struct Step {
         State state;
         SweepStats stats;
-        ProposalTape proposals;
     };
     struct Chain {
         Scorer scorer;
         State state;
         std::vector<RNG> rngs{1};
         std::vector<Step> steps;
+        ProposalTape proposals;
         PosteriorMeans sums;
         LevelExecutor levels;
-        Chain(const Scorer& parent, int cores, int first)
-            : scorer(parent, cores, first), levels(scorer, 1, cores) {
+        Chain(const Scorer& parent, int cores, int group)
+            : scorer(parent, cores, 0, group), levels(scorer, 1, cores) {
             const auto& m = parent.model;
             state.fixed.resize(1, m.fixed_dimension); state.effects.resize(1, m.effect_dimension);
             state.covariance_coordinates.resize(1, m.covariance_dimension); state.loglik.resize(1, m.factor_count());
@@ -681,18 +685,16 @@ struct ChainExecutor {
     };
     const Model& model;
     Scorer& shared;
-    int cores, slots, per_chain;
+    int cores, slots;
     std::vector<std::unique_ptr<Chain>> chains;
     const SamplerOptions& options;
     const std::vector<bool>& associated;
     const Mat& location;
     ChainExecutor(const Model& m, Scorer& scorer, const SamplerOptions& o, const std::vector<bool>& associated, const Mat& location)
         : model(m), shared(scorer), cores(o.cores), slots(std::min(o.chains, o.cores)),
-          per_chain(o.cores), options(o), associated(associated), location(location) {
-        // Each chain may borrow the full shared thread pool; only scratch is reserved.
-        for (int c=0; c<o.chains; ++c) {
-            chains.emplace_back(new Chain(shared, per_chain, (c % slots) * per_chain));
-        }
+          options(o), associated(associated), location(location) {
+        for (int c = 0; c < o.chains; ++c)
+            chains.emplace_back(new Chain(shared, cores, c));
     }
     void charge() {
         for (auto& chain : chains) shared.collect(chain->scorer);
@@ -700,6 +702,7 @@ struct ChainExecutor {
     void finish_learning() {
         for (auto& chain : chains) {
             chain->scorer.observer = {};
+            chain->proposals = {};
             chain->steps.clear();
         }
     }
@@ -711,22 +714,21 @@ struct ChainExecutor {
         const bool predictors = stage == Stage::production && options.store_predictors;
         try {
             parallel_for(cores, slots, [&](int slot) {
-                // Chains sharing a scratch slot execute sequentially when chains > cores.
                 for (int c=slot; c<int(chains.size()); c+=slots) {
                     auto& chain = *chains[c];
                     copy_chain(chain.state, 0, run.state, c); chain.rngs[0] = run.rngs[c];
-                    if (!shared.observer && chain.scorer.observer) chain.scorer.observer = {};
+                    if (shared.observer) {
+                        chain.proposals.keys.clear();
+                        chain.proposals.values.clear();
+                        if (!chain.scorer.observer)
+                            chain.scorer.observer = [&chain](int f, const Mat& x, const Mat& y, const Vec& a, const Vec& b) {
+                                chain.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
+                            };
+                    } else chain.scorer.observer = {};
                     chain.steps.resize(count);
                     if (average) chain.sums.reset(model);
-                    for (int i=0; i<count; ++i) {
+                    for (int i = 0; i < count; ++i) {
                         auto& step = chain.steps[i];
-                        if (shared.observer) {
-                            step.proposals.keys.clear();
-                            step.proposals.values.clear();
-                            chain.scorer.observer = [&chain, &step](int f, const Mat& x, const Mat& y, const Vec& a, const Vec& b) {
-                                step.proposals.append(chain.scorer.proposal_order, f, x, y, a, b);
-                            };
-                        }
                         step.stats = transition(model, chain.scorer, chain.state, chain.rngs, run, methods,
                             index + i, stage, geometry, fixed_geometry, options, associated, chain.levels,
                             local_transport, location, axes, average ? &chain.sums : nullptr);
@@ -814,22 +816,22 @@ struct ChainExecutor {
         if (shared.observer) {
             std::vector<int> next(chains.size()), end(chains.size());
             for (size_t c = 0; c < chains.size(); ++c)
-                end[c] = chains[c]->steps[sweep].proposals.keys.size();
+                end[c] = chains[c]->proposals.keys.size();
             Mat x(1, model.response_count()), y(1, model.response_count());
             Vec a(1), b(1);
             // Reproduce the batched kernel's event order, independent of completion time.
             for (;;) {
                 int first = -1;
                 for (size_t c = 0; c < chains.size(); ++c)
-                    if (next[c] < end[c] && (first < 0 || chains[c]->steps[sweep].proposals.keys[next[c]] <
-                                                        chains[first]->steps[sweep].proposals.keys[next[first]]))
+                    if (next[c] < end[c] && (first < 0 || chains[c]->proposals.keys[next[c]] <
+                                                        chains[first]->proposals.keys[next[first]]))
                         first = c;
                 if (first < 0) break;
                 const int begin = next[first]++;
                 while (next[first] < end[first] &&
-                       chains[first]->steps[sweep].proposals.keys[next[first]] == chains[first]->steps[sweep].proposals.keys[begin])
+                       chains[first]->proposals.keys[next[first]] == chains[first]->proposals.keys[begin])
                     ++next[first];
-                chains[first]->steps[sweep].proposals.replay(begin, next[first], x, y, a, b, shared.observer);
+                chains[first]->proposals.replay(begin, next[first], x, y, a, b, shared.observer);
             }
         }
         return out;
@@ -865,7 +867,7 @@ void PosteriorMeans::add(const Model& m, const State& state, double weight) {
 namespace {
 void validate_options(const Model& m, const SamplerOptions& o) {
     if (o.chains < 1 || o.iterations < 1 || o.warmup < 0 || o.adapt < 0 ||
-        o.checkpoint_every < 1 || o.cores < 1)
+        o.checkpoint_every < 1)
         throw std::invalid_argument("invalid sampler counts");
     if (o.max_iterations < o.iterations)
         throw std::invalid_argument("max_iterations must be at least iterations");
@@ -950,7 +952,7 @@ struct Sampler {
 };
 
 void Sampler::initialize_run() {
-    run.fingerprint = fingerprint(m, o);
+    run.fingerprint = fingerprint(m, o, scorer);
     run.windows.rng.seed(o.seed + 73184);
     run.stability = PopulationStability(o.seed);
     run.rngs = make_rngs(o.seed, population_size(m, o.chains));
@@ -975,7 +977,7 @@ void Sampler::initialize_run() {
 
 void Sampler::resume() {
     run = checkpoint.load();
-    if (run.fingerprint != fingerprint(m, o))
+    if (run.fingerprint != fingerprint(m, o, scorer))
         throw std::invalid_argument("checkpoint target or sampler settings differ");
     if (run.draws.fixed.size() > size_t(limit) || run.warmup_completed > o.warmup || run.adapt_completed > o.adapt)
         throw std::invalid_argument("checkpoint exceeds requested horizon");
@@ -1025,7 +1027,9 @@ void Sampler::save(bool final) {
 void Sampler::construct() {
     if (!run.population_completed) {
         if (!o.resume) save();
-        while (!run.stability.stopped) {
+        if (o.gradients && !run.population_sweeps)
+            run.gradient_start = gradient_starts(scorer, run, o);
+        while (run.gradient_start ? run.population_sweeps < 32 : !run.stability.stopped) {
             notify(Stage::construction, run.population_sweeps);
             at_boundary = false;
             auto stats = population_sweep(m, scorer, run.state, run.rngs, o.cores);
@@ -1034,7 +1038,7 @@ void Sampler::construct() {
             for (const auto &b : stats.brackets)
                 for (int n : b.second)
                     run.population_brackets += n;
-            run.stability.observe(m, run.state, run.population_sweeps, o.cores);
+            if (!run.gradient_start) run.stability.observe(m, run.state, run.population_sweeps, o.cores);
             at_boundary = true;
             if (!run.stability.stopped && run.population_sweeps % 25 == 0)
                 save();
@@ -1082,7 +1086,7 @@ void Sampler::prepare() {
     if (!run.production_started && !m.associations.empty()) location = location_projection(m);
     if (!run.tempering.hot.empty())
         exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
-    else if (native_chains)
+    else if (native_chains && !run.local_hmc.frequency && run.gradient_transport.empty())
         executor = std::make_unique<ChainExecutor>(m, scorer, o, associated, location);
     else
         levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
@@ -1097,11 +1101,15 @@ void Sampler::advance(int index, Stage stage, int count, Observe observe) {
     const Methods selected = stage == Stage::warmup ? run.local.methods() : Methods{};
     const Methods& methods = stage == Stage::warmup ? selected : full;
     const auto* map = run.local_transport.empty() ? nullptr : &run.local_transport;
-    if (executor) executor->advance(run, methods, count, index, stage, geometry, fixed_geometry, map, axes);
+    // Only a single sweep of training proposals needs to be kept for ordered replay.
+    const int batch = scorer.observer ? 1 : count;
     for (int i = 0; i < count; ++i) {
         SweepStats stats;
-        if (executor) stats = executor->merge(run, i);
-        else if (exchange)
+        if (executor) {
+            if (i % batch == 0)
+                executor->advance(run, methods, batch, index + i, stage, geometry, fixed_geometry, map, axes);
+            stats = executor->merge(run, i % batch);
+        } else if (exchange)
             stats = exchange->step(scorer, run, run.rngs, frozen_sweep, run.draws.fixed.size());
         else
             stats = transition(m, scorer, run.state, run.rngs, run, methods, index + i, stage,
@@ -1243,6 +1251,8 @@ void Sampler::adapt() {
 void Sampler::freeze() {
     at_boundary = false;
     scorer.observer = {};
+    if (executor) executor->finish_learning();
+    run.guidance.finish();
     auto& direction = run.directional;
     if (direction.pairs) {
         // A zero log gain is one neutral prior pair. Update the pilot odds
@@ -1255,13 +1265,18 @@ void Sampler::freeze() {
     axes = population_axes(m);
     calibrate_population_axes(m, scorer, run, axes, location);
     set_scan_widths(run, scorer.stage_cost(Stage::adaptation));
+    GradientTraining training;
     if (!m.terms.empty() && !run.training.reviews.empty()) {
         discover_modes(scorer, run, o);
-        if (run.training.disagreement()) {
-            executor.reset();
-            levels.reset();
-            calibrate_local_hmc(m, scorer, run, o, frozen_sweep);
-            exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
+        if (o.gradients) training = train_gradients(scorer, run.training);
+        const bool disagree = run.training.disagreement();
+        if (disagree || !training.scores.empty()) {
+            calibrate_local_hmc(m, scorer, run, o, frozen_sweep, training);
+            if (disagree) {
+                executor.reset();
+                levels.reset();
+                exchange = std::make_unique<ReplicaExchange>(scorer, o, native_chains);
+            }
         }
     }
     // Keep the local HMC comparison independent of direction selection.
@@ -1273,10 +1288,14 @@ void Sampler::freeze() {
             scan.weights = scan_weights(transport_history(run, m.terms[i], geometry[i]), o.chains, t, o.cores);
     }
     if (exchange) exchange->calibrate(scorer, run, o, frozen_sweep);
+    if (!training.scores.empty()) calibrate_transport(scorer, run, training, o.seed);
+    if (exchange && o.joint_hmc) calibrate_joint_hmc(scorer, run, training, o);
+    if (executor && (run.local_hmc.frequency || !run.gradient_transport.empty())) {
+        executor.reset();
+        levels = std::make_unique<LevelExecutor>(scorer, o.chains, o.cores);
+    }
     run.training.states.clear();
     run.training.logs.clear();
-    if (executor) executor->finish_learning();
-    run.guidance.finish();
     run.training.recent.clear();
     run.adapt_learning.tuning.resize(0);
     location.resize(0, 0);
@@ -1287,6 +1306,10 @@ void Sampler::freeze() {
 
 void Sampler::sample() {
     if (run.draws.fixed.empty()) run.sums.reset(m);
+    const bool joint = run.joint.association >= 0;
+    const double local_rate = run.local_hmc.frequency;
+    const bool local_scores = joint && local_rate > 0 &&
+        !run.local_hmc.charts[m.associations[run.joint.association].term].scores.empty();
     // Space reviews geometrically to bound the cost of ranking all retained draws.
     int next = monitor ? std::min(limit, std::max(6, o.iterations)) : limit;
     auto extend = [&] {
@@ -1312,7 +1335,13 @@ void Sampler::sample() {
         if (exchange || !run.modes.empty()) count = 1;
         advance(index, Stage::production, count, [&] {
             if (!exchange) move_modes(scorer, run.state, run.rngs, run.modes);
-            const bool hmc = exchange && sweep_due(completed, run.local_hmc.frequency);
+            const int draw = run.draws.fixed.size();
+            const bool hmc = sweep_due(draw, local_rate);
+            // After a run of score-trained local sweeps, make one joint proposal.
+            const bool first_regular = !hmc && (draw == 0 || sweep_due(draw - 1, local_rate));
+            if (joint && (!local_scores || first_regular))
+                joint_hmc(scorer, run.state, run.joint.streams, run.joint, Stage::production);
+            for (auto& g : run.gradient_transport) move_transport(scorer, run.state, g);
             const int steps = hmc ? run.local_hmc.steps : (m.terms.empty() ? 1 : gibbs_steps + 1);
             run.sums.add(m, run.state, 1. / steps);
             run.sums.intermediate += steps - 1;
@@ -1336,10 +1365,16 @@ void Sampler::sample() {
 } // namespace
 
 SamplerRun sample_mcmc(const Model& m, Scorer& scorer, const SamplerOptions& o, const Progress& progress) {
+    if (o.cores < 1) throw std::invalid_argument("cores must be positive");
+    tbb::global_control limit(tbb::global_control::max_allowed_parallelism, o.cores);
+    tbb::task_arena pool(o.cores);
+    return pool.execute([&] { return sample_in_pool(m, scorer, o, progress); });
+}
+
+SamplerRun sample_in_pool(const Model& m, Scorer& scorer, const SamplerOptions& o, const Progress& progress) {
     validate_options(m, o);
-    tbb::global_control parallel_limit(tbb::global_control::max_allowed_parallelism, o.cores);
     Sampler sampler(m, scorer, o, progress);
-    scorer.prepare(o.cores, sampler.native_chains ? o.cores * std::min(o.chains, o.cores) : o.cores);
+    scorer.prepare(o.cores, scorer.plan->native && o.cores > 1);
     if (o.resume) sampler.resume();
     else sampler.initialize_run();
 

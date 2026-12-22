@@ -4,7 +4,9 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
 #include <tbb/global_control.h>
+#include <tbb/task_arena.h>
 #include <thread>
+#include "exploration.h"
 #include "r_api.h"
 #include <set>
 #include <unordered_map>
@@ -507,16 +509,18 @@ std::vector<Likelihood> likelihood_values(const Model& model, const List& pointe
             stop("factor requires a likelihood provider");
     return providers;
 }
-NumericVector draw_array(const std::vector<Mat> &trace,
-                         const std::vector<std::string> &names = {}) {
+NumericVector draw_array(std::vector<Mat>& trace, const std::vector<std::string>& names) {
     if (trace.empty())
         return NumericVector();
     int c = trace[0].rows(), n = trace.size(), p = trace[0].cols();
-    NumericVector out(R_xlen_t(c) * n * p);
-    for (int j = 0; j < p; ++j)
-        for (int t = 0; t < n; ++t)
+    NumericVector out = no_init(R_xlen_t(c) * n * p);
+    // Release each iteration once R owns its values.
+    for (int t = 0; t < n; ++t) {
+        for (int j = 0; j < p; ++j)
             std::copy_n(trace[t].col(j).data(), c,
                         out.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * j));
+        trace[t].resize(0, 0);
+    }
     out.attr("dim") = IntegerVector::create(c, n, p);
     if (!names.empty())
         out.attr("dimnames") = List::create(R_NilValue, R_NilValue, names);
@@ -742,12 +746,14 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     o.collapsed_batch = integer_option("collapsed_batch", o.collapsed_batch);
     o.transport_acceptance = option<double>(options, "transport_acceptance", o.transport_acceptance);
     o.coordinate_acceptance = option<double>(options, "coordinate_acceptance", o.coordinate_acceptance);
+    o.gradients = option<bool>(options, "gradients", o.gradients);
+    o.joint_hmc = option<bool>(options, "joint_hmc", o.joint_hmc);
     o.store_predictors = option<bool>(options, "store_predictors", o.store_predictors);
     o.resume = option<bool>(options, "resume", o.resume);
     o.checkpoint = option<std::string>(options, "checkpoint", o.checkpoint);
     return o;
 }
-List parameter_draws(const byom::Model& model, const byom::Draws& draws) {
+List parameter_draws(const byom::Model& model, byom::Draws& draws) {
     return List::create(_["fixed"] = draw_array(draws.fixed, fixed_names(model)),
                         _["effects"] = draw_array(draws.effects, effect_names(model)),
                         _["covariance_coordinates"] = draw_array(draws.covariance_coordinates, covariance_names(model, true)));
@@ -765,7 +771,7 @@ List stopping_summary(const byom::Model& model, const byom::SamplerOptions& o,
 }
 
 Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& o,
-                          const byom::SamplerRun& run) {
+                          byom::SamplerRun& run) {
     std::vector<std::string> factor_names;
     for (const auto &f : model.factors)
         factor_names.push_back(f.name);
@@ -774,12 +780,14 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     draw_values.push_back(R_NilValue, "predictors");
     if (o.store_predictors) {
         int c = o.chains, n = run.draws.fixed.size(), F = model.factor_count(), p = model.response_count();
-        NumericVector values(R_xlen_t(c) * n * F * p);
-        for (int t = 0; t < n; ++t)
+        NumericVector values = no_init(R_xlen_t(c) * n * F * p);
+        for (int t = 0; t < n; ++t) {
             for (int f = 0; f < F; ++f)
                 for (int j = 0; j < p; ++j)
                     std::copy_n(run.draws.predictors[t][f].col(j).data(), c,
                                 values.begin() + R_xlen_t(c) * (t + R_xlen_t(n) * (f + R_xlen_t(F) * j)));
+            run.draws.predictors[t].clear();
+        }
         values.attr("dim") = IntegerVector::create(c, n, F, p);
         draw_values["predictors"] = values;
     }
@@ -888,6 +896,36 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     }
     result["exploration"] = List::create(_["modes"] = modes, _["powers"] = powers,
         _["swap_attempts"] = wrap_vector(ladder.attempts), _["swaps"] = wrap_vector(ladder.accepted));
+    List transports;
+    CharacterVector guides;
+    for (int i = 0; i < int(run.local_hmc.charts.size()); ++i)
+        if (!run.local_hmc.charts[i].scores.empty()) guides.push_back(model.terms[i].name);
+    for (const auto& g : run.gradient_transport) {
+        const auto& term = model.terms[model.associations[g.association].term];
+        double additional = 0;
+        for (const auto& d : g.directions) additional += d.additional;
+        transports.push_back(List::create(_["term"] = term.name, _["frequency"] = g.frequency,
+            _["additional"] = additional, _["attempts"] = double(g.attempts),
+            _["accepted"] = double(g.accepted)));
+    }
+    if (guides.size() || transports.size()) {
+        List exploration = result["exploration"];
+        exploration["score_guides"] = guides;
+        exploration["gradient_transport"] = transports;
+        result["exploration"] = exploration;
+    }
+    if (run.joint.association >= 0) {
+        const auto& h = run.joint;
+        const auto& t = model.terms[model.associations[h.association].term];
+        CharacterVector block;
+        for (int i : h.block) block.push_back(t.coefficient_names[i]);
+        List exploration = result["exploration"];
+        exploration["joint_hmc"] = List::create(_["term"] = t.name, _["block"] = block,
+            _["rank"] = h.rank, _["numerical"] = h.numerical,
+            _["step"] = h.step, _["rotation"] = h.rotation,
+            _["attempts"] = double(h.attempts), _["accepted"] = double(h.accepted));
+        result["exploration"] = exploration;
+    }
     if (!run.local_transport.empty()) {
         NumericMatrix fit = wrap_matrix(run.local_transport.diagnostics());
         colnames(fit) = CharacterVector::create("term", "level", "block", "nonlinear_components",
@@ -908,7 +946,8 @@ Rcpp::List cpp_sampler_defaults() {
         _["adapt"] = o.adapt, _["store_predictors"] = o.store_predictors,
         _["checkpoint_every"] = o.checkpoint_every, _["resume"] = o.resume, _["cores"] = o.cores,
         _["transport_acceptance"] = o.transport_acceptance, _["coordinate_acceptance"] = o.coordinate_acceptance,
-        _["collapsed_batch"] = o.collapsed_batch, _["rhat"] = o.rhat ? wrap(*o.rhat) : R_NilValue,
+        _["collapsed_batch"] = o.collapsed_batch, _["joint_hmc"] = o.joint_hmc, _["gradients"] = o.gradients,
+        _["rhat"] = o.rhat ? wrap(*o.rhat) : R_NilValue,
         _["ess"] = o.ess ? wrap(*o.ess) : R_NilValue);
 }
 
@@ -941,35 +980,21 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
     for (double seed : seeds) seed_values.push_back(checked_seed(seed));
     std::vector<byom::Model> models;
     std::vector<std::vector<byom::Likelihood>> providers;
+    models.reserve(count);
+    providers.reserve(count);
     bool native = true;
     for (int i = 0; i < count; ++i) {
         models.push_back(model_value(graphs[i]));
         providers.push_back(likelihood_values(models.back(), likelihoods[i]));
         for (const auto& p : providers.back()) native = native && bool(p.evaluate_worker);
     }
-    // Prepare providers on the calling thread before any worker starts. Each refit
-    // has disjoint scratch slots; the total thread budget stays at o.cores.
-    if (native && count > 1 && o.cores > 1) {
-        const int slots = o.cores * std::min(o.chains, o.cores);
-        for (auto& group : providers) for (auto& p : group)
-            if (p.prepare) p.prepare(count * slots);
-        for (int i = 0; i < count; ++i) for (auto& p : providers[i]) {
-            auto evaluate = p.evaluate_worker;
-            const int offset = i * slots, cores = o.cores;
+    const bool concurrent = native && count > 1 && o.cores > 1;
+    tbb::global_control limit(tbb::global_control::max_allowed_parallelism, o.cores);
+    if (concurrent) {
+        for (auto& group : providers) for (auto& p : group) {
+            if (p.prepare) p.prepare(o.cores);
             p.prepare = {};
             p.propose = {};
-            p.evaluate_worker = [evaluate, offset](int f, const byom::Mat& rows, int worker) {
-                return evaluate(f, rows, offset + worker);
-            };
-            p.evaluate = [evaluate, offset, cores](int f, const byom::Mat& rows) -> byom::Vec {
-                byom::Vec values(rows.rows());
-                const int workers = std::min(cores, int(rows.rows()));
-                byom::parallel_for(cores, workers, [&](int worker) {
-                    const int begin = rows.rows() * worker / workers, end = rows.rows() * (worker + 1) / workers;
-                    values.segment(begin, end - begin) = evaluate(f, rows.middleRows(begin, end - begin), offset + worker);
-                });
-                return values;
-            };
         }
     }
     std::vector<byom::SamplerRun> runs(count);
@@ -988,13 +1013,12 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
     std::vector<std::string> errors(count);
     // R calls, including interrupt handling, stay on the calling thread.
     const auto caller = std::this_thread::get_id();
-    tbb::global_control pool(tbb::global_control::max_allowed_parallelism, o.cores);
-    byom::parallel_for(native ? o.cores : 1, count, [&](int i) {
+    auto refit = [&](int i) {
         auto settings = o;
         settings.seed = seed_values[i];
-        byom::Scorer scorer(models[i], providers[i]);
+        byom::Scorer scorer(models[i], std::move(providers[i]), o.cores, native ? 0 : -1);
         try {
-            runs[i] = byom::sample_mcmc(models[i], scorer, settings, [&](byom::Stage, int) {
+            runs[i] = byom::sample_in_pool(models[i], scorer, settings, [&](byom::Stage, int) {
                 if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
             });
             if (sbc) {
@@ -1008,7 +1032,9 @@ Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
             errors[i] = e.what();
         }
         runs[i].cost = scorer.cost;
-    });
+    };
+    tbb::task_arena pool(o.cores);
+    pool.execute([&] { byom::parallel_for(native ? o.cores : 1, count, refit); });
     Rcpp::checkUserInterrupt();
     Rcpp::List results(count);
     for (int i = 0; i < count; ++i) {

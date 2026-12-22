@@ -7,7 +7,7 @@ namespace byom {
 enum class Stage {
     initialization, population, construction, warmup, adaptation, production, resume,
     axis_calibration, direction_calibration, hmc_review, trajectory_calibration,
-    hmc_calibration, mode_discovery, tempering_calibration, count
+    hmc_calibration, mode_discovery, tempering_calibration, joint_calibration, count
 };
 const std::string& stage_name(Stage);
 
@@ -36,10 +36,11 @@ public:
     void report_factors(CostMap& factors, CostMap& evaluators) const;
     ProposalObserver observer;
     std::array<int, 3> proposal_order{}; // kernel, level, slice round
-    Scorer(const Model& m,std::vector<Likelihood> callbacks, int cores=1, int worker_offset=-1);
-    Scorer(const Scorer& parent, int cores, int worker_offset = -1);
-    void prepare(int cores, int workers = 0);
-    int worker_offset() const { return worker_offset_; }
+    Scorer(const Model& m,std::vector<Likelihood> callbacks, int cores=1, int worker=-1);
+    Scorer(const Scorer& parent, int cores, int worker = -1, int group = -1);
+    struct LevelWorker { int index; };
+    Scorer(Scorer& parent, LevelWorker);
+    void prepare(int cores, bool concurrent = false);
     void collect(Scorer& other);
     Vec score(int factor, const Mat& rows, Account, ProposalBatch = {});
     Vec score(int factor, const Mat& rows, const std::string& kernel, Stage stage) {
@@ -52,7 +53,7 @@ public:
     }
     Mat changed_panel(const std::vector<int>& factors,const State& state,
                       const std::vector<Mat>& proposed,const std::vector<int>& chains,
-                      const std::string& kernel,Stage stage);
+                      const std::string& kernel,Stage stage, std::vector<Mat>* gradients = nullptr);
     Mat panel(const std::vector<Mat>& predictors,const std::string& kernel,Stage stage);
     Mat initial_panel(const std::vector<Mat>& predictors,const std::string& kernel,
                       Stage stage);
@@ -60,15 +61,15 @@ private:
     struct PanelScratch {
         std::vector<std::vector<int>> selected;
         std::vector<Mat> rows, inputs;
-        std::vector<Vec> values;
         std::vector<Cost> used;
         std::vector<int> native;
     } panel_;
     Mat input_;
     std::array<Cost, static_cast<size_t>(Stage::count)> stages_{};
-    std::vector<Cost> factors_;
+    std::shared_ptr<Cost[]> factors_;
     std::vector<int> touched_;
-    int cores_ = 1, worker_offset_ = -1, group_ = 0;
+    int cores_ = 1, worker_ = -1, group_ = 0;
+    bool concurrent_ = false;
     Vec evaluate(int factor, const Mat& inputs, int worker, ProposalBatch) const;
     void charge(int factor, const Cost& used, Account);
 };

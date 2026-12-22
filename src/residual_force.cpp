@@ -7,9 +7,10 @@ constexpr int grid = 9;
 constexpr double quantiles[grid] = {.002, .03, .12, .29, .5, .71, .88, .97, .998};
 
 int cell(const Vec& knots, double value) {
-    return std::clamp(int(std::upper_bound(knots.data(), knots.data() + knots.size(), value) - knots.data()) -
-                          1,
-                      0, int(knots.size()) - 2);
+    // Only the seven interior knots separate cells.
+    int i = 0;
+    for (int k = 1; k < grid - 1; ++k) i += value >= knots[k];
+    return i;
 }
 double fraction(const Vec& knots, int i, double value) {
     return std::clamp((value - knots[i]) / (knots[i + 1] - knots[i]), 0., 1.);
@@ -36,8 +37,8 @@ Mat roughness() {
 }
 } // namespace
 
-Vec ResidualForce::gradient(const Vec& z) const {
-    Vec g = Vec::Zero(z.size());
+void ResidualForce::gradient(const Vec& z, Vec& g) const {
+    g.setZero(z.size());
     for (const auto& patch : patches) {
         const int i = patch.first, j = patch.second;
         const auto& a = knots[i];
@@ -52,7 +53,6 @@ Vec ResidualForce::gradient(const Vec& z) const {
             g[j] += ((1 - f) * (v(ix, iy + 1) - v(ix, iy)) + f * (v(ix + 1, iy + 1) - v(ix + 1, iy))) /
                     (b[iy + 1] - b[iy]);
     }
-    return g;
 }
 
 ResidualForce fit_residual_force(const Mat& x, const Vec& center, Vec y) {

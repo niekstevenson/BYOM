@@ -453,6 +453,74 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
     }
 }
 
+bool MappingPlan::differentiable() const {
+    for (const auto& b : bound_)
+        if (!b.apply.target<DesignOperation>() && !b.apply.target<LinkOperation>() &&
+            !b.apply.target<ParameterTransform>()) return false;
+    return true;
+}
+
+// Reverse the compact forward pass. Repeated observation rows contribute to
+// the same representative before we propagate through its design and link.
+void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient) const {
+    // Only inputs are needed for link derivatives. Reuse the output storage.
+    auto& adj = s.outputs;
+    for (auto& a : adj) a.setZero();
+    gradient.setZero(coefficient_names.size());
+    auto add = [&](const Channel& c, int row, double value) {
+        if (c.source == Channel::Source::Coefficient) gradient[c.column] += value;
+        else if (c.source != Channel::Source::Data)
+            adj[c.operation](bound_[c.operation].row_index[row], c.column) += value;
+    };
+    const int n = output_count();
+    for (const auto& c : outputs_) {
+        if (c.source == Channel::Source::Coefficient) {
+            gradient[c.column] += Eigen::Map<const Vec>(seed, n).sum();
+        } else if (c.source == Channel::Source::Operation) {
+            auto dest = adj[c.operation].col(c.column);
+            const auto& index = bound_[c.operation].row_index;
+            if (dest.size() == 1)
+                dest[0] += Eigen::Map<const Vec>(seed, n).sum();
+            else if (output_rows.empty())
+                for (int r = 0; r < n; ++r) dest[index[r]] += seed[r];
+            else
+                for (int r = 0; r < n; ++r) dest[index[output_rows[r]]] += seed[r];
+        }
+        seed += n;
+    }
+    for (int k = int(bound_.size()) - 1; k >= 0; --k) {
+        const auto& b = bound_[k];
+        const auto* design = b.apply.target<DesignOperation>();
+        const auto* link = b.apply.target<LinkOperation>();
+        const auto* linear = b.apply.target<ParameterTransform>();
+        for (int i = 0; i < adj[k].rows(); ++i) {
+            const int row = b.representatives[i];
+            if (linear) {
+                for (int j = 0; j < adj[k].cols(); ++j)
+                    for (auto [col, w] : linear->rows[j]) add(b.inputs[col], row, w * adj[k](i, j));
+                continue;
+            }
+            const double g = adj[k](i, 0);
+            if (g == 0) continue;
+            if (design) {
+                for (int j = 0; j < design->design->cols(); ++j)
+                    add(b.inputs[j], row, g * (*design->design)(i, j));
+            } else {
+                const double x = s.inputs[k](i, 0);
+                double scale = link->transform.scale;
+                if (scale == 0) continue;
+                switch (link->transform.link) {
+                    case Link::Identity: break;
+                    case Link::Exp: scale *= std::exp(x); break;
+                    case Link::Probit: scale *= 0.3989422804014327 * std::exp(-0.5*x*x); break;
+                    case Link::Logit: scale *= logistic(x) * logistic(-x); break;
+                }
+                add(b.inputs[0], row, g * scale);
+            }
+        }
+    }
+}
+
 Mat MappingPlan::evaluate(const Vec& coefficients) const {
     MappingScratch scratch;
     prepare(scratch);

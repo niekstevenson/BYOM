@@ -86,10 +86,20 @@ for (i in seq_along(training)) {
     identical(parallel[[i]]$cost$factor_rows, sequential$cost$factor_rows),
     identical(parallel[[i]]$cost$physical_callbacks, sequential$cost$physical_callbacks))
 }
+# Interleaved histories span multiple likelihood factors.
+obs <- fit$likelihoods[[1L]]$observations
+obs$stream <- c("west", "east", "west", "east", "west", "west")
+obs$sensor <- rep(1:3, each = 2L)
+attr(obs, "sequence") <- obs$stream
+fit$likelihoods[[1L]] <- native_likelihood(fit$likelihoods[[1L]]$pointer, obs)
+for (method in c("loo", "kfold", "lfo")) {
+  err <- tryCatch(assess(fit, method = method, holdout = ~ sensor), error = identity)
+  stopifnot(inherits(err, "error"), grepl("splits a shared history", conditionMessage(err)))
+}
 # LFO observation scores telescope to the joint score of the same future block.
-fit$likelihoods[[1L]]$observations$sequence <- 1L
-joint <- assess(fit, method = "lfo", holdout = ~ sequence, initial = 2L, horizon = 2L, cores = 2L)
-individual <- assess(fit, method = "lfo", holdout = ~ sequence, initial = 2L, horizon = 2L,
+joint <- assess(fit, method = "lfo", holdout = ~ stream, initial = 1L, horizon = 2L, cores = 2L)
+individual <- assess(fit, method = "lfo", holdout = ~ stream, initial = 1L, horizon = 2L,
                      score = "observation", cores = 2L)
-stopifnot(abs(sum(joint$pointwise$lfo) - sum(individual$pointwise$lfo)) < 1e-12,
+stopifnot(identical(joint$results$folds[[1L]]$train, 1:2),
+  abs(sum(joint$pointwise$lfo) - sum(individual$pointwise$lfo)) < 1e-12,
   identical(joint$results$refits, individual$results$refits))

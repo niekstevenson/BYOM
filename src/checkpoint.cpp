@@ -4,7 +4,7 @@
 
 namespace byom {
 namespace {
-const std::string format = "BYOM-native-checkpoint-32";
+const std::string format = "BYOM-native-checkpoint-35";
 constexpr uint64_t commit = 0x42594f4d44524157ULL;
 
 // Name counters only at the R and checkpoint boundaries.
@@ -29,6 +29,8 @@ void continuation(Archive& a, SamplerRun& run) {
     for (auto& t : run.transport) a(t.diagnostics);
     for (auto& t : run.local.terms) a(t.production_updates, t.production_rows);
     for (auto& t : run.sweep_allocation) a(t.production, t.batch_attempted, t.batch_accepted);
+    a(run.joint.momentum, run.joint.streams, run.joint.threshold, run.joint.attempts, run.joint.accepted);
+    for (auto& g : run.gradient_transport) a(g.streams, g.auxiliary, g.attempts, g.accepted);
     for (auto& m : run.modes) a(m.attempts, m.accepted);
 }
 
@@ -103,6 +105,8 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, bool bl
         in.seekg(sizeof(commit), std::ios::cur);
     } else {
         archive(run);
+        for (auto& term : run.local_hmc.charts)
+            for (auto& chart : term.scores) chart.prepare();
         // Thinned histories are stored in full. Reconnect the shared snapshots.
         auto& bank = run.training;
         if (bank.stride > 1) {
@@ -116,6 +120,29 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, bool bl
     return true;
 }
 } // namespace
+
+void ProposalPairs::serialize(Writer& write) {
+    write(uint64_t(count));
+    for (int i = 0; i < count; ++i) {
+        auto pair = (*this)[i];
+        write(Vec(pair.old_value), Vec(pair.new_value), pair.old_log, pair.new_log);
+    }
+}
+
+void ProposalPairs::serialize(Reader& read) {
+    uint64_t n;
+    read(n);
+    count = first = 0;
+    if (n > GuideController::capacity) throw std::runtime_error("invalid guide history length");
+    Vec x, y;
+    double a, b;
+    for (int i = 0; i < int(n); ++i) {
+        read(x, y, a, b);
+        if (x.size() != y.size() || (i && 2 * x.size() + 2 != data.rows()))
+            throw std::runtime_error("invalid guide history dimensions");
+        set(i, x, y, a, b, GuideController::capacity);
+    }
+}
 
 TransportDiagnostics::Named TransportDiagnostics::named() const {
     Named result;

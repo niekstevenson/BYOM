@@ -165,16 +165,15 @@ KernelStats finish_transport(Scorer &scorer, State &state,
                              const std::string &kernel, Stage stage) {
     const int C = state.chains(), F = t.affected.size();
     std::vector<Mat> proposed(F);
+    Vec delta(t.dimension());
     for (int j = 0; j < F; ++j) {
         int f = t.affected[j], g = t.membership[f];
         proposed[j] = state.predictors[f];
-        for (int c = 0; c < C; ++c)
-            proposed[j].row(c) +=
-                (t.design[f] * (candidate[c].row(g).transpose() -
-                                state.effects.row(c)
-                                    .segment(t.effect_offset + g * t.dimension(), t.dimension())
-                                    .transpose()))
-                    .transpose();
+        for (int c = 0; c < C; ++c) {
+            delta = candidate[c].row(g) - state.effects.row(c).segment(
+                t.effect_offset + g * t.dimension(), t.dimension());
+            proposed[j].row(c).noalias() += (t.design[f] * delta).transpose();
+        }
     }
     std::vector<int> valid;
     for (int c = 0; c < C; ++c)

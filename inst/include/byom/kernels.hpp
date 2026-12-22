@@ -26,7 +26,7 @@ struct ResidualForce {
     Vec center;
     std::vector<Vec> knots;
     std::vector<ForcePatch> patches;
-    Vec gradient(const Vec& projections) const;
+    void gradient(const Vec& projections, Vec& gradient) const;
     template<class A> void serialize(A& a) { a(axes, center, knots, patches); }
 };
 struct LocalHMCChart {
@@ -36,9 +36,27 @@ struct LocalHMCChart {
     Vec duration_cdf = Vec::Ones(4);
     template<class A> void serialize(A& a) { a(curvature, linear, force, duration_cdf); }
 };
+// Each quadratic shear leaves its own input coordinate out of the quadratic.
+struct ScoreChart {
+    struct Bend {
+        Mat forward, back, M;
+        Vec center;
+        int k;
+        template<class A> void serialize(A& a) { a(forward, back, M, center, k); }
+    };
+    std::vector<Bend> bends;
+    Vec mu, g;
+    Mat H, R, B;
+    Vec origin;
+    Mat jacobian;
+    bool fit(Mat x, Mat scores);
+    void prepare();
+    template<class A> void serialize(A& a) { a(bends, mu, g, H, R, B); }
+};
 struct LocalHMCTerm {
     std::vector<LocalHMCChart> levels;
-    template<class A> void serialize(A& a) { a(levels); }
+    std::vector<ScoreChart> scores;
+    template<class A> void serialize(A& a) { a(levels, scores); }
 };
 
 struct KernelStats {

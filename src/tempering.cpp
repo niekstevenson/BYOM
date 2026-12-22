@@ -48,10 +48,9 @@ void exchange_replicas(Tempering& ladder, State& cold, int sweep) {
 } // namespace
 
 ReplicaExchange::ReplicaExchange(Scorer& sc, const SamplerOptions& o, bool native_chains) {
-    // Reuse the scratch ranges already reserved for parallel chains.
     const int slots = native_chains ? std::min({temperatures, o.cores, o.chains}) : 1;
     for (int w = 0; w < slots; ++w)
-        workers.emplace_back(sc, o.chains, o.cores, native_chains ? w * o.cores : -1);
+        workers.emplace_back(sc, o.chains, o.cores, native_chains ? w : -1);
 }
 
 SweepStats ReplicaExchange::step(Scorer& sc, SamplerRun& run, std::vector<RNG>& rng, const FrozenSweep& sweep,

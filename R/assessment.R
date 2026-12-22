@@ -33,16 +33,22 @@ assess <- function(x, ...) UseMethod("assess")
       data <- data.frame(.factor = ids, .observation = 1L,
                          .opaque = vapply(factors[ids], function(f) f$observation_count > 1L, TRUE))
     } else {
+      sequence <- attr(data, "sequence", exact = TRUE)
       keys <- vapply(factors[ids], `[[`, 0L, "data_index")
       if (!all(keys %in% data$.factor)) stop("Likelihood observation metadata omit active factors")
       if (anyDuplicated(keys)) {
         rows <- split(seq_len(nrow(data)), data$.factor)[as.character(keys)]
-        data <- data[unlist(rows, use.names = FALSE), , drop = FALSE]
-        data$.factor <- rep.int(ids, lengths(rows))
+        index <- unlist(rows, use.names = FALSE)
+        factor_id <- rep.int(ids, lengths(rows))
       } else {
-        data$.factor <- ids[match(data$.factor, keys)]
-        data <- data[!is.na(data$.factor), , drop = FALSE]
+        factor_id <- ids[match(data$.factor, keys)]
+        index <- !is.na(factor_id)
+        factor_id <- factor_id[index]
       }
+      data <- data[index, , drop = FALSE]
+      data$.factor <- factor_id
+      if (!is.null(sequence)) attr(data, "sequence") <- sequence[index]
+      else if (isTRUE(attr(data, "ordered"))) attr(data, "sequence") <- factor_id
       data$.opaque <- FALSE
     }
     labels <- graph$design_data
@@ -51,10 +57,20 @@ assess <- function(x, ...) UseMethod("assess")
     data
   })
   columns <- unique(unlist(lapply(parts, names)))
-  parts <- lapply(parts, function(d) {
+  # Sequence labels are local to a provider. Index each history by its first row.
+  first <- NULL
+  offset <- 0L
+  for (i in seq_along(parts)) {
+    d <- parts[[i]]
+    sequence <- attr(d, "sequence", exact = TRUE)
+    if (!is.null(sequence)) {
+      if (is.null(first)) first <- seq_len(sum(vapply(parts, nrow, 0L)))
+      first[offset + seq_len(nrow(d))] <- offset + match(sequence, sequence)
+    }
+    offset <- offset + nrow(d)
     for (name in setdiff(columns, names(d))) d[[name]] <- NA
-    d[columns]
-  })
+    parts[[i]] <- d[columns]
+  }
   data <- if (length(parts) == 1L) parts[[1L]] else do.call(rbind, parts)
   rownames(data) <- NULL
   if (!".id" %in% names(data)) data$.id <- seq_len(nrow(data))
@@ -62,8 +78,7 @@ assess <- function(x, ...) UseMethod("assess")
   attr(data, "factor_counts") <- tabulate(data$.factor, length(graph$factors))
   attr(data, "level_counts") <- lapply(graph$random, function(t)
     tabulate(t$membership[data$.factor], length(t$level_names)))
-  ordered <- vapply(x$likelihoods, function(p) isTRUE(attr(p$observations, "ordered")), TRUE)
-  attr(data, "ordered_factors") <- which(ordered[provider])
+  attr(data, "sequence_start") <- first
   data
 }
 
@@ -284,12 +299,14 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     stop("Holding out new levels on multiple crossed axes requires method = 'kfold'")
   if (any(method %in% c("kfold", "lfo")) && length(method) > 1L)
     stop("Request refitted cross-validation separately from full-posterior criteria")
-  ordered <- data$.factor %in% attr(data, "ordered_factors")
-  if (any(ordered) && any(vapply(split(target$key[ordered], data$.factor[ordered]),
-                                function(keys) length(unique(keys)) != 1L, logical(1))))
-    stop(if (identical(method, "lfo"))
-      "LFO grouping must keep each response-dependent likelihood sequence intact" else
-      "Response-dependent histories require complete-sequence holdouts or method = 'lfo'")
+  first <- attr(data, "sequence_start")
+  if (!is.null(first)) {
+    unit <- as.integer(target$key)
+    if (any(unit != unit[first]))
+      stop(if (identical(method, "lfo"))
+        "LFO grouping splits a shared history. Group by the complete sequence." else
+        "This holdout splits a shared history. Hold out complete histories or use method = 'lfo' grouped by history.")
+  }
   groups <- unname(split(seq_len(nrow(data)), target$key))
   packed <- .assessment_draws(x)
   cost <- .add_cost(as.list(stats::setNames(numeric(length(.cost_fields)), .cost_fields)))

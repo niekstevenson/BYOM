@@ -110,17 +110,32 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
     if (n < 1) stop("Prediction needs at least one draw");
     // Each provider writes only its own rows. Keep the global factor order
     // for draw selection, random streams and data indices.
-    std::vector<int> offsets(F), counts(F), totals(providers.size());
+    struct Run { int first, index, offset, observations; };
+    std::vector<Run> runs;
+    runs.reserve(F);
+    std::vector<int> counts(F), totals(providers.size());
     for (int f = 0; f < F; ++f) {
         const auto& factor = model.factors[f];
         if (factor.evaluator >= int(providers.size())) stop("Supply one simulator per likelihood provider");
-        const auto& observations = providers[factor.evaluator]->observations;
+        const auto& sim = *providers[factor.evaluator];
+        const auto& observations = sim.observations;
         if (!observations.empty() && factor.data_index >= int(observations.size())) stop("Missing simulator observation count");
         auto& total = totals[factor.evaluator];
         const int rows = observations.empty() ? factor.observations : observations[factor.data_index];
         if (rows < 0 || (!rows && factor.observations) || rows > INT_MAX / n - total)
             stop("Invalid predictive dataset size");
-        offsets[f] = total;
+        int index = factor.data_index;
+        if (!sim.sequence.empty()) {
+            if (index >= int(sim.sequence.size()) || sim.sequence[index] < 0)
+                stop("Supply a nonnegative sequence ID for each simulator data index");
+            index = sim.sequence[index];
+        }
+        if (sim.sequence.empty() || !f || model.factors[f-1].evaluator != factor.evaluator ||
+            runs.back().index != index)
+            runs.push_back({f, index, total, 0});
+        else if (model.factors[f-1].columns != factor.columns)
+            stop("Factors simulated together need the same input columns");
+        runs.back().observations += rows;
         counts[f] = rows;
         total += rows;
     }
@@ -143,21 +158,31 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
 
     // Each batch owns a disjoint slice of the output and its own random stream.
     constexpr int batch = 64;
-    const int chunks = 1 + (n - 1) / batch, tasks = F * chunks;
+    const int groups = runs.size(), tasks = groups * (1 + (n - 1) / batch);
     cores = std::min(cores, tasks);
     tbb::global_control pool(tbb::global_control::max_allowed_parallelism, cores);
     std::atomic<int> next{0};
     parallel_for(cores, cores, [&](int) {
         FactorDesigns::Scratch scratch;
+        Mat stacked;
         for (int task = next.fetch_add(1); task < tasks; task = next.fetch_add(1)) {
-            const int f = task % F, start = task / F * batch;
-            if (!counts[f]) continue;
+            const int g = task % groups, start = task / groups * batch;
+            const auto& run = runs[g];
+            if (!run.observations) continue;
+            const int f = run.first, end = g + 1 < groups ? runs[g+1].first : F;
             const auto& factor = model.factors[f];
-            const auto& input = designs.inputs(f, packed.middleRows(start, std::min(n - start, batch)), scratch);
+            const auto draws = packed.middleRows(start, std::min(n - start, batch));
+            const auto& input = designs.inputs(f, draws, scratch);
+            if (end > f + 1) {
+                stacked.resize((end - f) * draws.rows(), input.cols());
+                stacked.topRows(draws.rows()) = input;
+                for (int j = f + 1; j < end; ++j)
+                    stacked.middleRows((j - f) * draws.rows(), draws.rows()) = designs.inputs(j, draws, scratch);
+            }
             const int rows = totals[factor.evaluator];
-            const Simulation output{counts[f], columns[factor.evaluator], offsets[f] + start * rows, rows};
+            const Simulation output{run.observations, columns[factor.evaluator], run.offset + start * rows, rows, end - f};
             RNG rng((random_seed << 32) | uint32_t(task));
-            providers[factor.evaluator]->simulate(factor.data_index, input, rng, output);
+            providers[factor.evaluator]->simulate(run.index, end == f + 1 ? input : stacked, rng, output);
         }
     });
     checkUserInterrupt();

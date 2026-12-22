@@ -88,6 +88,24 @@ struct Cost {
 };
 inline Cost operator+(Cost a,const Cost& b) { return a+=b; }
 using CostMap = std::map<std::string,Cost>;
+
+// Count a callback even when its provider throws.
+struct LikelihoodCall {
+    Cost& cost;
+    std::chrono::steady_clock::time_point start;
+    LikelihoodCall(Cost& cost, uint64_t rows, int observations) : cost(cost) {
+        cost.factor_rows += rows;
+        cost.observation_rows += rows * observations;
+        ++cost.physical_callbacks;
+        ++cost.logical_factor_calls;
+        if (rows > 1) cost.same_factor_grouped_rows += rows;
+        start = std::chrono::steady_clock::now();
+    }
+    ~LikelihoodCall() {
+        cost.callback_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+
 // One row per candidate. Subsets and repeated proposals can refer back to
 // the same current row. The scorer owns all views for the duration of the call.
 struct ProposalBatch {
@@ -108,6 +126,8 @@ struct Likelihood {
     // contributions. Called only by post-fit scoring or holdout refits.
     std::function<Mat(int,const Mat&,int)> pointwise;
     std::function<Vec(int,const Mat&,int,const ProposalBatch&)> propose;
+    // Return log likelihoods and write their input derivatives, one row per candidate.
+    std::function<Vec(int,const Mat&,int,Mat&)> gradient;
     explicit operator bool() const { return bool(evaluate); }
     Vec operator()(int factor, const Mat& rows) const { return evaluate(factor, rows); }
 };

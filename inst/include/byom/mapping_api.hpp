@@ -23,10 +23,12 @@ struct MappingAPI {
     void (*evaluate_row)(const MappingPlan *, const Vec &, MappingCursor &, int, Eigen::Ref<Mat>);
     void (*advance_row)(const MappingPlan *, const Vec &, MappingCursor &, int);
     MappingPlan::SharedRows (*share)(const MappingPlan *, const std::string &, const std::vector<int> &);
+    bool (*differentiable)(const MappingPlan *);
+    void (*pullback)(const MappingPlan *, MappingScratch &, const double *, Vec &);
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_8"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_9"));
     return *accessor();
 }
 

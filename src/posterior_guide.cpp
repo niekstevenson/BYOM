@@ -31,14 +31,15 @@ void MapTraining::append(const State& state, int sweep, int capacity, Snapshot s
 namespace {
 // Pair different chains and different times, so a chart also sees displacements
 // across separated chains. All likelihood values came from accepted states.
-std::deque<PaidPair> long_pairs(const Mat& x, const Vec& y, int first, int count, int chains) {
+ProposalPairs long_pairs(const Mat& x, const Vec& y, int first, int count, int chains) {
     const int half = count / 2;
-    std::deque<PaidPair> result;
+    ProposalPairs result;
+    result.data.resize(2 * x.cols() + 2, half * chains);
     for (int i = 0; i < half; ++i)
         for (int c = 0; c < chains; ++c) {
             const int a = (first + i) * chains + c;
             const int b = (first + half + i) * chains + (c + 1) % chains;
-            result.push_back({x.row(a).transpose(), x.row(b).transpose(), y[a], y[b]});
+            result.set(result.count, x.row(a).transpose(), x.row(b).transpose(), y[a], y[b], half * chains);
         }
     return result;
 }
@@ -97,16 +98,16 @@ Mat MapTraining::refit(const Model& m, QuadraticGuide& guide, int cores) const {
         const int half = train / 2;
         const auto early = fit_quadratic_pairs(base, 0, long_pairs(x, y, 0, half, chains));
         const auto recent = fit_quadratic_pairs(base, 0, long_pairs(x, y, train - half, half, chains));
+        const Vec old = base.differences(0, held);
         Vec residual(held.size());
-        Mat change(held.size(), 3);
-        for (int i = 0; i < int(held.size()); ++i) {
-            const auto& pair = held[i];
-            const double old = base.difference(0, pair.old_value, pair.new_value);
-            residual[i] = pair.new_log - pair.old_log - old;
-            change(i, 0) = early.difference(0, pair.old_value, pair.new_value) - old;
-            change(i, 1) = recent.difference(0, pair.old_value, pair.new_value) - old;
-            change(i, 2) = q.difference(0, pair.old_value, pair.new_value) - old;
+        for (int i = 0; i < held.size(); ++i) {
+            const auto pair = held[i];
+            residual[i] = pair.new_log - pair.old_log - old[i];
         }
+        Mat change(held.size(), 3);
+        change.col(0) = early.differences(0, held) - old;
+        change.col(1) = recent.differences(0, held) - old;
+        change.col(2) = q.differences(0, held) - old;
         // Shrink each fit against the incumbent on exactly the same held-out pairs.
         // Leave the scored block out when estimating its shrinkage.
         double fraction = 0;

@@ -21,9 +21,8 @@ for model comparison. Use \code{.factor} for the provider's data index
 and \code{.observation} for the column in the unweighted pointwise log
 likelihood. Both start at one. For compressed data, repeat these indices
 for each observation represented by a row. Include grouping labels and
-use \code{.response} columns for observed outcomes. For a sequence in
-which earlier outcomes influence later trials, keep trials in order
-within a factor and set \code{attr(observations, "ordered") <- TRUE}.}
+use \code{.response} columns for observed outcomes. If earlier outcomes
+affect later observations, identify the sequences as described below.}
 \item{rebuild}{For \code{\link{recovery}} and \code{\link{sbc}}, a function
 of one data frame that returns a fresh \code{byom_likelihood} for the
 simulated observations. See below.}
@@ -46,6 +45,19 @@ of trials. For example, a learning model may need all the trials of a
 participant to evaluate one parameter vector. To score individual
 observations with \code{\link{assess}}, supply observation metadata and
 a pointwise likelihood function.
+}
+\section{Shared histories}{
+Keep observations in time order within each history. Set
+\code{attr(observations, "sequence")} to one nonmissing label per row
+before calling \code{native_likelihood()}. For example, a learner may
+carry feedback across stimuli even when each stimulus has its own
+likelihood factor.
+\preformatted{
+attr(observations, "sequence") <- observations$learner
+}
+Labels are local to the provider. When each factor has its own history,
+\code{attr(observations, "ordered") <- TRUE} uses the factor as the
+sequence label. Omit both attributes for independent observations.
 }
 \section{Selecting likelihood trials}{
 Use \code{likelihood_rows()} when preparing a provider. A participant may
@@ -94,6 +106,17 @@ private buffers for worker slots. To support parallel sampling, supply
 serially in that slot, using only thread-safe C++ code and the slot's
 own buffers. The sampler schedules parallel work across slots subject
 to \code{cores}.
+
+The optional native callback \code{gradient(data_index, rows, worker, derivatives)}
+returns the same vector of log likelihoods as \code{evaluate}. Fill
+\code{derivatives}, a preallocated matrix the size of \code{rows}, with the
+derivative of each row's log likelihood with respect to each input in that row.
+Include any multiplicities, transformations and likelihood floors applied
+inside the provider. BYOM applies the design and prior derivatives separately.
+The same worker isolation rules apply. Supplying this callback enables
+gradient training automatically for eligible random effects in
+\code{\link{sample_mcmc}}. Each returned value and its derivatives count
+as one likelihood row.
 
 The prior is on the Gaussian coefficients. When transforming those
 coefficients inside the likelihood, evaluate the density of the observed

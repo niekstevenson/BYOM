@@ -151,9 +151,16 @@ model assigns to the entire dataset, averaged over its prior. See
 \emph{Model evidence} below.}
 }
 
-For likelihoods where a trial depends on earlier outcomes, keep complete
-sequences together in a holdout or use leave-future-out cross-validation.
-Trial order follows the observation data. The final forecast block may
+When earlier outcomes influence later trials, keep each history in
+one holdout unit. For example, if a participant learns across items,
+\code{holdout = ~ participant} keeps their history intact. Holding out
+an item would leave its feedback in later training trials. BYOM checks
+the histories declared by each \code{\link{native_likelihood}} provider
+before scoring or refitting.
+
+To predict later trials, use \code{method = "lfo"} with a grouping
+column identifying complete histories. Trial order follows the
+observation data. The final forecast block may
 be shorter than \code{horizon}. Joint scores evaluate the whole block.
 Observation scores condition each prediction on the preceding outcomes
 in that block.

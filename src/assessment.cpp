@@ -3,6 +3,7 @@
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
 #include <tbb/global_control.h>
+#include <atomic>
 #include <memory>
 #include <map>
 #include <set>
@@ -62,17 +63,11 @@ struct Scoring : FactorDesigns {
     Mat evaluate_input(int f, const Mat& input, bool full, int worker) {
         const auto& factor = model.factors[f];
         const auto& provider = providers[factor.evaluator];
-        auto& cost = costs[worker];
-        cost.factor_rows += input.rows();
-        cost.observation_rows += uint64_t(input.rows())*factor.observations;
-        ++cost.physical_callbacks; ++cost.logical_factor_calls;
-        if (input.rows()>1) cost.same_factor_grouped_rows += input.rows();
-        const auto start=std::chrono::steady_clock::now();
+        LikelihoodCall call(costs[worker], input.rows(), factor.observations);
         Mat values;
         if (full) values = provider.evaluate_worker ? provider.evaluate_worker(factor.data_index,input,worker)
                                                    : provider.evaluate(factor.data_index,input);
         else values = provider.pointwise(factor.data_index,input,worker);
-        cost.callback_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
         return values;
     }
     Mat evaluate(int f, const Eigen::Ref<const Mat>& packed, bool full, int worker) {
@@ -350,18 +345,25 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
     std::vector<std::vector<int>> integrated;
     for(auto& entry:grouped) integrated.push_back(std::move(entry.second));
     std::atomic<int> next{0};
-    const int chunks=integrated.size()==units.size() ? 0 : (packed.rows()+63)/64;
+    std::vector<bool> full(model.factor_count());
+    std::vector<int> conditional;
+    for (int f = 0; f < model.factor_count(); ++f) {
+        if (by_factor[f].empty()) continue;
+        conditional.push_back(f);
+        full[f] = std::all_of(by_factor[f].begin(), by_factor[f].end(),
+                              [](const auto& x) { return x.second->full; });
+    }
+    const int chunks = conditional.empty() ? 0 : (packed.rows() + 63) / 64;
     parallel_for(cores,cores,[&](int worker) {
         for(int chunk=worker;chunk<chunks;chunk+=cores) {
             int begin=chunk*64,count=std::min(64,int(packed.rows())-begin);
             const auto rows=packed.middleRows(begin,count);
-            for(int f=0;f<model.factor_count();++f) if(!by_factor[f].empty()) {
-                const bool full=std::all_of(by_factor[f].begin(),by_factor[f].end(),[](const auto& x){return x.second->full;});
-                Mat values=scorer.evaluate(f,rows,full,worker);
+            for(int f : conditional) {
+                Mat values=scorer.evaluate(f,rows,full[f],worker);
                 for(const auto& entry:by_factor[f]) {
                     const auto& p=*entry.second;
                     auto destination=result.col(entry.first).segment(begin,count);
-                    if(full) destination+=values.col(0);
+                    if(full[f]) destination+=values.col(0);
                     else for(int j=0;j<int(p.columns.size());++j) destination.noalias()+=p.weights[j]*values.col(p.columns[j]);
                 }
             }

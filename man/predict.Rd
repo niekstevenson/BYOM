@@ -58,9 +58,9 @@ for each replicate.
 \section{Writing a C++ simulator}{
 Include \code{<byom/api.hpp>}. Return an owning external pointer to a
 \code{byom::Simulator} tagged with \code{byom::simulator_pointer_tag}.
-Its fields are the outcome names, the simulation function and optionally
-the number of observations per data index. The last field defaults to
-the model's \code{observation_count}. Set it to the original trial counts
+Supply outcome names and a simulation function. The optional
+\code{observations} vector defaults to each factor's \code{observation_count}.
+Set it to the original trial counts by data index
 when the likelihood combines repeated trials. A factor with zero observations
 and zero requested simulations produces no rows and skips the callback.
 
@@ -69,12 +69,21 @@ const byom::Simulation& out)}. The zero-based data index and columns of
 \code{rows} match the likelihood. Each row represents one joint draw.
 Formula models supply linear predictors. Apply the same transformations
 as in your likelihood. A \code{\link{coefficient_model}} supplies combined
-coefficients for one level and task. Use its trial design to generate the
+coefficients for one likelihood group. Use its trial design to generate the
 sequence, starting with fresh history for each draw.
 
 Write numeric values to \code{out(draw, observation, outcome)} with indices
 starting at zero. The observation and outcome indices default to zero.
-Loop over \code{rows.rows()} draws and \code{out.observations} observations.
+By default each call covers one factor and \code{rows.rows()} draws.
+
+When several factors share a history, set \code{sequence} to a vector of
+nonnegative IDs indexed by data index. Consecutive factors with the same
+provider, input columns and sequence ID form one call. The callback receives
+the sequence ID as \code{index}. For \code{n = rows.rows() / out.factors}
+draws, row \code{j * n + i} holds draw \code{i} for factor \code{j} within
+the sequence. Simulate in trial order and write the \code{out.observations}
+results in factor order, preserving trial order within each factor.
+
 BYOM can call the function concurrently. Keep mutable state local to the
 call and use the supplied random generator. All R calls belong in setup.
 See \code{system.file("examples", "normal_likelihood.cpp", package = "BYOM")}

@@ -4,21 +4,25 @@
 #include <atomic>
 
 namespace byom {
-template<class Function> void parallel_for(int cores, int count, const Function &function) {
+// A worker owns one scratch slot for the duration of a task.
+template<class Function> void parallel_tasks(int cores, int count, const Function& task) {
     if (cores == 1 || count < 2) {
-        for (int i = 0; i < count; ++i)
-            function(i);
+        for (int i = 0; i < count; ++i) task(0, i);
         return;
     }
     if (count <= cores) {
-        tbb::parallel_for(0, count, function);
+        tbb::parallel_for(0, count, [&](int i) { task(i, i); });
         return;
     }
     std::atomic<int> next{0};
-    tbb::parallel_for(0, cores, [&](int) {
+    tbb::parallel_for(0, cores, [&](int worker) {
         for (int i = next.fetch_add(1, std::memory_order_relaxed); i < count;
              i = next.fetch_add(1, std::memory_order_relaxed))
-            function(i);
+            task(worker, i);
     });
+}
+
+template<class Function> void parallel_for(int cores, int count, const Function& function) {
+    parallel_tasks(cores, count, [&](int, int i) { function(i); });
 }
 }

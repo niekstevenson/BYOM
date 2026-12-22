@@ -11,7 +11,7 @@ struct SamplerOptions {
     int adapt = 4096, collapsed_batch = 1;
     double transport_acceptance = 0.65, coordinate_acceptance = 0.75;
     uint64_t seed = 20260812;
-    bool store_predictors = false, resume = false;
+    bool store_predictors = false, resume = false, joint_hmc = true, gradients = true;
     std::string checkpoint;
     std::optional<double> rhat = 1.1, ess;
     int max_iterations = std::numeric_limits<int>::max();
@@ -157,6 +157,40 @@ struct LocalHMCTuning {
     int steps = 1;
     template<class A> void serialize(A& a) { a(charts, frequency, steps); }
 };
+struct GradientTransport {
+    struct Direction {
+        Mat generator;
+        double step = 0, weight = 0, additional = 0;
+        bool curved = false;
+        template<class A> void serialize(A& a) { a(generator, step, weight, additional, curved); }
+    };
+    int association = -1, pivot = -1;
+    double curvature = 0, frequency = 0;
+    Mat precision, inverse, slope;
+    Vec center;
+    std::vector<Direction> directions;
+    std::vector<RNG> streams, auxiliary;
+    uint64_t attempts = 0, accepted = 0;
+    template<class A> void serialize(A& a) {
+        a(association, pivot, curvature, frequency, precision, inverse, slope, center,
+          directions, streams, auxiliary, attempts, accepted);
+    }
+};
+struct JointHMC {
+    int association = -1, rank = 0;
+    bool numerical = false;
+    std::vector<int> block;
+    Mat transform, inverse, fixed_map, precision, metric;
+    double step = 0, rotation = 0;
+    std::vector<Vec> momentum;
+    std::vector<RNG> streams;
+    Vec threshold;
+    uint64_t attempts = 0, accepted = 0;
+    template<class A> void serialize(A& a) {
+        a(association, rank, numerical, block, transform, inverse, fixed_map, precision, metric,
+          step, rotation, momentum, streams, threshold, attempts, accepted);
+    }
+};
 struct Mode {
     Vec center, gradient;
     Mat information;
@@ -203,6 +237,9 @@ struct SamplerRun {
     DirectionalMove directional;
     MapTraining training;
     LocalHMCTuning local_hmc;
+    bool gradient_start = false;
+    JointHMC joint;
+    std::vector<GradientTransport> gradient_transport;
     std::vector<ModeMove> modes;
     Tempering tempering;
     Mat fixed_tuning;
@@ -225,7 +262,7 @@ struct SamplerRun {
         a(transport, axes, fixed_tuning, training.recent, local_transport);
         a(draws, fixed_movement, term_movement);
         a(cost, factor_cost, kernel_cost, stage_cost, evaluator_cost, wall_seconds);
-        a(directional, training, local_hmc, modes, tempering, sums, scans);
+        a(directional, training, local_hmc, gradient_start, joint, gradient_transport, modes, tempering, sums, scans);
     }
 };
 using Progress = std::function<void(Stage, int)>;

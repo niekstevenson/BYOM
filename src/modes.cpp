@@ -427,7 +427,9 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
     const bool native = sc.plan->native;
     const int workers = native ? std::min(o.cores, n) : 1;
     std::vector<Scorer> scores;
-    for (int i = 0; i < workers; ++i) scores.emplace_back(sc, 1, native ? i : -1);
+    scores.reserve(workers);
+    const int width = native ? (o.cores + workers - 1) / workers : 1;
+    for (int i = 0; i < workers; ++i) scores.emplace_back(sc, width, native ? 0 : -1);
     std::vector<Peak> peaks(n);
     // Probe beyond the occupied region even if all chains agree.
     const int epochs = bank.disagreement() ? 4 : 1;
@@ -435,12 +437,10 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
         const int at = (2 * k + 1) * bank.states.size() / (2 * epochs);
         const auto& s = *bank.states[at];
         const auto eta = m.predictors(s.fixed, s.effects);
-        parallel_for(workers, workers, [&](int w) {
-            for (int j = w; j < n; j += workers) {
-                Site b(m, blocks[j], s.fixed);
-                for (int c = 0; c < o.chains; ++c)
-                    screen(Target(scores[w], b, eta, s, c), at, bank.logs[at], peaks[j]);
-            }
+        parallel_tasks(workers, n, [&](int w, int j) {
+            Site b(m, blocks[j], s.fixed);
+            for (int c = 0; c < o.chains; ++c)
+                screen(Target(scores[w], b, eta, s, c), at, bank.logs[at], peaks[j]);
         });
     }
     for (auto& worker : scores) sc.collect(worker);
@@ -461,15 +461,13 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + count, order.end(),
                       [&](int i, int j) { return mass[i] > mass[j]; });
-    const int tasks = std::min(count, workers), width = o.cores / tasks;
     scores.clear();
-    for (int w = 0; w < tasks; ++w) scores.emplace_back(sc, width, native ? w * width : -1);
-    parallel_for(tasks, tasks, [&](int w) {
-        for (int i = w; i < count; i += tasks) {
-            int j = order[i];
-            RNG rng(o.seed + 104729ULL * (j + 1));
-            train(scores[w], bank, peaks[j], blocks[j], rng);
-        }
+    const int tasks = std::min(count, workers);
+    for (int w = 0; w < tasks; ++w) scores.emplace_back(sc, o.cores, native ? 0 : -1);
+    parallel_tasks(tasks, count, [&](int w, int i) {
+        int j = order[i];
+        RNG rng(o.seed + 104729ULL * (j + 1));
+        train(scores[w], bank, peaks[j], blocks[j], rng);
     });
     for (auto& worker : scores) sc.collect(worker);
     for (auto& block : blocks)

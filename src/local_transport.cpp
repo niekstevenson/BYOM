@@ -148,12 +148,13 @@ struct LocalTransport::Impl {
             totals.maxCoeff(&selected);
             ridge = candidates[selected];
             conditional_gain = (totals[selected] - totals[0]) / rows.rows();
-            Regression fitted(context, rows);
-            context_center = fitted.center;
-            regression = fitted.coefficient(ridge);
-            rows.noalias() -= (context.rowwise() - context_center.transpose()) * regression.transpose();
+            if (selected) {
+                Regression fitted(context, rows);
+                context_center = fitted.center;
+                regression = fitted.coefficient(ridge);
+                rows.noalias() -= (context.rowwise() - context_center.transpose()) * regression.transpose();
+            }
             student = fit_robust_student(rows, reference, degrees);
-            if (selected == 0) regression.resize(0, 0);
             return scores.col(selected);
         }
         std::array<Mat, 3> conditional_scales(const Vec& mean, const Mat& precision_factor) const {

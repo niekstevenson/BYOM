@@ -70,10 +70,15 @@ std::vector<FittingBlock> fitting_blocks(const Model &model, const State &state)
   return out;
 }
 using References = std::map<std::string, StudentReference>;
-References fit_references(const Model &model, const State &state) {
+References fit_references(const Model &model, const State &state, int cores) {
+  auto blocks = fitting_blocks(model, state);
+  std::vector<StudentReference> fits(blocks.size());
+  parallel_for(cores, blocks.size(), [&](int i) {
+    fits[i] = fit_robust_student(blocks[i].rows, blocks[i].covariance);
+  });
   References out;
-  for (const auto &block : fitting_blocks(model, state))
-    out.emplace(block.key, fit_robust_student(block.rows, block.covariance));
+  for (size_t i = 0; i < blocks.size(); ++i)
+    out.emplace(std::move(blocks[i].key), std::move(fits[i]));
   return out;
 }
 std::vector<Mat> select_designs(const std::vector<Mat> &designs, const std::vector<int> &factors) {
@@ -236,11 +241,9 @@ void install_block(State &state, const std::vector<int> &factors, const BlockUpd
     state.loglik.col(factors[j]) = update.loglik.col(j);
   }
 }
-PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, const State &held,
+PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, const References &references,
                             std::vector<RNG> &rngs, int cores) {
-  References references = fit_references(model, held);
   PopulationSweep result;
-  result.reference_fits = references.size();
   std::set<int> associated;
   for (const auto &a : model.associations)
     associated.insert(a.fixed);
@@ -334,29 +337,50 @@ PopulationSweep group_sweep(const Model &model, Scorer &scorer, State &state, co
   gibbs_sweeps(model, state, rngs, 8, false, cores);
   return result;
 }
+// A reference has the same normalizer for all rows in a comparison or slice.
+double log_normalizer(const StudentReference &ref) {
+  const double d = ref.mean.size(), df = ref.degrees;
+  return std::lgamma(.5 * (df + d)) - std::lgamma(.5 * df) -
+         .5 * (d * std::log(df * pi) + logdet_cholesky(ref.scale_chol));
+}
+double log_kernel(const StudentReference &ref, double radius2) {
+  return -.5 * (ref.degrees + ref.mean.size()) * std::log1p(radius2 / ref.degrees);
+}
+template<class Row>
+double row_density(const StudentReference &ref, double constant, const Row &row, Vec &white) {
+  white = row.transpose() - ref.mean;
+  ref.scale_chol.triangularView<Eigen::Lower>().solveInPlace(white);
+  return constant + log_kernel(ref, white.squaredNorm());
+}
 double regret(const std::vector<FittingBlock> &left, const std::vector<FittingBlock> &right, int cores) {
   std::vector<double> losses(left.size());
   parallel_for(cores, left.size(), [&](int i) {
     const auto &x = left[i].rows, &y = right[i].rows;
     const auto a = fit_robust_student(x, left[i].covariance);
     const auto b = fit_robust_student(y, right[i].covariance);
+    const double ca = log_normalizer(a), cb = log_normalizer(b);
+    Vec white(x.cols());
     double forward = 0, reverse = 0;
     for (int j = 0; j < x.rows(); ++j)
-      forward += a.logpdf(x.row(j).transpose()) - b.logpdf(x.row(j).transpose());
+      forward += row_density(a, ca, x.row(j), white) - row_density(b, cb, x.row(j), white);
     for (int j = 0; j < y.rows(); ++j)
-      reverse += b.logpdf(y.row(j).transpose()) - a.logpdf(y.row(j).transpose());
+      reverse += row_density(b, cb, y.row(j), white) - row_density(a, ca, y.row(j), white);
     losses[i] = std::max({0., forward / x.rows(), reverse / y.rows()});
   });
   return losses.empty() ? 0. : *std::max_element(losses.begin(), losses.end());
 }
+State coefficient_rows(const State &s, const std::vector<int> &rows) {
+  State out;
+  out.fixed = s.fixed(rows, Eigen::all);
+  out.effects = s.effects(rows, Eigen::all);
+  out.covariance_coordinates = s.covariance_coordinates(rows, Eigen::all);
+  return out;
+}
 } // namespace
 
 double StudentReference::logpdf(const Vec &value) const {
-  Vec white = scale_chol.triangularView<Eigen::Lower>().solve(value - mean);
-  const double d = mean.size();
-  return std::lgamma(.5 * (degrees + d)) - std::lgamma(.5 * degrees) -
-         .5 * (d * std::log(degrees * pi) + logdet_cholesky(scale_chol)) -
-         .5 * (degrees + d) * std::log1p(white.squaredNorm() / degrees);
+  Vec white;
+  return row_density(*this, log_normalizer(*this), value.transpose(), white);
 }
 StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covariance, double degrees) {
   const double shrink = .02;
@@ -367,16 +391,20 @@ StudentReference fit_robust_student(const Mat &rows, const Mat &reference_covari
   Mat scale = (1 - shrink) * (residual.transpose() * residual / (rows.rows() - 1)) * (degrees - 2) /
                   degrees +
               (shrink + 1e-10) * reference;
+  Mat work, previous;
+  Vec weights, previous_center;
   for (int iteration = 0; iteration < 50; ++iteration) {
-    Mat l = cholesky(scale);
-    Mat white =
-        l.triangularView<Eigen::Lower>().solve((rows.rowwise() - center.transpose()).transpose());
-    Vec weights =
-        ((degrees + d) / (degrees + white.array().square().colwise().sum())).transpose().matrix();
+    const Mat l = cholesky(scale);
+    work = residual.transpose();
+    l.triangularView<Eigen::Lower>().solveInPlace(work);
+    weights = ((degrees + d) / (degrees + work.array().square().colwise().sum())).transpose();
+    center.swap(previous_center);
     center = rows.transpose() * weights / weights.sum();
     residual = rows.rowwise() - center.transpose();
-    scale = (1 - shrink) * (residual.transpose() * weights.asDiagonal() * residual / rows.rows()) +
-            (shrink + 1e-10) * reference;
+    work = residual.transpose() * weights.asDiagonal();
+    scale.swap(previous);
+    scale = (1 - shrink) * (work * residual / rows.rows()) + (shrink + 1e-10) * reference;
+    if (center == previous_center && scale == previous) break;
   }
   return {center, cholesky(scale), degrees};
 }
@@ -385,21 +413,22 @@ GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &
   const int chains = current.rows(), d = current.cols();
   GessResult out{current, std::vector<int>(chains, 0)};
   Mat centered(chains, d), directions(chains, d);
-  Vec threshold(chains), angle(chains), lower(chains), upper(chains);
+  Vec threshold(chains), angle(chains), lower(chains), upper(chains), constants(chains), white(d);
   std::vector<int> pending(chains);
   std::iota(pending.begin(), pending.end(), 0);
   for (int c = 0; c < chains; ++c) {
     const auto &ref = references[c];
-    Vec center = current.row(c).transpose() - ref.mean;
-    centered.row(c) = center.transpose();
-    Vec white = ref.scale_chol.triangularView<Eigen::Lower>().solve(center);
-    const double mixing =
-        gamma(rngs[c], .5 * (ref.degrees + d), 2 / (ref.degrees + white.squaredNorm()));
+    white = current.row(c).transpose() - ref.mean;
+    centered.row(c) = white.transpose();
+    ref.scale_chol.triangularView<Eigen::Lower>().solveInPlace(white);
+    const double radius2 = white.squaredNorm();
+    const double mixing = gamma(rngs[c], .5 * (ref.degrees + d), 2 / (ref.degrees + radius2));
     if (!(mixing > 0) || !std::isfinite(mixing))
       throw std::runtime_error("GESS conditional precision is invalid");
     directions.row(c) =
         (ref.scale_chol * normal_vector(rngs[c], d) / std::sqrt(mixing)).transpose();
-    threshold[c] = cached[c] - ref.logpdf(current.row(c).transpose()) + std::log(uniform(rngs[c]));
+    constants[c] = log_normalizer(ref);
+    threshold[c] = cached[c] - (constants[c] + log_kernel(ref, radius2)) + std::log(uniform(rngs[c]));
     angle[c] = 2 * pi * uniform(rngs[c]);
     lower[c] = angle[c] - 2 * pi;
     upper[c] = angle[c];
@@ -418,7 +447,8 @@ GessResult gess_update(const Mat &current, const Vec &cached, std::vector<RNG> &
     std::vector<int> rejected;
     for (size_t i = 0; i < pending.size(); ++i) {
       int c = pending[i];
-      if (values[i] - references[c].logpdf(candidate.row(i).transpose()) > threshold[c]) {
+      const auto &ref = references[c];
+      if (values[i] - row_density(ref, constants[c], candidate.row(i), white) > threshold[c]) {
         out.values.row(c) = candidate.row(i);
       } else {
         if (angle[c] < 0)
@@ -446,45 +476,51 @@ int population_size(const Model &model, int chains) {
   return 2 * std::max({32, dimension + 2, (chains + 1) / 2});
 }
 State subset_state(const State &state, const std::vector<int> &indices) {
-  State out;
-  out.fixed.resize(indices.size(), state.fixed.cols());
-  out.effects.resize(indices.size(), state.effects.cols());
-  out.covariance_coordinates.resize(indices.size(), state.covariance_coordinates.cols());
-  out.loglik.resize(indices.size(), state.loglik.cols());
+  State out = coefficient_rows(state, indices);
+  out.loglik = state.loglik(indices, Eigen::all);
   for (const auto &eta : state.predictors)
-    out.predictors.push_back(Mat(indices.size(), eta.cols()));
-  for (size_t j = 0; j < indices.size(); ++j) {
-    int i = indices[j];
-    out.fixed.row(j) = state.fixed.row(i);
-    out.effects.row(j) = state.effects.row(i);
-    out.covariance_coordinates.row(j) = state.covariance_coordinates.row(i);
-    out.loglik.row(j) = state.loglik.row(i);
-    for (size_t f = 0; f < state.predictors.size(); ++f)
-      out.predictors[f].row(j) = state.predictors[f].row(i);
-  }
+    out.predictors.emplace_back(eta(indices, Eigen::all));
   return out;
 }
 PopulationSweep population_sweep(const Model &model, Scorer &scorer, State &state,
                                  std::vector<RNG> &rngs, int cores) {
-  const int population = state.chains();
+  const int n = state.chains() / 2;
+  const int lanes = scorer.plan->native ? std::min(cores, n) : 1;
+  std::vector<Scorer> workers;
+  if (lanes > 1) {
+    workers.reserve(lanes);
+    for (int w = 0; w < lanes; ++w) workers.emplace_back(scorer, 1, w, w);
+  }
+  std::vector<PopulationSweep> parts(lanes);
   PopulationSweep total;
   for (int half = 0; half < 2; ++half) {
-    std::vector<int> active(population / 2), held(population / 2);
-    std::iota(active.begin(), active.end(), half * population / 2);
-    std::iota(held.begin(), held.end(), (1 - half) * population / 2);
-    State updated = subset_state(state, active);
-    std::vector<RNG> active_rngs;
-    for (int c : active)
-      active_rngs.push_back(rngs[c]);
-    PopulationSweep result =
-        group_sweep(model, scorer, updated, subset_state(state, held), active_rngs, cores);
-    replace_members(state, active, updated);
-    for (size_t j = 0; j < active.size(); ++j)
-      rngs[active[j]] = active_rngs[j];
-    total.reference_fits += result.reference_fits;
-    for (auto &item : result.brackets)
-      total.brackets.emplace("half" + std::to_string(half) + ":" + item.first,
-                             std::move(item.second));
+    std::vector<int> held(n);
+    std::iota(held.begin(), held.end(), (1 - half) * n);
+    auto refs = fit_references(model, coefficient_rows(state, held), cores);
+    total.reference_fits += refs.size();
+    // The active members are independent conditional on the held half.
+    // Each batch advances through its own slice brackets without waiting for the others.
+    auto collect = [&] { for (auto& worker : workers) scorer.collect(worker); };
+    try {
+      parallel_for(lanes, lanes, [&](int w) {
+        const int start = n * w / lanes, end = n * (w + 1) / lanes;
+        std::vector<int> active(end - start);
+        std::iota(active.begin(), active.end(), half * n + start);
+        State updated = subset_state(state, active);
+        auto first = rngs.begin() + active.front();
+        std::vector<RNG> streams(first, first + active.size());
+        parts[w] = group_sweep(model, lanes > 1 ? workers[w] : scorer, updated, refs,
+                               streams, lanes > 1 ? 1 : cores);
+        replace_members(state, active, updated);
+        std::copy(streams.begin(), streams.end(), first);
+      });
+    } catch (...) { collect(); throw; }
+    collect();
+    for (auto &part : parts)
+      for (auto &[key, steps] : part.brackets) {
+        auto &values = total.brackets["half" + std::to_string(half) + ":" + key];
+        values.insert(values.end(), steps.begin(), steps.end());
+      }
   }
   return total;
 }
@@ -547,7 +583,9 @@ PopulationStability::PopulationStability(unsigned long long seed) : rng(seed + 7
 void PopulationStability::observe(const Model &model, const State &state, int completed, int cores) {
   constexpr int interval = 50, lookback = 25, bootstrap_pairs = 199;
   if (completed % interval == interval - lookback) {
-    comparison = state;
+    comparison.fixed = state.fixed;
+    comparison.effects = state.effects;
+    comparison.covariance_coordinates = state.covariance_coordinates;
   }
   if (completed % interval)
     return;
@@ -557,18 +595,16 @@ void PopulationStability::observe(const Model &model, const State &state, int co
   event.regret = regret(left, right, cores);
   event.bootstrap.resize(bootstrap_pairs);
   const int members = state.chains();
-  int exceed = 0;
-  for (int replicate = 0; replicate < bootstrap_pairs; ++replicate) {
-    std::vector<int> a(members), b(members);
-    for (int &i : a)
-      i = std::uniform_int_distribution<int>(0, members - 1)(rng);
-    for (int &i : b)
-      i = std::uniform_int_distribution<int>(0, members - 1)(rng);
-    event.bootstrap[replicate] = regret(fitting_blocks(model, subset_state(state, a)),
-                                        fitting_blocks(model, subset_state(state, b)), cores);
-    if (event.bootstrap[replicate] >= event.regret)
-      ++exceed;
-  }
+  // Draw indices in order, then fit independent replicates without copying trial predictors.
+  std::vector<std::vector<int>> samples(2 * bootstrap_pairs, std::vector<int>(members));
+  std::uniform_int_distribution<int> index(0, members - 1);
+  for (auto &sample : samples)
+    for (int &i : sample) i = index(rng);
+  parallel_for(cores, bootstrap_pairs, [&](int r) {
+    auto blocks = [&](int j) { return fitting_blocks(model, coefficient_rows(state, samples[j])); };
+    event.bootstrap[r] = regret(blocks(2 * r), blocks(2 * r + 1), 1);
+  });
+  const int exceed = (event.bootstrap.array() >= event.regret).count();
   event.tail = (1. + exceed) / (bootstrap_pairs + 1);
   stopped = event.tail > .05;
   event.stop = stopped;

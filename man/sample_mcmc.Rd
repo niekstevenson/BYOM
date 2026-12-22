@@ -15,7 +15,8 @@ sample_mcmc(model, iterations, chains = 4L, warmup = 500L,
   checkpoint = NULL, checkpoint_every = 1000L, resume = FALSE,
   progress = interactive(), cores = 1L,
   transport_acceptance = 0.65, coordinate_acceptance = 0.75,
-  collapsed_batch = 1L, rhat = 1.1, ess = NULL, max_iterations = NULL)
+  collapsed_batch = 1L, rhat = 1.1, ess = NULL, max_iterations = NULL,
+  joint_hmc = TRUE, gradients = TRUE)
 diagnostics(x)
 }
 \arguments{
@@ -50,6 +51,12 @@ Higher targets generally lead to smaller steps.}
 integrates out a random-effects covariance matrix during an update.
 The default updates one level at a time. Larger batches use a joint
 acceptance decision.}
+\item{gradients}{Use native likelihood derivatives, when available, to
+initialize direct coefficient models and train proposals for random effects.
+Set to \code{FALSE} to use likelihood values alone.}
+\item{joint_hmc}{Allow a joint Hamiltonian proposal when chains still
+disagree after adaptation. It uses a native likelihood gradient if available
+and enabled. Otherwise BYOM estimates slopes from batched likelihood values.}
 \item{rhat}{Upper limit for rank-normalized split Rhat. Every monitored
 value must be strictly below this limit. Use \code{NULL} to skip this check.}
 \item{ess}{Optional minimum bulk effective sample size for each monitored
@@ -107,6 +114,28 @@ For posteriors with separated peaks, BYOM can learn proposals that jump
 between regions. It can also run extra chains with a flatter likelihood
 and exchange states with them. Only draws from the target posterior
 contribute to the results.
+
+With \code{gradients = TRUE}, BYOM can train proposals from derivatives
+of the log likelihood. A term needs derivatives from every likelihood
+factor it affects. For terms updated in one block per level, BYOM
+compares a local proposal trained on values with one trained on derivatives.
+A separate proposal moves fixed effects, deviations
+and their covariance together. It requires a Huang--Wand term with a
+common invertible map from the fixed coefficients. Both proposals use
+ordinary likelihood evaluations during retained sampling.
+
+When the chains still disagree, \code{joint_hmc = TRUE} allows BYOM to
+select one eligible Huang--Wand term. It moves the means, covariance and
+deviations together along weakly identified combinations of coefficients.
+BYOM reuses the native scores from training. Without native gradients,
+one panel of numerical slopes trains both population proposals. BYOM
+freezes the directions and step sizes before sampling. Each attempt
+uses one midpoint gradient or a batch of likelihoods at the midpoint
+and one perturbation per direction.
+The endpoint uses the ordinary likelihood in both cases. If a local
+Hamiltonian proposal already uses the term's likelihood gradients, the
+joint Hamiltonian update runs on the first ordinary sweep and once
+after each run of those local sweeps.
 }
 \value{
 \code{sample_mcmc()} returns a \code{byom_fit}. Use \code{\link{draws}}
@@ -130,7 +159,15 @@ fit and by phase, including training and rejected proposals.}
 \item{\code{learning}, \code{transport_diagnostics}, \code{exploration}}{
 Training lengths, proposal settings and use of jumps or exchanges
 between chains at different likelihood powers. See
-\code{learning$adapt$reviews} for the decisions at each review.}
+\code{learning$adapt$reviews} for the decisions at each review.
+\code{exploration$score_guides} names terms using derivative-trained local
+proposals. For each active joint proposal, \code{exploration$gradient_transport}
+gives its term, main attempt probability, expected additional attempts per
+sweep and counts of attempted and accepted moves across chains.
+When a joint Hamiltonian update is active, \code{exploration$joint_hmc}
+reports the term and coefficients considered, the number of directions
+moved (\code{rank}), whether the slopes were calculated numerically
+(\code{numerical}), step size, rotation and acceptance counts.}
 \item{\code{fixed_frequency}, \code{population_axes}}{How often BYOM
 proposes changes to fixed effects and which step sizes and frequencies
 it uses for individual population means and scales.}

@@ -192,6 +192,8 @@ public:
     std::vector<std::vector<int>> output_groups(int column) const;
     // Prepared native providers guarantee dimensions; output is column-major.
     void evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const;
+    bool differentiable() const;
+    void pullback(MappingScratch& scratch, const double* seed, Vec& gradient) const;
     Mat evaluate(const Vec& coefficients) const;
     std::vector<Mat> evaluate_batch(const Mat& coefficients) const;
 

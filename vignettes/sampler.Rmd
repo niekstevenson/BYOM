@@ -18,7 +18,7 @@ data determine the effect.
 We'll follow a model through `sample_mcmc()`, derive the updates that
 move these quantities together, and inspect the work the sampler did.
 The example has a Gaussian likelihood so we can calculate several
-answers by hand. BYOM only asks the likelihood for values.
+answers by hand. This example supplies likelihood values alone.
 
 ## One fit to follow
 
@@ -96,7 +96,7 @@ see for the transport steps.
 
 | Phase | What BYOM learns or does | What ends it |
 |:--|:--|:--|
-| Construction | Finds plausible joint states and local likelihood shapes | Stability of the initial reference distributions |
+| Construction | Finds plausible joint states and local likelihood shapes | Stable references or a short refinement after gradient initialization |
 | Warmup | Compares local updates and tunes scales and frequencies | Two readiness checks or `warmup` |
 | Adaptation | Fits conditional maps and measures the value of more training | Two reviews without a detectable gain or `adapt` |
 | Final pilots | Calibrates population moves and looks for separated peaks | Completion of the selected pilots |
@@ -112,11 +112,19 @@ well-defined conditional update. This is the idea behind
 [generalized elliptical slice sampling](https://arxiv.org/abs/1210.7477).
 Unresolved slice proposals for the same factor can be scored together.
 
-Every 50 sweeps BYOM compares the fitted references with those 25
-sweeps earlier. A bootstrap over whole ensemble members estimates how
+With likelihood values alone, BYOM compares the fitted references
+every 50 sweeps with those from 25 sweeps earlier. A bootstrap over whole ensemble members estimates how
 much change to expect from fitting noise. Once the change is consistent
 with that noise, the sampler uses the ensemble to initialize chains
 and construct four local quadratics per factor.
+
+A likelihood that takes one complete coefficient vector per participant
+can supply derivatives for initialization. This works for a single
+participant and for one Huang--Wand term with a shared mean.
+BYOM selects promising prior draws separately for each level, takes up to
+58 damped BFGS steps under a Gaussian penalty and disperses the results
+using the estimated curvature. It then reassembles the hierarchy and
+runs 32 ensemble sweeps. These steps only supply starting points.
 
 ### Learn the shape of each likelihood
 
@@ -462,7 +470,7 @@ Here the target includes every factor affected by the block, with
 the other crossed effects held fixed.
 
 A maximum $\widehat R>1.1$ at the last adaptation review activates
-two further procedures. This is an internal training decision,
+additional proposal training. This is an internal decision,
 separate from `rhat` in the sampling call.
 
 **Local Hamiltonian pilot.** For $\alpha=\mu+b$ let
@@ -477,7 +485,124 @@ curvature. The pilot compares local trajectories with ordinary sweeps.
 Selected trajectories alternate Gaussian rotations and residual kicks.
 Their Metropolis step scores the true endpoint, prior and kinetic energy.
 
-**Replica exchange.** Each chain gets three additional states with
+## Learning proposals from likelihood slopes
+
+A native likelihood can return a log likelihood and its gradient for
+each candidate. BYOM evaluates these gradients at up to 128 discarded
+states per chain. A participant and an item may both affect the same
+trial. BYOM multiplies the trial gradient by each transposed design
+matrix and sums the results by participant and by item.
+
+**Local moves.** For a term updated in one block per level, BYOM can
+learn a change of coordinates that straightens curved relationships.
+Each step subtracts a quadratic function of the other coordinates from
+one coordinate. It has a simple inverse and unit determinant. In these
+coordinates BYOM fits a quadratic approximation to the likelihood
+gradient. The local pilot compares this proposal with the value-based
+one at the same states. It keeps the new proposal when the mean gain in
+log movement exceeds one estimated standard error across levels.
+The pilot also runs when the chains already agree.
+
+**Joint moves.** Suppose a participant's intercept and slope can change
+together while leaving their predictions almost unchanged. A common
+change of basis can move all participants along this direction while
+adjusting the population covariance. BYOM learns directions from the
+gradients, giving more weight to population quantities on which the
+chains disagree. For a signed step $z$, a vector $a$ and a matrix $G$,
+the proposal in the shared coefficient coordinates is
+
+$$
+T(z)=(I-zG/2)^{-1}(I+zG/2),\qquad
+\mu'=\mu+za,\quad b_i'=T(z)b_i,\quad
+\Sigma'=T(z)\Sigma T(z)^\top.
+$$
+
+Changing the sign of $z$ reverses the move. The Jacobian for the
+deviations cancels the change in their Gaussian densities. Transforming
+the distinct entries of $\Sigma$ contributes $|\det T|^{d+1}$ for $d$
+coefficients. BYOM combines this with the Huang--Wand density ratio, the
+fixed-effect prior ratio and the likelihood ratio. The move requires a
+common invertible map from a fixed block to the random coefficients.
+
+The pilot also tries shifting or scaling a single coordinate while the
+other coordinates follow a fitted curve. It compares accepted movement
+at several widths with movement between successive training states.
+It freezes the directions, widths and attempt probabilities before
+retaining draws. Each proposal then needs only the ordinary likelihood
+at its endpoint. If the ratio combining the prior and Jacobian would
+overflow in either direction, BYOM skips the likelihood and stays at
+the current state. Reversing the proposal changes the sign of the log
+ratio, so this rule excludes the same pair in both directions.
+
+Set `gradients = FALSE` to use likelihood values alone.
+
+**Joint Hamiltonian move.** When chains disagree after adaptation,
+BYOM looks for a Huang-Wand term with a common invertible map from
+fixed to random coefficients. For instance, a change in a population
+mean may require small changes in many participants' coefficients.
+
+BYOM ranks coefficients by disagreement in the means and covariances
+across split chains. It groups coefficients with correlated likelihood
+scores and takes the two highest ranking groups when available.
+Within this block it solves $Hv=\lambda Pv$, where $H$ is the average
+outer product of likelihood scores and $P$ is the average population
+precision, both restricted to the block. Low $\lambda$ means the data
+provide little information relative to the hierarchy. For a block of
+size $k$, the proposal moves the $\lceil\sqrt{k}\rceil$ directions with
+the lowest $\lambda$. This limits the cost of numerical differentiation.
+
+Write $T$ for the change of basis that places these directions last.
+In these coordinates,
+
+$$
+m=T\mu,\qquad LL^\top=T\Sigma T^\top,\qquad z_i=L^{-1}Tb_i.
+$$
+
+Draw the Huang-Wand auxiliary scales given $\Sigma$. Let $SS^\top$ be
+the resulting inverse-Wishart scale matrix in the new basis. The
+lower triangular matrix $D=L^{-1}S$ has independent standard normal
+entries below the diagonal and $D_{jj}^2\sim\chi^2_{\nu+j-1}$, with
+$j$ starting at one. BYOM updates the last rows of $D$, using the log
+of each diagonal entry. The corresponding diagonal log density is
+$(\nu+j-1)\log D_{jj}-D_{jj}^2/2$. This includes the Jacobian.
+
+The same move updates the last entries of $m$ and each $z_i$. If
+$g_i$ is the score in the transformed coordinates, the likelihood
+contributes $g_i$ to the mean score, $L^\top g_i$ to the residual score
+and $-L^\top g_i(D^{-1}z_i)^\top$ to the score for $D$. Only the
+entries being moved are needed.
+
+With native gradients, BYOM reuses all the scores from training.
+Otherwise it estimates slopes on a panel of discarded states. With
+four chains, it uses up to 64 states for the matrix and curved moves
+and 32 evenly spaced states from that panel for the Hamiltonian metric.
+
+During sampling, two half steps surround one momentum
+update at the midpoint. This takes one gradient evaluation or a batch
+of likelihood values for the midpoint and one perturbation per active
+direction. Each half step rotates the Gaussian residuals and their
+momenta exactly. The momentum update is a translation at fixed position,
+so even approximate slopes give a reversible, volume-preserving proposal
+under momentum reversal.
+
+The Metropolis ratio uses the ordinary endpoint likelihood, the prior
+and kinetic energy. A rejection reverses the refreshed momentum.
+Each chain keeps part of its momentum and a signed uniform variate
+between attempts. On acceptance the variate is divided by the
+untruncated density ratio. A random shift with wraparound preserves
+its uniform distribution [following Neal](https://arxiv.org/abs/2001.11950).
+The block, metric and step size stay fixed throughout sampling.
+When the selected term has a local proposal trained on gradients,
+BYOM makes a joint proposal on the first ordinary sweep and on the
+first ordinary sweep after each run of those local updates. Otherwise
+the joint update runs once per sweep.
+Set `joint_hmc = FALSE` to skip this pilot and update. The existing
+gradient-trained transport remains available when the model provides
+derivatives.
+
+## Replica exchange
+
+When chains disagree after adaptation, each gets three additional states with
 targets $p(x)L(x)^\lambda$ for $\lambda<1$. A pilot sets the spacing
 from observed swap rejections. During sampling, each heated state
 updates with probability one quarter per sweep. Neighbouring powers
@@ -490,6 +615,8 @@ own ladder. Only $\lambda=1$ contributes posterior draws.
 fit$exploration$powers
 length(fit$exploration$modes)
 fit$local_hmc_frequency
+fit$exploration$score_guides
+fit$exploration$gradient_transport
 ```
 
 A single power of 1 means the ordinary target ran alone. The

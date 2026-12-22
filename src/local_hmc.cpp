@@ -75,7 +75,7 @@ LocalHMCTuning fit_local_hmc(const Model& m, const MapTraining& bank, int count,
 
 void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<RNG>& rngs, int term, int g,
                      const LocalHMCTerm& ref, const std::vector<Mat>& prior, KernelStats& stats,
-                     Stage stage, Mat* expected_jump) {
+                     Stage stage, Mat* expected_jump, LocalHMCWork& work) {
     const auto& t = m.terms[term];
     const int C = state.chains(), d = t.dimension();
     const auto& q = ref.levels[g];
@@ -86,33 +86,46 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
         const int p = block.dimension();
         const auto& factors = block.level_factors[g];
         const auto& design = block.design.empty() ? t.design : block.design;
-        Mat H(p, p), axes(q.force.axes.rows(), p);
-        for (int j = 0; j < p; ++j) {
-            if (axes.rows())
-                axes.col(j) = q.force.axes.col(block.columns[j]);
-            for (int k = 0; k < p; ++k)
-                H(j, k) = q.curvature(block.columns[j], block.columns[k]);
+        Mat subH, subAxes;
+        if (p < d) {
+            subH = q.curvature(block.columns, block.columns);
+            if (q.force.axes.rows()) subAxes = q.force.axes(Eigen::all, block.columns);
         }
-        Mat deltas(C, p);
-        Vec ratio(C);
+        const Mat& H = p == d ? q.curvature : subH;
+        const Mat& axes = p == d ? q.force.axes : subAxes;
+        Mat& deltas = work.deltas;
+        Vec& ratio = work.ratio;
+        deltas.resize(C, p);
+        ratio.resize(C);
+        const auto begin = q.duration_cdf.data();
+        auto duration = [&](RNG& rng) {
+            return std::lower_bound(begin, begin + q.duration_cdf.size(), uniform(rng)) - begin;
+        };
         for (int c = 0; c < C; ++c) {
             const Vec u = effects.row(c).transpose(), a = u + offset.row(c).transpose();
-            const Vec prior_score = prior[c] * u, gradient = q.linear - q.curvature * a - prior_score;
-            Mat P(p, p);
-            Vec g(p), gu(p);
-            for (int j = 0; j < p; ++j) {
-                g[j] = gradient[block.columns[j]];
-                gu[j] = prior_score[block.columns[j]];
-                for (int k = 0; k < p; ++k)
-                    P(j, k) = prior[c](block.columns[j], block.columns[k]);
+            if (!ref.scores.empty()) {
+                const double time = std::ldexp(1.68, -duration(rngs[c]));
+                const Vec& next = work.score.propose(ref.scores[g], a, offset.row(c), prior[c],
+                                                      rngs[c], time, ratio[c]);
+                deltas.row(c) = (next - a).transpose();
+                continue;
             }
+            const Vec prior_score = prior[c] * u, gradient = q.linear - q.curvature * a - prior_score;
+            Mat subP;
+            Vec subG, subPrior;
+            if (p < d) {
+                subP = prior[c](block.columns, block.columns);
+                subG = gradient(block.columns);
+                subPrior = prior_score(block.columns);
+            }
+            const Mat& P = p == d ? prior[c] : subP;
+            const Vec& g = p == d ? gradient : subG;
+            const Vec& gu = p == d ? prior_score : subPrior;
             Eigen::LLT<Mat> root(P + H);
             // Whiten the conditional Gaussian. Its Hamiltonian flow is an exact rotation.
             const Vec start = -root.matrixL().solve(g);
             Vec z = start, momentum = normal_vector(rngs[c], p);
-            const double draw = uniform(rngs[c]);
-            const auto begin = q.duration_cdf.data();
-            const int halvings = std::lower_bound(begin, begin + q.duration_cdf.size(), draw) - begin;
+            const int halvings = duration(rngs[c]);
             const double initial = momentum.squaredNorm();
             const double time = std::ldexp(pi * (.30 + .68 * uniform(rngs[c])), -halvings);
             if (q.force.patches.empty()) {
@@ -122,30 +135,35 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
             } else {
                 const Mat projection = root.matrixL().solve(axes.transpose()).transpose();
                 const Vec origin = q.force.axes * (a - q.force.center) - projection * start;
-                auto acceleration = [&](const Vec& position) -> Vec {
-                    return projection.transpose() * q.force.gradient(origin + projection * position);
+                auto kick = [&](double step) {
+                    work.position.noalias() = projection * z;
+                    work.position += origin;
+                    q.force.gradient(work.position, work.force);
+                    work.acceleration.noalias() = projection.transpose() * work.force;
+                    momentum += step * work.acceleration;
                 };
                 const int steps = 8;
                 const double dt = time / steps, cs = std::cos(dt), sn = std::sin(dt);
-                momentum += .5 * dt * acceleration(z);
+                kick(.5 * dt);
                 for (int k = 1; k <= steps; ++k) {
-                    const Vec next = cs * z + sn * momentum;
+                    work.next = cs * z + sn * momentum;
                     momentum = cs * momentum - sn * z;
-                    z = next;
-                    momentum += (k == steps ? .5 : 1.) * dt * acceleration(z);
+                    z.swap(work.next);
+                    kick((k == steps ? .5 : 1.) * dt);
                 }
             }
             const Vec dx = root.matrixU().solve(z - start);
             deltas.row(c) = dx.transpose();
             ratio[c] = .5 * (initial - momentum.squaredNorm()) - dx.dot(gu + .5 * P * dx);
         }
-        std::vector<Mat> predictors;
-        predictors.reserve(factors.size());
-        Mat logs(C, factors.size());
+        auto& predictors = work.predictors;
+        auto& logs = work.logs;
+        predictors.resize(factors.size());
+        logs.resize(C, factors.size());
         for (int j = 0; j < int(factors.size()); ++j) {
             const int f = factors[j];
-            predictors.push_back(state.predictors[f] + deltas * design[f].transpose());
-            logs.col(j) = scorer.score(f, predictors.back(), counters, {&state.predictors[f]});
+            predictors[j] = state.predictors[f] + deltas * design[f].transpose();
+            logs.col(j) = scorer.score(f, predictors[j], counters, {&state.predictors[f]});
             ratio += state.beta * (logs.col(j) - state.loglik.col(f));
         }
         if (expected_jump) {
@@ -155,13 +173,16 @@ void local_hmc_level(const Model& m, Scorer& scorer, State& state, std::vector<R
                     continue;
                 const double probability = std::exp(std::min(0., ratio[c]));
                 for (int j = 0; j < p; ++j)
-                    (*expected_jump)(c, g* d + block.columns[j]) += probability * deltas(c, j) * deltas(c, j);
+                    (*expected_jump)(c, g * d + block.columns[j]) += probability * deltas(c, j) * deltas(c, j);
             }
+            // A single-block replay needs the jump only. Later blocks need the accepted state.
+            if (t.local_blocks.size() == 1) return;
         }
         for (int c = 0; c < C; ++c) {
             if (!(std::log(uniform(rngs[c])) < ratio[c]))
                 continue;
-            Vec jump = Vec::Zero(d);
+            auto& jump = work.jump;
+            jump.setZero(d);
             for (int j = 0; j < p; ++j) {
                 jump[block.columns[j]] = deltas(c, j);
                 effects(c, block.columns[j]) += deltas(c, j);
@@ -197,6 +218,11 @@ void local_hmc_sweep(const Model& m, State& state, std::vector<RNG>& rngs, Level
 }
 
 namespace {
+State training_state(const Model& m, const MapTraining& bank, int index) {
+    const auto& h = *bank.states[index];
+    return {h.fixed, h.effects, h.covariance_coordinates, m.predictors(h.fixed, h.effects), bank.logs[index]};
+}
+
 template<class T>
 Mat individuals(const Model& m, const T& state) {
     Mat x = state.effects;
@@ -258,20 +284,14 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
     Vec gain(4);
     for (int k = 0; k < gain.size(); ++k) {
         const int i = late + (2 * k + 1) * (n - late) / (2 * gain.size());
-        const auto& h = *history[i];
-        State start;
-        start.fixed = h.fixed;
-        start.effects = h.effects;
-        start.covariance_coordinates = h.covariance_coordinates;
-        start.predictors = m.predictors(h.fixed, h.effects);
-        start.loglik = bank.logs[i];
+        const State start = training_state(m, bank, i);
         auto movement = [&](const LocalHMCTuning& q) {
             State s = start;
             auto rng = make_rngs(k + 1, C);
             for (int t = 0; t < int(m.terms.size()); ++t)
                 levels.local_hmc(s, rng, t, q.charts[t], Stage::hmc_review);
             return .5 *
-                   ((s.effects - h.effects).array().square().rowwise() / scale.transpose().array()).mean();
+                   ((s.effects - start.effects).array().square().rowwise() / scale.transpose().array()).mean();
         };
         // One independent posterior jump has expected standardized half-squared
         // length one.
@@ -284,37 +304,35 @@ Vec local_hmc_training_gain(Scorer& scorer, const MapTraining& bank, int cores) 
 namespace {
 // A half turn can be useful on most individuals and miss a narrow ridge on a few.
 // Replay dyadic durations on the same discarded states and random innovations.
-void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& bank, LocalHMCTuning& tuning,
-                     uint64_t seed, int cores) {
+Vec learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& bank, LocalHMCTuning& tuning,
+                     uint64_t seed, int cores, bool compare) {
+    Vec gain(compare ? m.effect_dimension : 0);
     constexpr int choices = 5, repeats = 4;
     const int epochs = std::min<int>(8, bank.states.size()), C = bank.states.front()->fixed.rows();
     const int contexts = epochs * C;
     std::array<Mat, choices> rates;
     for (auto& r : rates)
         r = Mat::Zero(contexts, m.effect_dimension);
-    for (int k = 0; k < choices; ++k) {
-        for (auto& term : tuning.charts)
-            for (auto& level : term.levels) {
-                level.duration_cdf.setOnes();
-                level.duration_cdf.head(k).setZero();
-            }
-        for (int j = 0; j < epochs; ++j) {
-            const int index = (2LL * j + 1) * bank.states.size() / (2 * epochs);
-            const auto& h = *bank.states[index];
-            State start;
-            start.fixed = h.fixed;
-            start.effects = h.effects;
-            start.covariance_coordinates = h.covariance_coordinates;
-            start.predictors = m.predictors(h.fixed, h.effects);
-            start.loglik = bank.logs[index];
+    for (int j = 0; j < epochs; ++j) {
+        const int index = (2LL * j + 1) * bank.states.size() / (2 * epochs);
+        State start = training_state(m, bank, index), scratch;
+        Mat jump;
+        for (int k = 0; k < choices; ++k) {
+            for (auto& term : tuning.charts)
+                for (auto& level : term.levels) {
+                    level.duration_cdf.setOnes();
+                    level.duration_cdf.head(k).setZero();
+                }
             for (int rep = 0; rep < repeats; ++rep) {
                 auto rng = make_rngs(seed + j * repeats + rep, C);
                 for (int t = 0; t < int(m.terms.size()); ++t) {
-                    State state = start;
                     const auto& term = m.terms[t];
+                    const bool split = term.local_blocks.size() > 1;
+                    if (split) scratch = start;
                     const int off = term.effect_offset, width = term.dimension() * term.levels();
-                    Mat jump = Mat::Zero(C, width);
-                    levels.local_hmc(state, rng, t, tuning.charts[t], Stage::trajectory_calibration, &jump);
+                    jump.setZero(C, width);
+                    levels.local_hmc(split ? scratch : start, rng, t, tuning.charts[t],
+                                     Stage::trajectory_calibration, &jump);
                     rates[k].block(j * C, off, C, width) += jump / repeats;
                 }
             }
@@ -328,27 +346,83 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
             for (const Mat& h : rates)
                 pseudo += h.middleCols(offset, d).colwise().mean().transpose() / choices;
             pseudo = (pseudo / (contexts * repeats)).cwiseMax(1e-100);
-            Vec weight = Vec::Constant(choices, 1. / choices);
-            // Maximize mean log movement over contexts and coordinates, with
-            // one uniform pseudo-context for durations poorly represented in the pilot.
-            for (int step = 0; step < 100; ++step) {
-                Mat total = pseudo.transpose().replicate(contexts, 1);
+            Vec weight = Vec::Constant(choices, 1. / choices), next(choices);
+            Mat total(contexts, d);
+            auto mixture = [&] {
+                total.rowwise() = pseudo.transpose();
                 for (int k = 0; k < choices; ++k)
                     total.noalias() += weight[k] * rates[k].middleCols(offset, d);
-                Vec next(choices);
+            };
+            // Maximize mean log movement with one uniform pseudo-context.
+            for (int step = 0; step < 100; ++step) {
+                mixture();
                 for (int k = 0; k < choices; ++k) {
-                    const Mat candidate = rates[k].middleCols(offset, d).rowwise() + pseudo.transpose();
+                    const auto candidate = rates[k].middleCols(offset, d).rowwise() + pseudo.transpose();
                     next[k] = (1. / choices + weight[k] * (candidate.array() / total.array()).sum() / d) /
                               (1 + contexts);
                 }
                 const double change = (next - weight).norm();
-                weight = std::move(next);
-                if (change < 1e-7)
-                    break;
+                weight.swap(next);
+                if (change < 1e-7) break;
+            }
+            if (compare) {
+                mixture();
+                gain.segment(offset, d) = total.array().log().colwise().mean().transpose();
             }
             auto& cdf = tuning.charts[i].levels[level].duration_cdf;
             std::partial_sum(weight.data(), weight.data() + choices - 1, cdf.data());
         });
+    }
+    return gain;
+}
+
+// Compare at the same discarded states and integrate out the acceptance draw.
+// Keep a score chart only for a reproducible improvement across levels.
+void select_charts(const Model& m, LevelExecutor& levels, SamplerRun& run, const GradientTraining& data,
+                   uint64_t seed, int cores, int chains) {
+    auto& base = run.local_hmc;
+    const auto& bank = run.training;
+    Vec reference = learn_durations(m, levels, bank, base, seed, cores, !data.scores.empty());
+    if (data.scores.empty()) return;
+    LocalHMCTuning alternative = base;
+    bool fitted = false;
+    for (int i = 0; i < int(data.scores.size()); ++i) {
+        if (data.scores[i].empty() || m.terms[i].local_blocks.size() != 1) continue;
+        const auto& t = m.terms[i];
+        auto& candidate = alternative.charts[i].scores;
+        candidate.resize(t.levels());
+        std::vector<int> valid(t.levels());
+        parallel_for(cores, t.levels(), [&](int g) {
+            const auto& scores = data.scores[i][g];
+            Mat x(scores.rows(), t.dimension());
+            for (int j = 0; j < int(data.snapshots.size()); ++j) {
+                const auto& state = *bank.states[data.snapshots[j]];
+                x.middleRows(j * chains, chains) = population_offset(m, state.fixed, i, g) +
+                    state.effects.middleCols(t.effect_offset + g * t.dimension(), t.dimension());
+            }
+            valid[g] = candidate[g].fit(std::move(x), scores);
+        });
+        if (std::count(valid.begin(), valid.end(), 0)) candidate.clear();
+        else fitted = true;
+    }
+    if (!fitted) return;
+    Vec gain = learn_durations(m, levels, bank, alternative, seed, cores, true) - reference;
+    for (int i = 0; i < int(data.scores.size()); ++i) {
+        auto& term = alternative.charts[i];
+        if (term.scores.empty()) continue;
+        const auto& t = m.terms[i];
+        Vec paired = Eigen::Map<const Mat>(gain.data() + t.effect_offset, t.dimension(), t.levels())
+                         .colwise().mean().transpose();
+        const double se = (paired.array() - paired.mean()).matrix().norm() /
+                          std::sqrt(double(t.levels()) * std::max(1, t.levels() - 1));
+        if (paired.mean() > se) {
+            for (auto& q : term.levels) {
+                q.curvature.resize(0, 0);
+                q.linear.resize(0);
+                q.force = {};
+            }
+            base.charts[i] = std::move(term);
+        }
     }
 }
 } // namespace
@@ -356,7 +430,7 @@ void learn_durations(const Model& m, LevelExecutor& levels, const MapTraining& b
 // Both fitted kernels start from the final discarded state. A separate random
 // stream keeps the choice independent of future production innovations.
 void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const SamplerOptions& o,
-                         const FrozenSweep& regular_sweep) {
+                         const FrozenSweep& regular_sweep, const GradientTraining& data) {
     const auto& bank = run.training.states;
     const int C = run.state.chains();
     const int n = std::min(int(std::sqrt(double(bank.size()) * C)), run.adapt_completed);
@@ -365,7 +439,7 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
     run.local_hmc = fit_local_hmc(m, run.training, bank.size(), o.cores);
     Scorer pilot(sc, o.cores);
     LevelExecutor levels(pilot, C, o.cores);
-    learn_durations(m, levels, run.training, run.local_hmc, o.seed ^ 0x94d049bb133111ebULL, o.cores);
+    select_charts(m, levels, run, data, o.seed ^ 0x94d049bb133111ebULL, o.cores, C);
     State a = run.state, b = a;
     auto r1 = make_rngs(o.seed ^ 0xb34599c7ULL, C), r2 = r1;
     std::vector<KernelStats> stats(m.terms.size());
@@ -379,7 +453,7 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
     int pilot_sweep = 0;
     auto step = [&] {
         local_hmc_sweep(m, b, r2, levels, run.local_hmc, o.cores, Stage::hmc_calibration, stats);
-        pilot_states.append(b, ++pilot_sweep, int(bank.size()));
+        if (data.scores.empty()) pilot_states.append(b, ++pilot_sweep, int(bank.size()));
     };
     step();
     const double unit = pilot.stage_cost(Stage::hmc_calibration).factor_rows;
@@ -453,6 +527,7 @@ void calibrate_local_hmc(const Model& m, Scorer& sc, SamplerRun& run, const Samp
         run.local_hmc.charts.clear();
         return;
     }
+    if (!data.scores.empty()) return;
     // The pilot reached later population states and paid for their site likelihoods.
     // Include them in the final force while preserving the calibrated durations.
     for (auto& h : pilot_states.states) run.training.states.push_back(std::move(h));

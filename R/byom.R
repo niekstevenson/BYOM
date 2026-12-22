@@ -245,6 +245,10 @@ native_likelihood <- function(pointer, observations = NULL, rebuild = NULL) {
   if (!is.null(rebuild) && !is.function(rebuild)) stop("rebuild must be a function of simulated data")
   if (!is.null(observations)) {
     observations <- as.data.frame(observations)
+    sequence <- attr(observations, "sequence", exact = TRUE)
+    if (!is.null(sequence) && (!is.atomic(sequence) || !is.null(dim(sequence)) ||
+        length(sequence) != nrow(observations) || anyNA(sequence)))
+      stop("Supply one nonmissing sequence label per observation")
     if (!all(c(".factor", ".observation") %in% names(observations)) ||
         !all(vapply(observations[c(".factor", ".observation")], function(v)
           is.numeric(v) && all(is.finite(v) & v >= 1 & v == floor(v)), logical(1))))
@@ -255,19 +259,20 @@ native_likelihood <- function(pointer, observations = NULL, rebuild = NULL) {
 
 #' Sample a BYOM mixed model
 #'
-#' iterations is the minimum retained count per chain. Construction stops when its
-#' geometry stabilizes. warmup and adapt are upper bounds. Both phases are
-#' discarded; guides and tuning remain fixed throughout retained sampling.
-#' cores caps the shared sampler thread pool; native providers prepare private scratch slots.
+#' iterations is the minimum retained count per chain. Native gradients can
+#' initialize coefficients and train proposals. warmup and adapt are upper
+#' bounds on discarded phases. Guides and tuning stay fixed during sampling.
+#' cores caps the shared thread pool. Native providers use private scratch slots.
 #' @export
 sample_mcmc <- function(model, iterations, chains, warmup, seed, adapt, store_predictors,
                         checkpoint = NULL, checkpoint_every, resume, progress = interactive(),
                         cores, transport_acceptance, coordinate_acceptance, collapsed_batch,
-                        rhat, ess, max_iterations = NULL) {
+                        rhat, ess, max_iterations = NULL, joint_hmc, gradients) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   settings <- list(iterations = iterations, chains = chains, warmup = warmup, adapt = adapt,
     transport_acceptance = transport_acceptance, coordinate_acceptance = coordinate_acceptance,
-    collapsed_batch = collapsed_batch, rhat = rhat, ess = ess, max_iterations = max_iterations)
+    collapsed_batch = collapsed_batch, rhat = rhat, ess = ess, max_iterations = max_iterations,
+    joint_hmc = joint_hmc, gradients = gradients)
   options <- c(settings, list(cores = cores, seed = seed, store_predictors = store_predictors,
     checkpoint = if (is.null(checkpoint)) "" else checkpoint, checkpoint_every = checkpoint_every,
     resume = resume, progress = progress))
