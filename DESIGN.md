@@ -327,13 +327,13 @@ are replayed in deterministic
 level/bracket/factor/chain order after the workers join. Execution order therefore
 does not change draws or adaptation. Ordinary callbacks use the same conditional
 kernel on the calling thread. Structural setup is done once, before sampling. Input dimensions, model identities,
-prior validity and callback shape are checked at setup or resume. Mapping and
+prior validity and callback shape are checked at setup. Mapping and
 matrix kernels trust those compiled contracts. During sampling, bounds and density
 comparisons decide acceptance; nonrepresentable transport endpoints are rejected
 once, before calling the likelihood.
 
 Every true query goes through `Scorer`, including rejected brackets,
-construction probes, calibration pilots and resume checks. Refinement and
+construction probes and calibration pilots. Refinement and
 retention use the same sweep loop. Each query is charged to its active stage.
 Only retained sweeps contribute to the draw arrays and posterior means.
 Cached accepted predictors and likelihoods are authoritative; proposals change
@@ -349,8 +349,7 @@ bounded training history. Training checkpoints replace the previous snapshot
 atomically. Once frozen, the maps and geometry are saved once. Further saves
 append new draws, running sums and the continuation state. Each record has
 a checksum. Resume ignores an unfinished final append, verifies the model
-and settings, rebuilds predictors and re-evaluates the current
-likelihood cache. The verification rows are charged.
+and settings, and restores the saved predictors and log likelihoods directly.
 
 The focused tests cover proposal reversibility, Huang–Wand and transport
 mathematics, level-specific identities, graph compilation, cost/cache integrity,

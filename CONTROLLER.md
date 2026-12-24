@@ -380,7 +380,6 @@ their diagnostic counts remain.
 Saved shear coefficients, powers, references and mixture weights are restored directly.
 Warmup reward history storage is linear in levels times completed warmup windows.
 Extending a retained run continues the same frozen transition and RNG streams.
-Resume cache checks are charged separately.
 
 ## Collapsed and conditional sweeps
 

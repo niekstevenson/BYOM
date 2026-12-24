@@ -289,7 +289,6 @@ void checkpoint_continuation(bool crossed) {
     o.rhat.reset();
     o.transport_acceptance = .8;
     o.warmup = 400;
-    o.adapt = 600;
     o.checkpoint_every = 20;
     o.iterations = 70;
     o.chains = 3;
@@ -357,9 +356,8 @@ void checkpoint_continuation(bool crossed) {
     require(baseline.rngs == resumed.rngs && baseline.local.rng == resumed.local.rng &&
                 baseline.guidance.rng == resumed.guidance.rng && baseline.windows.rng == resumed.windows.rng,
             "resume RNG state differs");
-    require(resumed.cost.factor_rows ==
-                baseline.cost.factor_rows + resumed.stage_cost.at("resume").factor_rows,
-            "resume charged unexplained rows");
+    require(resumed.cost.factor_rows == baseline.cost.factor_rows,
+            "resume changed the likelihood row count");
     for (size_t t = 0; t < resumed.sweep_allocation.size(); ++t) {
         const auto& a = resumed.sweep_allocation[t];
         const auto& b = baseline.sweep_allocation[t];

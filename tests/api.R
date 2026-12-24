@@ -58,7 +58,7 @@ full <- run(30, rhat = NULL)
 stopifnot(full$sampling$collapsed_batch == 2L,
           all(vapply(full$transport_diagnostics, function(x)
             x$batch_attempted == 4 * x$collapsed_sweeps, logical(1))))
-stopifnot(identical(b$draws, full$draws), b$cost$factor_rows - full$cost$factor_rows == 16)
+stopifnot(identical(b$draws, full$draws), b$cost$factor_rows == full$cost$factor_rows)
 start <- full$learning$warmup$iterations + full$learning$adapt$iterations
 stopifnot(all(vapply(full$transport_diagnostics, function(x) {
   p <- x$coordinate_frequency
@@ -171,7 +171,7 @@ invisible(do.call(sample_mcmc, modifyList(task_options,
 task_resumed <- do.call(sample_mcmc, modifyList(task_options,
                      list(checkpoint = task_checkpoint, resume = TRUE)))
 stopifnot(identical(task_fit$draws, task_resumed$draws),
-          task_resumed$cost$factor_rows - task_fit$cost$factor_rows == 12)
+          task_resumed$cost$factor_rows == task_fit$cost$factor_rows)
 unlink(task_checkpoint)
 alpha <- coefficient_draws(task_fit)
 for (f in seq_along(tasks$graph$factors)) {

@@ -14,7 +14,7 @@ bool input_changed(const Factor& factor, const Mat& previous, const Mat& propose
 }
 const std::string& stage_name(Stage stage) {
     static const std::string names[] = {
-        "initialization", "population", "construction", "warmup", "adaptation", "production", "resume",
+        "initialization", "population", "construction", "warmup", "adaptation", "production",
         "axis_calibration", "direction_calibration", "local HMC review", "trajectory calibration",
         "local HMC calibration", "mode discovery", "tempering calibration", "joint HMC calibration"
     };
@@ -320,11 +320,10 @@ Mat Scorer::panel(const std::vector<Mat> &predictors, const std::string &kernel,
     return out;
 }
 
-Mat Scorer::initial_panel(const std::vector<Mat> &predictors, const std::string &kernel,
-                         Stage stage) {
+Mat Scorer::initial_panel(const std::vector<Mat> &predictors) {
     if (predictors.size() != model.factors.size())
         throw std::invalid_argument("predictor factor count mismatch");
-    const auto counters = account(kernel, stage);
+    const auto counters = account("initialization", Stage::initialization);
     const int rows = predictors.front().rows();
     Mat out(rows, predictors.size());
     for (size_t f = 0; f < predictors.size(); ++f) {

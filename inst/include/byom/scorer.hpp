@@ -5,7 +5,7 @@
 
 namespace byom {
 enum class Stage {
-    initialization, population, construction, warmup, adaptation, production, resume,
+    initialization, population, construction, warmup, adaptation, production,
     axis_calibration, direction_calibration, hmc_review, trajectory_calibration,
     hmc_calibration, mode_discovery, tempering_calibration, joint_calibration, count
 };
@@ -55,8 +55,7 @@ public:
                       const std::vector<Mat>& proposed,const std::vector<int>& chains,
                       const std::string& kernel,Stage stage, std::vector<Mat>* gradients = nullptr);
     Mat panel(const std::vector<Mat>& predictors,const std::string& kernel,Stage stage);
-    Mat initial_panel(const std::vector<Mat>& predictors,const std::string& kernel,
-                      Stage stage);
+    Mat initial_panel(const std::vector<Mat>& predictors);
 private:
     struct PanelScratch {
         std::vector<std::vector<int>> selected;

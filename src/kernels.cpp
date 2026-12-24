@@ -161,7 +161,7 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
         }
         trial.predictors = model.predictors(trial.fixed, trial.effects);
         trial.loglik = attempt == 0
-                           ? scorer.initial_panel(trial.predictors, "initialization", Stage::initialization)
+                           ? scorer.initial_panel(trial.predictors)
                            : scorer.panel(trial.predictors, "initialization", Stage::initialization);
         std::vector<int> next;
         for (int r = 0; r < n; ++r) {

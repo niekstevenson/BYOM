@@ -995,24 +995,10 @@ void Sampler::resume() {
         run.state.effects.rows() != run.state.fixed.rows() ||
         run.state.covariance_coordinates.rows() != run.state.fixed.rows())
         throw std::runtime_error("checkpoint coefficient dimensions differ");
-    auto rebuilt = m.predictors(run.state.fixed, run.state.effects);
-    if (rebuilt.size() != run.state.predictors.size())
-        throw std::runtime_error("checkpoint predictor dimensions differ");
-    for (size_t f = 0; f < rebuilt.size(); ++f) {
-        const Mat &cached = run.state.predictors[f];
-        if (rebuilt[f].rows() != cached.rows() || rebuilt[f].cols() != cached.cols() ||
-            ((rebuilt[f] - cached).array().abs() > 1e-12 + 1e-12 * cached.array().abs()).any())
-            throw std::runtime_error("checkpoint predictor cache differs");
-    }
     scorer.cost = run.cost;
     scorer.restore_factors(run.factor_cost);
     scorer.kernel_cost = run.kernel_cost;
     scorer.restore_stages(run.stage_cost);
-    Mat checked = scorer.initial_panel(run.state.predictors, "resume_check", Stage::resume);
-    if (checked.rows() != run.state.loglik.rows() ||
-        checked.cols() != run.state.loglik.cols() ||
-        (checked.array() != run.state.loglik.array()).any())
-        throw std::runtime_error("checkpoint likelihood cache differs from supplied target");
     prior_wall = run.wall_seconds;
     if (checkpoint.offset && checkpoint.offset < std::filesystem::file_size(o.checkpoint))
         std::filesystem::resize_file(o.checkpoint, checkpoint.offset);
