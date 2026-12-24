@@ -14,7 +14,7 @@ std::vector<int> affected(const std::vector<int> &factors, const std::vector<Mat
 // A pilot evaluates the same proposal as production and reads the expected squared
 // jump from its acceptance probability. The saved pilot states never change.
 Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &axis, const Vec &delta,
-            const std::vector<int> &chains, std::vector<RNG> *rng) {
+            const std::vector<int> &chains, std::vector<RNG> *rng, Stage stage) {
     const int j = axis.column, C = state.chains();
     const auto &design = axis.scale ? m.terms[axis.block].design : m.fixed[axis.block].design;
     Vec ratio = Vec::Zero(C), multiplier = Vec::Zero(C);
@@ -56,7 +56,7 @@ Vec propose(const Model &m, Scorer &scorer, State &state, const PopulationAxis &
     }
     auto logs = scorer.changed_panel(axis.factors, state, values, valid,
                                      axis.scale ? "population_axis_scale" : "population_axis_mean",
-                                     rng ? Stage::production : Stage::axis_calibration);
+                                     stage);
     for (int c : valid) {
         for (size_t k = 0; k < axis.factors.size(); ++k)
             ratio[c] += state.beta * (logs(c, k) - state.loglik(c, axis.factors[k]));
@@ -245,7 +245,7 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
             for (double step : delta) bound += step * step;
             if (bound * projection2 / samples < gain[j] || projection2 == 0) break;
             const auto before = scorer.cost.factor_rows;
-            const Vec ratio = propose(m, scorer, pilot, a, delta, rows, nullptr);
+            const Vec ratio = propose(m, scorer, pilot, a, delta, rows, nullptr, Stage::axis_calibration);
             double score = 0;
             for (int c = 0; c < samples; ++c)
                 if (std::isfinite(ratio[c]))
@@ -269,7 +269,7 @@ void calibrate_population_axes(const Model &m, Scorer &scorer, SamplerRun &run,
 
 void update_population_axis(const Model &m, Scorer &scorer, State &state, std::vector<RNG> &rng,
                             const std::vector<PopulationAxis> &axes, const AxisTuning &tuning,
-                            int sweep) {
+                            int sweep, Stage stage) {
     if (!tuning.cumulative.size()) return;
     const double frequency = tuning.cumulative.tail(1)[0];
     if (!sweep_due(sweep, frequency)) return;
@@ -292,7 +292,7 @@ void update_population_axis(const Model &m, Scorer &scorer, State &state, std::v
                 chains.push_back(k);
                 selected[k] = K;
             }
-        propose(m, scorer, state, axes[j], delta, chains, &rng);
+        propose(m, scorer, state, axes[j], delta, chains, &rng, stage);
     }
 }
 } // namespace byom

@@ -55,7 +55,7 @@ acceptance decision.}
 initialize direct coefficient models and train proposals for random effects.
 Set to \code{FALSE} to use likelihood values alone.}
 \item{joint_hmc}{Allow a joint Hamiltonian proposal when chains still
-disagree after adaptation. It uses a native likelihood gradient if available
+disagree during adaptation. It uses a native likelihood gradient if available
 and enabled. Otherwise BYOM estimates slopes from batched likelihood values.}
 \item{rhat}{Upper limit for rank-normalized split Rhat. Every monitored
 value must be strictly below this limit. Use \code{NULL} to skip this check.}
@@ -105,10 +105,18 @@ model and its likelihood from the same data first.
 \section{How BYOM adapts}{
 During warmup the chains share information about which proposals work
 well. Warmup can end early when the sampler stabilizes. During adaptation,
-BYOM compares proposals trained on shorter and longer histories using
-later draws held out for evaluation. Two successive reviews without a
-measurable improvement end adaptation. The setting for \code{iterations}
-applies only to retained draws.
+BYOM checks whether a longer history improves predictions of likelihood
+changes and population summaries on later draws.
+
+If chains still disagree when those gains level off, BYOM can begin using
+the sampling moves during adaptation. It compares new and existing
+proposals on the same held-out states, accounting for the probability of
+acceptance. It keeps a replacement only when it improves movement.
+Refinement ends when the chains agree, two successive reviews show no
+further gain, or the \code{adapt} limit is reached.
+
+BYOM freezes the proposals before retaining any draws. The requested
+\code{iterations} and sampling diagnostics apply only to retained draws.
 
 For posteriors with separated peaks, BYOM can learn proposals that jump
 between regions. It can also run extra chains with a flatter likelihood
@@ -159,7 +167,10 @@ fit and by phase, including training and rejected proposals.}
 \item{\code{learning}, \code{transport_diagnostics}, \code{exploration}}{
 Training lengths, proposal settings and use of jumps or exchanges
 between chains at different likelihood powers. See
-\code{learning$adapt$reviews} for the decisions at each review.
+\code{learning$warmup$history} for warmup readiness checks and
+\code{learning$adapt$reviews} for Rhat, proposal gains and refitting decisions.
+\code{learning$adapt$activated} gives the sweep when BYOM began using
+the sampling moves during adaptation, or zero if it waited until sampling.
 \code{exploration$score_guides} names terms using derivative-trained local
 proposals. For each active joint proposal, \code{exploration$gradient_transport}
 gives its term, main attempt probability, expected additional attempts per

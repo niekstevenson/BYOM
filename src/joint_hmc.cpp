@@ -235,7 +235,7 @@ double joint_hmc(Scorer& sc, State& s, std::vector<RNG>& rng, JointHMC& h, Stage
         probability += std::exp(std::min(0., ratio));
         // Neal's persistent signed uniform. On acceptance the reverse
         // threshold is u / exp(ratio). A random translation preserves uniformity.
-        const bool persistent = stage == Stage::production;
+        const bool persistent = stage != Stage::joint_calibration;
         double logu = std::log(persistent ? std::abs(h.threshold[c]) : uniform(rng[c]));
         if (logu < ratio) {
             if (persistent) h.threshold[c] = std::copysign(std::exp(logu - ratio), h.threshold[c]);
@@ -416,6 +416,8 @@ bool fit_metric(const Model& m, const TransportHistory& history, JointHMC& h, co
     return h.metric.allFinite();
 }
 
+} // namespace
+
 // A small panel of discarded states trains both population proposals.
 GradientTraining numerical_scores(Scorer& sc, const TransportHistory& history, int term) {
     const Model& m = sc.model;
@@ -423,15 +425,14 @@ GradientTraining numerical_scores(Scorer& sc, const TransportHistory& history, i
     const int C = history.front()->fixed.rows(), N = history.size(), d = t.dimension();
     const int n = std::min(N, (64 + C - 1) / C);
     GradientTraining data;
+    data.snapshots = replay_indices(N, n);
     data.scores.resize(m.terms.size());
     auto& out = data.scores[term];
     out.resize(t.levels(), Mat(n * C, d));
     std::vector<int> chains(C);
     std::iota(chains.begin(), chains.end(), 0);
     for (int i = 0; i < n; i++) {
-        const int at = (2 * i + 1) * N / (2 * n);
-        data.snapshots.push_back(at);
-        const auto& x = *history[at];
+        const auto& x = *history[data.snapshots[i]];
         auto full = m.predictors(x.fixed, x.effects);
         std::vector<Mat> rows;
         for (int f : t.affected) rows.push_back(std::move(full[f]));
@@ -439,9 +440,17 @@ GradientTraining numerical_scores(Scorer& sc, const TransportHistory& history, i
         for (int c = 0; c < C; c++)
             for (int l = 0; l < t.levels(); l++) out[l].row(i * C + c) = g[c].col(l);
     }
+    for (const auto& g : out)
+        if (!g.allFinite()) return {};
     return data;
 }
-} // namespace
+
+void JointHMC::restart() {
+    attempts = accepted = 0;
+    momentum.assign(streams.size(), Vec());
+    threshold.resize(streams.size());
+    for (int c = 0; c < threshold.size(); ++c) threshold[c] = 2 * uniform(streams[c]) - 1;
+}
 
 void calibrate_joint_hmc(Scorer& sc, SamplerRun& run, const GradientTraining& training,
                          const SamplerOptions& o) {
@@ -469,8 +478,7 @@ void calibrate_joint_hmc(Scorer& sc, SamplerRun& run, const GradientTraining& tr
     GradientTraining numerical;
     if (h.numerical) {
         numerical = numerical_scores(sc, history, term);
-        for (const auto& g : numerical.scores[term])
-            if (!g.allFinite()) return;
+        if (numerical.scores.empty()) return;
         calibrate_transport(sc, run, numerical, o.seed);
     }
     if (!fit_metric(m, history, h, weights, h.numerical ? numerical : training)) return;
@@ -485,10 +493,7 @@ void calibrate_joint_hmc(Scorer& sc, SamplerRun& run, const GradientTraining& tr
     }
     if (!h.accepted) return;
     h.streams = make_rngs(o.seed + 467351, C);
-    h.threshold.resize(C);
-    for (int c = 0; c < C; c++) h.threshold[c] = 2 * uniform(h.streams[c]) - 1;
-    h.momentum.assign(C, Vec());
-    h.attempts = h.accepted = 0;
+    h.restart();
     run.joint = std::move(h);
 }
 } // namespace byom

@@ -54,23 +54,24 @@ ReplicaExchange::ReplicaExchange(Scorer& sc, const SamplerOptions& o, bool nativ
 }
 
 SweepStats ReplicaExchange::step(Scorer& sc, SamplerRun& run, std::vector<RNG>& rng, const FrozenSweep& sweep,
-                                 int index, bool train) {
+                                 int index, Stage stage) {
     auto& ladder = run.tempering;
     std::array<int, temperatures> active{};
     int count = 1;
     for (int j = 1; j < temperatures; ++j)
-        if (train || uniform(ladder.exchange.back()) < 1. / temperatures) active[count++] = j;
+        if (stage == Stage::tempering_calibration || uniform(ladder.exchange.back()) < 1. / temperatures)
+            active[count++] = j;
     const int slots = std::min(count, int(workers.size()));
     SweepStats stats;
     parallel_for(slots, slots, [&](int slot) {
         auto& w = workers[slot];
         for (int i = slot; i < count; i += slots) {
             if (i == 0) {
-                stats = sweep(w.score, run.state, rng, w.levels, index);
-                move_modes(w.score, run.state, rng, run.modes);
+                stats = sweep(w.score, run.state, rng, w.levels, index, stage);
+                move_modes(w.score, run.state, rng, run.modes, stage);
             } else {
                 auto& r = ladder.hot[active[i] - 1];
-                sweep(w.score, r.state, r.rngs, w.levels, r.sweeps++);
+                sweep(w.score, r.state, r.rngs, w.levels, r.sweeps++, stage);
             }
         }
     });
@@ -93,7 +94,6 @@ void ReplicaExchange::calibrate(Scorer& sc, SamplerRun& run, const SamplerOption
     trial.exchange = make_rngs(o.seed + 104729, C + 1);
     trial.attempts = trial.accepted = Vec::Zero(hot);
     const double spacing = std::min(-std::log(.55) / hot, 1.5 / sd);
-    Scorer pilot(sc, o.cores);
     for (int j = 1; j <= hot; ++j) {
         auto& r = trial.hot.emplace_back();
         // Start each ladder in regions represented by different discarded chains.
@@ -116,11 +116,8 @@ void ReplicaExchange::calibrate(Scorer& sc, SamplerRun& run, const SamplerOption
         r.rngs = make_rngs(o.seed + 2009 * j, C);
     }
     auto rng = make_rngs(o.seed + 4091773, C);
-    for (int i = 0; i < n; ++i) step(pilot, run, rng, sweep, i, true);
+    for (int i = 0; i < n; ++i) step(sc, run, rng, sweep, i, Stage::tempering_calibration);
     tune_spacing(trial, run.state);
     for (auto& move : run.modes) move.attempts = move.accepted = 0;
-    pilot.stage_cost(Stage::tempering_calibration) = pilot.stage_cost(Stage::production);
-    pilot.stage_cost(Stage::production) = {};
-    sc.collect(pilot);
 }
 } // namespace byom

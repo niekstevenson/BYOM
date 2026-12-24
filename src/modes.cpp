@@ -474,7 +474,7 @@ void discover_modes(Scorer& sc, SamplerRun& run, const SamplerOptions& o) {
         if (!block.modes.empty()) run.modes.push_back(std::move(block));
 }
 
-void move_modes(Scorer& sc, State& state, std::vector<RNG>& rngs, std::vector<ModeMove>& moves) {
+void move_modes(Scorer& sc, State& state, std::vector<RNG>& rngs, std::vector<ModeMove>& moves, Stage stage) {
     if (moves.empty()) return;
     const int C = state.chains();
     std::vector<int> chains(C);
@@ -491,7 +491,7 @@ void move_modes(Scorer& sc, State& state, std::vector<RNG>& rngs, std::vector<Mo
         }
         std::vector<Mat> proposed;
         for (int f : b.factors) proposed.push_back(state.predictors[f] + delta * b.design[f].transpose());
-        Mat logs = sc.changed_panel(b.factors, state, proposed, chains, "mode jump", Stage::production);
+        Mat logs = sc.changed_panel(b.factors, state, proposed, chains, "mode jump", stage);
         for (int j = 0; j < int(b.factors.size()); ++j) ratio += logs.col(j) - state.loglik.col(b.factors[j]);
         move.attempts += C;
         for (int c = 0; c < C; ++c)

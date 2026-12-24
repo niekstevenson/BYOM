@@ -1,6 +1,6 @@
 #include <byom/sampler.hpp>
 #include <byom/parallel.hpp>
-#include "local_hmc.h"
+#include "exploration.h"
 
 namespace byom {
 void MapTraining::record(const State& state, int adapt_sweep) {
@@ -189,35 +189,70 @@ Vec MapTraining::population_gain() const {
     }
     return gain / std::max(1, families);
 }
-bool MapTraining::review(Scorer& scorer, Guide& guide, int iteration, double rhat, int cores, bool& refitted) {
-    // Use the paired variation across held-out time blocks to discount noisy gains.
-    auto gain = [](const Vec& blocks) {
-        const double n = blocks.size(), mean = blocks.mean();
-        return mean - std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
-    };
-    const bool hierarchy = !scorer.model.terms.empty();
-    const double missing = std::numeric_limits<double>::quiet_NaN();
-    double local = missing, hmc = missing;
-    refitted = false;
-    if (hierarchy) {
+
+double paired_gain(const Vec& blocks) {
+    const double n = blocks.size(), mean = blocks.mean();
+    return mean - std::sqrt((blocks.array() - mean).square().sum() / (n * (n - 1)));
+}
+
+bool MapTraining::record_review(int iteration, double rhat, double guide, double population,
+                                double local, double transport, bool refitted) {
+    const bool gain = guide > 0 || population > 0 || local > 0 || transport > 0;
+    // Count only consecutive reviews of the same family of proposals.
+    const bool plateau = !gain && !reviews.empty() && reviews.back()[0] > activated && !improving();
+    Vec result(8);
+    result << iteration, rhat, guide, population, local, transport, double(gain), double(refitted);
+    reviews.push_back(std::move(result));
+    return plateau;
+}
+
+bool MapTraining::review(const Model& m, Guide& guide, int iteration, double rhat, int cores) {
+    double local = NAN;
+    bool refitted = false;
+    if (!m.terms.empty()) {
         auto trial = guide.first_chart();
-        const Mat scores = refit(scorer.model, trial, cores);
-        local = gain(scores.col(1));
-        if (gain(scores.col(0)) > 0) {
+        const Mat scores = refit(m, trial, cores);
+        local = paired_gain(scores.col(1));
+        if (paired_gain(scores.col(0)) > 0) {
             guide.components[0] = std::move(trial);
             refitted = true;
         }
     }
-    const double population = gain(population_gain());
-    bool improving = local > 0 || population > 0;
-    if (!improving && hierarchy && rhat > 1.1) {
-        hmc = gain(local_hmc_training_gain(scorer, *this, cores));
-        improving = hmc > 0;
+    return record_review(iteration, rhat, local, paired_gain(population_gain()), NAN, NAN, refitted);
+}
+
+bool review_proposals(Scorer& sc, SamplerRun& run, const SamplerOptions& o, double rhat) {
+    auto& bank = run.training;
+    // Hold back a fresh time block. The incumbent never saw it either.
+    const int fresh = (run.adapt_completed - int(bank.reviews.back()[0])) / bank.stride;
+    const int count = std::min<int>(bank.states.size() / 4, fresh);
+    if (count < 4) return false;
+    MapTraining held;
+    held.states.assign(bank.states.end() - count, bank.states.end());
+    bank.states.resize(bank.states.size() - count);
+    std::move(bank.logs.end() - count, bank.logs.end(), std::back_inserter(held.logs));
+    bank.logs.resize(bank.states.size());
+
+    GradientTraining data;
+    if (o.gradients) data = train_gradients(sc, bank);
+    double local = NAN, transport = NAN;
+    if (run.local_hmc.frequency)
+        local = refit_local_hmc(sc, run.local_hmc, bank, held, data, o.seed + run.adapt_completed, o.cores);
+    for (auto& fit : run.gradient_transport) {
+        const int t = sc.model.associations[fit.association].term;
+        const bool native = !data.scores.empty() && !data.scores[t].empty();
+        GradientTraining numerical;
+        if (!native) {
+            numerical = numerical_scores(sc, bank.states, t);
+            if (numerical.scores.empty()) continue;
+        }
+        const double gain = refit_transport(sc, fit, bank, held, native ? data : numerical,
+                                            run.local_hmc.steps);
+        transport = std::fmax(transport, gain);
     }
-    const bool plateau = !improving && !reviews.empty() && reviews.back()[5] == 0;
-    Vec result(7);
-    result << iteration, rhat, local, population, hmc, double(improving), double(refitted);
-    reviews.push_back(std::move(result));
-    return plateau;
+    bank.states.insert(bank.states.end(), held.states.begin(), held.states.end());
+    std::move(held.logs.begin(), held.logs.end(), std::back_inserter(bank.logs));
+    return bank.record_review(run.adapt_completed, rhat, NAN, NAN, local, transport,
+                              local > 0 || transport > 0);
 }
 } // namespace byom

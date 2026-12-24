@@ -205,11 +205,13 @@ Mat movement_metric(const GaussianBlock& block, const MapTraining& bank, const P
                     const Vec& variance) {
     const int n = p.N, C = p.C, r = variance.size();
     // Relative to the movement of adjacent training states.
-    int count = std::min<int>(bank.recent.size(), n / C);
+    // During refitting, the rolling window also contains the held-out states.
+    const auto& history = bank.activated ? bank.states : bank.recent;
+    int count = std::min<int>(history.size(), n / C);
     Mat M = Mat::Zero(r, r);
-    for (int i = bank.recent.size() - count + 1; i < int(bank.recent.size()); i++) {
-        const auto& a = *bank.recent[i - 1];
-        const auto& b = *bank.recent[i];
+    for (int i = history.size() - count + 1; i < int(history.size()); i++) {
+        const auto& a = *history[i - 1];
+        const auto& b = *history[i];
         for (int c = 0; c < C; c++) {
             Mat l = block.root(a, c), u = block.root(b, c);
             Vec z =
@@ -236,31 +238,24 @@ void store_delta(Mat& rows, int i, const Move& move, const Mat& b) {
         rows.row(i).segment(l * b.rows(), b.rows()) = delta.col(l);
 }
 
-// Batch the pilot over signs, widths and directions. Each trial starts
-// from a discarded state and uses the full endpoint acceptance probability.
-void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const GaussianBlock& block,
-               GradientTransport& fit) {
+// Batch the pilot over widths and directions. Return expected squared movement
+// per time block so that two fitted transports can use exactly the same replay.
+Mat replay(Scorer& sc, const MapTraining& bank, const std::vector<int>& snapshots,
+           const GaussianBlock& block, const Panel& p, const GradientTransport& fit,
+           const Vec& w, const Mat& M = {}, Vec* gains = nullptr) {
     const auto& t = block.t;
-    const auto& bank = run.training;
-    const auto& g = data.scores[block.a.term];
-    Panel p(block, bank, data.snapshots);
-    fit.precision =
-        precision(cholesky(block.a.map(0) * block.fixed.prior_covariance * block.a.map(0).transpose()));
-    fit.inverse = block.a.map(0).inverse();
-    Vec variance, w = fit_directions(block, fit, p, g, variance);
-    if (!w.size()) return;
-    fit_curve(fit, p, g);
-    Mat M = movement_metric(block, bank, p, variance);
-    auto& flows = fit.directions;
-    const int C = p.C, n = p.N, nt = std::min(4, n / C) * C, sizes = 3, trials = flows.size() * sizes;
-    Vec gains = Vec::Zero(trials), weights = gains;
+    const auto& flows = fit.directions;
+    const int C = p.C, n = p.N, nt = gains ? std::min(4, n / C) * C : n;
+    const int sizes = gains ? 3 : 1, trials = flows.size() * sizes;
+    Mat weights = Mat::Zero(nt / C, trials);
+    if (gains) gains->setZero(trials);
     // Keep scratch proportional to the model size for trial-level likelihoods.
     const auto& m = sc.model;
     const int batch = std::max(1, std::min(trials, (1 << 20) / nt / m.factor_count() / m.response_count()));
     Mat fixed(nt, m.fixed_dimension), effects(nt, m.effect_dimension), logs(nt, m.factor_count());
     std::vector<int> ids(nt);
     for (int i = 0; i < nt; i += C) {
-        int a = (2 * (i / C) + 1) * (n / C) / (2 * (nt / C)), h = data.snapshots[a];
+        int a = (2 * (i / C) + 1) * (n / C) / (2 * (nt / C)), h = snapshots[a];
         const auto& s = *bank.states[h];
         fixed.middleRows(i, C) = s.fixed;
         effects.middleRows(i, C) = s.effects;
@@ -282,7 +277,8 @@ void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const 
         std::vector<int> active;
         for (int i = 0; i < rows; i++) {
             int at = i % nt, k = first + i / nt, a = ids[at];
-            double z = std::ldexp(1., k % sizes) * ((at + at / C) % 2 ? -1 : 1);
+            double z = gains ? std::ldexp(1., k % sizes) : flows[k].step * (.5 + (at + .5) / nt);
+            if ((at % C + at / C) % 2) z = -z;
             auto move = propose(block, fit, flows[k / sizes], z, p.mu.row(a), p.S[a], p.P[a], p.b[a]);
             if (!std::isfinite(move.ratio)) continue;
             store_delta(delta, i, move, p.b[a]);
@@ -290,7 +286,7 @@ void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const 
             Vec dx = summary(move.shift, move.covariance - p.S[a]);
             prior[i] = move.ratio;
             jump[i] = w.dot(dx.array().square().matrix());
-            rel[i] = dx.dot(M * dx);
+            if (gains) rel[i] = dx.dot(M * dx);
         }
         Mat ll = sc.changed_panel(t.affected, u, predictors(t, u, delta), active, "transport pilot",
                                   Stage::joint_calibration);
@@ -299,11 +295,29 @@ void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const 
             for (int j = 0; j < ll.cols(); j++)
                 lr += ll(i, j) - u.loglik(i, t.affected[j]);
             if (!std::isfinite(lr)) continue;
-            double prob = std::exp(std::min(0., lr)) / nt;
-            weights[first + i / nt] += prob * jump[i];
-            gains[first + i / nt] += prob * rel[i];
+            double prob = std::exp(std::min(0., lr)) / C;
+            weights((i % nt) / C, first + i / nt) += prob * jump[i];
+            if (gains) (*gains)[first + i / nt] += prob * rel[i] * C / nt;
         }
     }
+    return weights;
+}
+
+Vec calibrate(Scorer& sc, const MapTraining& bank, const GradientTraining& data,
+              const GaussianBlock& block, GradientTransport& fit, int steps) {
+    const auto& g = data.scores[block.a.term];
+    Panel p(block, bank, data.snapshots);
+    fit.precision =
+        precision(cholesky(block.a.map(0) * block.fixed.prior_covariance * block.a.map(0).transpose()));
+    fit.inverse = block.a.map(0).inverse();
+    Vec variance, w = fit_directions(block, fit, p, g, variance);
+    if (!w.size()) return {};
+    fit_curve(fit, p, g);
+    Mat M = movement_metric(block, bank, p, variance);
+    auto& flows = fit.directions;
+    Vec gains;
+    const int sizes = 3;
+    Vec weights = replay(sc, bank, data.snapshots, block, p, fit, w, M, &gains).colwise().mean();
     Vec gain(flows.size());
     double weight = 0;
     for (int i = 0; i < int(flows.size()); i++) {
@@ -314,9 +328,8 @@ void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const 
         gain[i] = gains[i * sizes + k];
         weight += f.weight;
     }
-    if (!(weight > 0) || !std::isfinite(weight) || !gain.allFinite()) return;
+    if (!(weight > 0) || !std::isfinite(weight) || !gain.allFinite()) return {};
     double speed = 0;
-    const int steps = run.local_hmc.steps;
     for (int i = 0; i < int(flows.size()); i++) {
         flows[i].weight /= weight;
         speed += flows[i].weight * gain[i];
@@ -327,9 +340,10 @@ void calibrate(Scorer& sc, SamplerRun& run, const GradientTraining& data, const 
             double r = steps * flows[i].weight * gain[i];
             flows[i].additional = std::max(0., r / (1 + r) - fit.frequency * flows[i].weight);
         }
+    return w;
 }
 
-void apply(Scorer& sc, State& s, GradientTransport& fit, std::vector<RNG>& streams, int selected) {
+void apply(Scorer& sc, State& s, GradientTransport& fit, std::vector<RNG>& streams, int selected, Stage stage) {
     GaussianBlock block(sc.model, fit.association);
     const auto& t = block.t;
     int C = s.chains();
@@ -353,7 +367,7 @@ void apply(Scorer& sc, State& s, GradientTransport& fit, std::vector<RNG>& strea
     }
     fit.attempts += C;
     auto rows = predictors(t, s, delta);
-    Mat ll = sc.changed_panel(t.affected, s, rows, active, "gradient transport", Stage::production);
+    Mat ll = sc.changed_panel(t.affected, s, rows, active, "gradient transport", stage);
     for (int c = 0; c < C; ++c) {
         const double log_u = std::log(uniform(streams[c]));
         const auto& move = moves[c];
@@ -388,7 +402,7 @@ void calibrate_transport(Scorer& sc, SamplerRun& run, const GradientTraining& tr
         if (fitted[a.term] || training.scores[a.term].empty() || !joint_mapping(a, t)) continue;
         GradientTransport fit;
         fit.association = i;
-        calibrate(sc, run, training, GaussianBlock(m, i), fit);
+        calibrate(sc, run.training, training, GaussianBlock(m, i), fit, run.local_hmc.steps);
         if (!(fit.frequency > 0)) continue;
         fit.streams = make_rngs(seed + 922 + 2 * i, run.state.chains() + 1);
         fit.auxiliary = make_rngs(seed + 923 + 2 * i, run.state.chains() + 1);
@@ -397,10 +411,37 @@ void calibrate_transport(Scorer& sc, SamplerRun& run, const GradientTraining& tr
     }
 }
 
-void move_transport(Scorer& sc, State& s, GradientTransport& fit) {
-    if (uniform(fit.streams.back()) < fit.frequency) apply(sc, s, fit, fit.streams, -1);
+double refit_transport(Scorer& sc, GradientTransport& current, const MapTraining& bank,
+                       const MapTraining& held, const GradientTraining& data, int steps) {
+    GaussianBlock block(sc.model, current.association);
+    GradientTransport candidate;
+    candidate.association = current.association;
+    Vec w = calibrate(sc, bank, data, block, candidate, steps);
+    if (!(candidate.frequency > 0)) return NAN;
+    const auto indices = replay_indices(held.states.size(), 8);
+    Panel p(block, held, indices);
+    auto movement = [&](const GradientTransport& fit) -> Vec {
+        Vec rates(fit.directions.size());
+        for (int j = 0; j < rates.size(); ++j) {
+            const auto& f = fit.directions[j];
+            rates[j] = fit.frequency * f.weight + f.additional;
+        }
+        // Each direction costs one likelihood panel. Compare per attempted panel.
+        return replay(sc, held, indices, block, p, fit, w) * (rates / rates.sum());
+    };
+    const double gain = paired_gain(movement(candidate).array().log1p() - movement(current).array().log1p());
+    if (gain > 0) {
+        candidate.streams.swap(current.streams);
+        candidate.auxiliary.swap(current.auxiliary);
+        current = std::move(candidate);
+    }
+    return gain;
+}
+
+void move_transport(Scorer& sc, State& s, GradientTransport& fit, Stage stage) {
+    if (uniform(fit.streams.back()) < fit.frequency) apply(sc, s, fit, fit.streams, -1, stage);
     for (int k = 0; k < int(fit.directions.size()); k++)
         if (fit.directions[k].additional && uniform(fit.auxiliary.back()) < fit.directions[k].additional)
-            apply(sc, s, fit, fit.auxiliary, k);
+            apply(sc, s, fit, fit.auxiliary, k, stage);
 }
 } // namespace byom

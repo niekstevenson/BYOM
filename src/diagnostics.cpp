@@ -2,18 +2,23 @@
 #include <byom/diagnostics.hpp>
 #include <byom/parallel.hpp>
 #include <byom/sampler.hpp>
+#include <functional>
 #include <unsupported/Eigen/FFT>
 
 namespace byom {
 namespace {
-Mat split_feature(const std::vector<Mat> &trace, int feature) {
-  int half = trace.size() / 2, c = trace.front().rows();
+template<class Column>
+Mat split_feature(int count, int c, Column column) {
+  const int half = count / 2;
   Mat out(2 * c, half);
   for (int t = 0; t < half; ++t) {
-    out.col(t).head(c) = trace[t].col(feature);
-    out.col(t).tail(c) = trace[trace.size() - half + t].col(feature);
+    out.col(t).head(c) = column(t);
+    out.col(t).tail(c) = column(count - half + t);
   }
   return out;
+}
+Mat split_feature(const std::vector<Mat>& trace, int feature) {
+  return split_feature(trace.size(), trace.front().rows(), [&](int i) { return trace[i].col(feature); });
 }
 Mat ranks(const Mat& values, double* median = nullptr) {
   std::vector<std::pair<double, int>> order(values.size());
@@ -116,6 +121,25 @@ Vec rank_rhat(const std::vector<Mat>& trace, int cores, Vec* bulk, Vec* folded) 
   });
   return out;
 }
+
+// Read each coordinate directly from the rolling window without copying the entire trace.
+double MapTraining::max_rhat(int count, int cores) const {
+  const auto first = recent.end() - count;
+  const int chains = recent.back()->fixed.rows();
+  double maximum = 0;
+  for (auto member : {&TransportState::fixed, &TransportState::effects, &TransportState::covariance_coordinates}) {
+    const auto block = std::mem_fn(member);
+    Vec rhats(block(recent.back()).cols());
+    if (!rhats.size()) continue;
+    parallel_for(cores, rhats.size(), [&](int j) {
+      auto column = [&](int i) { return block(first[i]).col(j); };
+      rhats[j] = split_rhat(split_feature(count, chains, column), nullptr, nullptr);
+    });
+    maximum = std::max(maximum, rhats.maxCoeff());
+  }
+  return maximum;
+}
+
 Vec bulk_ess(const std::vector<Mat> &trace, int cores) {
   Vec out(trace.front().cols());
   parallel_for(cores, out.size(), [&](int f) {

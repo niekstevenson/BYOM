@@ -98,8 +98,7 @@ see for the transport steps.
 |:--|:--|:--|
 | Construction | Finds plausible joint states and local likelihood shapes | Stable references or a short refinement after gradient initialization |
 | Warmup | Compares local updates and tunes scales and frequencies | Two readiness checks or `warmup` |
-| Adaptation | Fits conditional maps and measures the value of more training | Two reviews without a detectable gain or `adapt` |
-| Final pilots | Calibrates population moves and looks for separated peaks | Completion of the selected pilots |
+| Adaptation | Fits maps, selects moves and tests refits on held-out states | Gains level off, chains agree after refinement, or the cap is reached |
 | Sampling | Runs the frozen transitions and saves the cold chain endpoints | Requested diagnostics or the retained draw limit |
 
 ### Construction
@@ -170,7 +169,7 @@ fit$learning$warmup$history[, c("iteration", "rhat", "bulk_ess", "stable_windows
 round(fit$learning$adapt$reviews, 4)
 ```
 
-Adaptation uses full-block mapped slice. At the default cap of 4,096
+Adaptation starts with full-block mapped slice. At the default cap of 4,096
 sweeps, reviews start at 252, then 378, 567, 850 and so on. For the
 likelihood guide the first two thirds of the history supply one long
 fit and two half-length fits. All predict the same later differences.
@@ -178,16 +177,46 @@ A second comparison evaluates population locations and spreads.
 
 For each comparison BYOM takes the long fit's advantage over the better
 short fit in each held-out time block. The reported gain is the average
-advantage minus one standard error across blocks. If neither improves
-and $\widehat R>1.1$, a further comparison replays local Hamiltonian
-moves from the same states and momenta. `NaN` in `hmc_gain` means the
-comparison was skipped.
+advantage minus one standard error across blocks. A positive gain
+indicates that the longer history helped. BYOM also checks the long fit
+against the current guide. A guide can improve on its predecessor
+(`refitted = 1`) even if half the history would have sufficed
+(`improving = 0`).
 
-`refitted` asks whether the candidate beat the current guide.
-`improving` asks whether **more history** helped. A new guide can beat
-the incumbent even when half the training data would have sufficed.
-Two successive reviews with `improving = 0` end adaptation. The
-requested number of retained draws never enters this comparison.
+Two successive reviews without a gain normally end adaptation. For a
+model with random effects, persistent chain disagreement can make it
+worth trying the moves intended for sampling. BYOM waits for a full
+512-sweep diagnostic window and two reviews without a gain. If the maximum
+split $\widehat R$ still exceeds 1.1 and at least 128 sweeps remain,
+BYOM runs the pilots described below and starts using the selected moves.
+The pilots otherwise run at the end of adaptation.
+
+### Do later states give better proposals?
+
+The chains can now visit regions missed by the initial slice updates.
+BYOM pools new states from all chains at the target temperature.
+It holds out the most recent quarter of this history, shortening that
+interval if it overlaps the previous review. The earlier states train
+new versions of the active local Hamiltonian proposals and joint
+transports. BYOM tries each candidate and its predecessor at the same
+held-out states, using the same seeds or step quantiles.
+
+For a proposed jump $\Delta$ with Metropolis acceptance probability $a$,
+the expected squared movement in a coordinate with training variance
+$s^2$ is $a\Delta^2/s^2$. Local comparisons average $\log(1+x)$ for
+standardized movement $x$ across individual coefficients. Joint
+comparisons give more weight to population quantities that differ
+across chains and account for how often each direction is attempted.
+Both use the same one-standard-error rule. Only a positive gain
+replaces the proposal.
+
+The review table reports these gains in `hmc_gain` and `transport_gain`
+(the best across terms). `NaN` marks an unavailable comparison.
+Refinement ends when the maximum split $\widehat R$ falls to 1.1 or
+below, two successive reviews find no improvement, or `adapt` is reached.
+If neither proposal is active there is nothing to refit. The sampler
+then freezes all tuning. Only subsequent draws enter posterior summaries.
+The requested number of retained draws never enters these decisions.
 
 ## One ordinary sweep
 
@@ -443,7 +472,7 @@ BYOM uses several ways to propose the population endpoint.
 The tuning targets are `transport_acceptance = .65` for the
 surrogate Hamiltonian move and `coordinate_acceptance = .75` for
 coordinate transport.
-Training uses a single coordinate pass. Persistent disagreement raises
+Initial tuning uses a single coordinate pass. Persistent disagreement raises
 the allocation to coordinate moves. The schedule and step sizes freeze
 before retention.
 
@@ -469,9 +498,9 @@ $$
 Here the target includes every factor affected by the block, with
 the other crossed effects held fixed.
 
-A maximum $\widehat R>1.1$ at the last adaptation review activates
-additional proposal training. This is an internal decision,
-separate from `rhat` in the sampling call.
+A maximum $\widehat R>1.1$ at the pilot decision activates
+additional proposals. This internal criterion is separate from `rhat`
+in the sampling call.
 
 **Local Hamiltonian pilot.** For $\alpha=\mu+b$ let
 $g=\Sigma^{-1}b$. Where the boundary terms vanish, integration by
@@ -536,7 +565,7 @@ ratio, so this rule excludes the same pair in both directions.
 
 Set `gradients = FALSE` to use likelihood values alone.
 
-**Joint Hamiltonian move.** When chains disagree after adaptation,
+**Joint Hamiltonian move.** When chains disagree at calibration,
 BYOM looks for a Huang-Wand term with a common invertible map from
 fixed to random coefficients. For instance, a change in a population
 mean may require small changes in many participants' coefficients.
@@ -602,7 +631,7 @@ derivatives.
 
 ## Replica exchange
 
-When chains disagree after adaptation, each gets three additional states with
+When chains disagree at calibration, each gets three additional states with
 targets $p(x)L(x)^\lambda$ for $\lambda<1$. A pilot sets the spacing
 from observed swap rejections. During sampling, each heated state
 updates with probability one quarter per sweep. Neighbouring powers

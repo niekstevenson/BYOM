@@ -120,5 +120,6 @@ KernelStats hamiltonian_transport(const Model &, Scorer &, State &, std::vector<
 inline constexpr int coordinate_passes = 2;
 KernelStats coordinate_transport(const Model &, Scorer &, State &, std::vector<RNG> &, int term,
                                   const Guide &, const TransportGeometry &, const Mat &root, const Vec &steps,
-                                  Stage stage, int cores = 1, const CoordinateScan &scan = {});
+                                  Stage stage, int cores = 1, const CoordinateScan &scan = {},
+                                  int scans = coordinate_passes);
 } // namespace byom

@@ -10,7 +10,7 @@ struct SweepStats {
     Vec fixed_jump, other_jump;
     std::vector<Vec> coordinate_jump, background_jump, local_jump;
 };
-using FrozenSweep = std::function<SweepStats(Scorer&, State&, std::vector<RNG>&, LevelExecutor&, int)>;
+using FrozenSweep = std::function<SweepStats(Scorer&, State&, std::vector<RNG>&, LevelExecutor&, int, Stage)>;
 // Work in the coordinates in which the associated fixed contribution and
 // the deviations add. All other terms, including crossed effects, stay fixed.
 struct GaussianBlock {
@@ -52,16 +52,30 @@ struct GradientTraining {
     std::vector<int> snapshots;
     std::vector<std::vector<Mat>> scores; // term, level, stacked snapshot × chain
 };
+// Take the midpoint of each time block, keeping all chains at that sweep.
+inline std::vector<int> replay_indices(int count, int limit) {
+    std::vector<int> indices(std::min(count, limit));
+    for (size_t j = 0; j < indices.size(); ++j)
+        indices[j] = (2 * j + 1) * count / (2 * indices.size());
+    return indices;
+}
 bool gradient_starts(Scorer&, SamplerRun&, const SamplerOptions&);
 GradientTraining train_gradients(Scorer&, const MapTraining&);
+GradientTraining numerical_scores(Scorer&, const TransportHistory&, int term);
+double refit_local_hmc(Scorer&, LocalHMCTuning&, const MapTraining&, const MapTraining&,
+                       const GradientTraining&, uint64_t seed, int cores);
+double refit_transport(Scorer&, GradientTransport&, const MapTraining&, const MapTraining&,
+                       const GradientTraining&, int steps);
+double paired_gain(const Vec& blocks);
+bool review_proposals(Scorer&, SamplerRun&, const SamplerOptions&, double rhat);
 void calibrate_transport(Scorer&, SamplerRun&, const GradientTraining&, uint64_t seed);
-void move_transport(Scorer&, State&, GradientTransport&);
+void move_transport(Scorer&, State&, GradientTransport&, Stage);
 void calibrate_local_hmc(const Model&, Scorer&, SamplerRun&, const SamplerOptions&, const FrozenSweep&,
                          const GradientTraining&);
 void calibrate_joint_hmc(Scorer&, SamplerRun&, const GradientTraining&, const SamplerOptions&);
 double joint_hmc(Scorer&, State&, std::vector<RNG>&, JointHMC&, Stage);
 void discover_modes(Scorer&, SamplerRun&, const SamplerOptions&);
-void move_modes(Scorer&, State&, std::vector<RNG>&, std::vector<ModeMove>&);
+void move_modes(Scorer&, State&, std::vector<RNG>&, std::vector<ModeMove>&, Stage);
 
 class ReplicaExchange {
     struct Worker {
@@ -75,7 +89,6 @@ class ReplicaExchange {
   public:
     ReplicaExchange(Scorer&, const SamplerOptions&, bool native_chains);
     void calibrate(Scorer&, SamplerRun&, const SamplerOptions&, const FrozenSweep&);
-    SweepStats step(Scorer&, SamplerRun&, std::vector<RNG>&, const FrozenSweep&, int index,
-                    bool train = false);
+    SweepStats step(Scorer&, SamplerRun&, std::vector<RNG>&, const FrozenSweep&, int index, Stage);
 };
 } // namespace byom

@@ -4,7 +4,6 @@
 namespace byom {
 Mat population_offset(const Model&, const Mat& fixed, int term, int level);
 ResidualForce fit_residual_force(const Mat& centered, const Vec& center, Vec residual);
-Vec local_hmc_training_gain(Scorer&, const MapTraining&, int cores);
 void local_hmc_sweep(const Model&, State&, std::vector<RNG>&, LevelExecutor&, const LocalHMCTuning&,
                      int cores, Stage, std::vector<KernelStats>&, int steps = 1,
                      PosteriorMeans* sums = nullptr);

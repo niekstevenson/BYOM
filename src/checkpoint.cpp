@@ -4,7 +4,7 @@
 
 namespace byom {
 namespace {
-const std::string format = "BYOM-native-checkpoint-35";
+const std::string format = "BYOM-native-checkpoint-36";
 constexpr uint64_t commit = 0x42594f4d44524157ULL;
 
 // Name counters only at the R and checkpoint boundaries.
@@ -111,7 +111,7 @@ bool read_record(std::ifstream& in, uint64_t remaining, SamplerRun& run, bool bl
         auto& bank = run.training;
         if (bank.stride > 1) {
             auto it = bank.states.rbegin();
-            for (size_t back = run.adapt_completed % bank.stride;
+            for (size_t back = (run.adapt_completed - bank.activated) % bank.stride;
                  back < bank.recent.size() && it != bank.states.rend(); back += bank.stride)
                 bank.recent[bank.recent.size() - 1 - back] = *it++;
         }
@@ -175,13 +175,13 @@ void TransportDiagnostics::serialize(Reader& a) {
 void MapTraining::serialize(Writer& a) {
     const size_t overlap = stride == 1 ? std::min(states.size(), recent.size()) : 0;
     const uint64_t count = states.size() - overlap;
-    a(stride, count);
+    a(stride, activated, count);
     for (size_t i = 0; i < count; ++i) a(states[i]);
     a(logs, reviews);
 }
 
 void MapTraining::serialize(Reader& a) {
-    a(stride, states, logs, reviews);
+    a(stride, activated, states, logs, reviews);
     const size_t overlap = logs.size() - states.size();
     if (overlap > recent.size()) throw std::runtime_error("invalid checkpoint history");
     states.insert(states.end(), recent.end() - overlap, recent.end());

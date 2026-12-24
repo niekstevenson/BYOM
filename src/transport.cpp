@@ -395,7 +395,7 @@ KernelStats hamiltonian_transport(const Model &model, Scorer &scorer, State &sta
 KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& state,
                                  std::vector<RNG>& rng, int term, const Guide& guide,
                                  const TransportGeometry& geometry, const Mat& root,
-                                 const Vec& steps, Stage stage, int cores, const CoordinateScan& scan) {
+                                 const Vec& steps, Stage stage, int cores, const CoordinateScan& scan, int scans) {
     const auto& blocks = geometry.blocks;
     const auto& offsets = geometry.offsets;
     const auto& columns = geometry.columns;
@@ -403,9 +403,7 @@ KernelStats coordinate_transport(const Model& model, Scorer& scorer, State& stat
     const auto& design = geometry.design;
     const auto& cross = geometry.cross;
     const auto& curvature = geometry.curvature;
-    // A single pass supplies a tuning observation for every coordinate.
     const int p = columns.size();
-    const int scans = (stage == Stage::warmup || stage == Stage::adaptation) ? 1 : coordinate_passes;
     const auto& t = model.terms[term];
     const auto& chart = guide.first_chart();
     const int C = state.chains(), d = t.dimension(), G = t.levels(),

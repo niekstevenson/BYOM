@@ -143,14 +143,25 @@ struct PhaseLearning {
 };
 struct MapTraining {
     static constexpr int window = 512, capacity = 4096;
-    int stride = 1;
+    int stride = 1, activated = 0;
     TransportHistory recent, states;
     std::deque<Mat> logs;
     std::vector<Vec> reviews;
     bool disagreement() const { return reviews.back()[1] > 1.1; }
+    bool improving() const { return reviews.back()[6] != 0; }
+    bool refitted() const { return reviews.back()[7] != 0; }
+    void clear_states() {
+        stride = 1;
+        recent.clear();
+        states.clear();
+        logs.clear();
+    }
     void record(const State& state, int adapt_sweep = 0);
+    double max_rhat(int count, int cores) const;
     void append(const State& state, int sweep, int capacity, Snapshot snapshot = {});
-    bool review(Scorer&, Guide&, int completed, double rhat, int cores, bool &refitted);
+    bool review(const Model&, Guide&, int completed, double rhat, int cores);
+    bool record_review(int iteration, double rhat, double guide, double population, double local,
+                       double transport, bool refitted);
     Mat refit(const Model&, QuadraticGuide&, int cores) const;
     Vec population_gain() const;
     void serialize(Writer&);
@@ -191,6 +202,7 @@ struct JointHMC {
     std::vector<RNG> streams;
     Vec threshold;
     uint64_t attempts = 0, accepted = 0;
+    void restart();
     template<class A> void serialize(A& a) {
         a(association, rank, numerical, block, transform, inverse, fixed_map, precision, metric,
           step, rotation, momentum, streams, threshold, attempts, accepted);
@@ -257,6 +269,9 @@ struct SamplerRun {
     Cost cost;
     CostMap factor_cost,kernel_cost,stage_cost,evaluator_cost;
     double wall_seconds=0;
+    int sweep_origin() const {
+        return warmup_completed + (training.activated && !production_started ? training.activated : adapt_completed);
+    }
     template<class A> void serialize(A& a) {
         a(fingerprint, state, rngs);
         a(population_completed, guides_ready, production_started);

@@ -48,18 +48,21 @@ The trajectory reuses a square root of \(B^TB\) when G exceeds d.
 
 1. Initialize complete states from the declared priors until their likelihoods
    are finite. Retry whole states and charge every scored row.
-2. Use an even population of `2 * max(32, largest block dimension + 2,
-   ceil(chains / 2))`. Update one half using robust Student references fitted to
-   the held half, then exchange roles. Generalized elliptical slice sampling
+2. The initial population has `2 * max(32, largest block dimension + 2,
+   ceil(chains / 2))` members. For a direct coefficient likelihood with native
+   gradients, one identity fixed design and at most one matching Huang–Wand
+   term, BYOM can optimize a smaller panel of starts separately by level.
+   A Gaussian penalty regularizes the fit. Jitter the solutions, restore
+   the hierarchy and run 32 population sweeps.
+3. Each population sweep updates one half using robust Student references fitted to
+   the held half, then exchanges roles. Generalized elliptical slice sampling
    evaluates unresolved brackets in batches. Only Huang–Wand terms integrate
    covariance out. Gaussian association and covariance updates recouple
    the population after each half-sweep.
-3. For automatic duration, compare fitted geometry every 50 sweeps with its
-   state 25 sweeps earlier. Compare the largest reference-density regret with
-   199 whole-member bootstrap pairs; stop when its upper-tail fraction exceeds
-   0.05. This uses no new likelihood rows and has no hard sweep limit. It is a
-   proposal-stability heuristic: high fitting noise can mask continuing drift.
-   It neither certifies convergence nor proves all additional warm-up useless.
+   Without gradient initialization, compare geometry every 50 sweeps with its
+   state 25 sweeps earlier. Stop when the upper-tail fraction for the largest
+   reference-density regret exceeds 0.05 in 199 whole-member bootstrap pairs.
+   This measures stability of the fitted references using existing states.
 4. Fit four quadratic likelihood charts using paid, batched central differences
    around population endpoints. Each chart costs `2*d_response**2` rows per
    factor; centers reuse cached values. Clip negative curvature to zero while
@@ -70,13 +73,15 @@ The trajectory reuses a square root of \(B^TB\) when G exceeds d.
    steps toward 0.75. Reuse the covariance coordinates in the recent fitting
    history to set scalar-coordinate probabilities from inverse rank bulk ESS,
    with a 20% uniform component.
-6. Fit a local triangular map for every level and likelihood block from
-   up to 512 recent coefficient states per chain. Use up to `adapt` further sweeps
-   (default cap 4,096) with the mapped local transition. Refit halfway to the
-   first review and at each review. Compare short and long training histories
-   on later discarded states at intervals growing by 50%. End adaptation after two successive reviews
-   without a measurable gain or at the cap. Freeze the proposals and release the training
-   history before retention.
+6. Fit a triangular map per level and likelihood block from up to 512 recent
+   states per chain. During adaptation (default cap 4,096 sweeps), compare
+   guides trained on shorter and longer histories against later states.
+   Two consecutive reviews without a gain normally end adaptation.
+7. Calibrate the sampling moves once. If chains still disagree and there is
+   room within `adapt`, use these moves on discarded sweeps and compare
+   refitted proposals with their predecessors at the same held-out states.
+   Freeze all proposals and release the training history before retention.
+   [Proposal training](CONTROLLER.md#schedule) gives the stopping rules.
 
 During construction, each half of the population provides a fixed reference
 for updating the other half. These transitions preserve a product of target
@@ -85,10 +90,11 @@ population to initialize the chains. Posterior sampling begins after adaptation.
 
 ## One retained sweep
 
-When discarded trials favor a local Hamiltonian sweep, each block follows a
-fitted residual force in Gaussian-whitened coordinates and scores the true
-endpoint. Centered population means and covariances update conditionally.
-The learned allocation gives the other sweeps the schedule below.
+Calibration allocates sweeps between local Hamiltonian updates and ordinary
+sweeps. Local trajectories alternate Gaussian rotations with kicks fitted
+from likelihood values or gradients. Each block has its own Metropolis
+correction using the true likelihood. Centered population means and
+covariances update conditionally. An ordinary sweep proceeds as follows.
 
 1. Update every certified fixed/random association conditionally while keeping
    predictors unchanged. The compiler permits level-specific maps H_g; these
@@ -111,8 +117,8 @@ The learned allocation gives the other sweeps the schedule below.
    leapfrog steps and include the kinetic-energy change in their correction.
 5. Supplement these with joint population/effect coordinate transport at its
    learned frequency. This includes overlapping fixed coefficients and holds
-   the other random-effects terms conditional. Training uses one pass. During sampling,
-   two passes over the same shuffled coordinates
+   the other random-effects terms conditional. Tuning uses one pass.
+   From calibration onward, two passes over the same shuffled coordinates
    use Laplace momentum, actual likelihood differences, the declared priors and
    the affine carry's Jacobian. Each step either conserves their sum with kinetic
    energy or reflects its momentum. The population metric, step sizes and
@@ -120,9 +126,11 @@ The learned allocation gives the other sweeps the schedule below.
    When scans use most of the adaptation budget, scale their width by the ratio
    of other likelihood rows to scan rows, preserving the allocation earned by
    movement per row.
-6. A final discarded pilot tests single-coefficient alternatives to spending all
-   of this transport budget on coordinate scans. A mean proposal shifts one fixed
-   coefficient. A scale proposal multiplies one population SD and its deviations
+6. A learned direction can shift two fixed coefficients together or redraw
+   a covariance row in that basis, carrying the deviations with it.
+   A separate pilot can allocate part of the scan budget to single-coefficient
+   moves. A mean proposal shifts one fixed coefficient. A scale proposal
+   multiplies one population SD and its deviations
    by the same factor, preserving their standardized values and the correlation
    matrix. The Gaussian determinant and effect Jacobian cancel. The Metropolis
    correction uses the declared covariance prior ratio and the affected likelihoods.
@@ -131,15 +139,23 @@ The learned allocation gives the other sweeps the schedule below.
    the widest step first and skips smaller steps once even accepting every
    proposal would give less movement than the best step already evaluated.
 
-Guides, local maps, step sizes, coordinate probabilities and transport cadence
-remain fixed throughout retention. The conditional reference at each step
-depends on the current hierarchy and the other coefficients. See
-[Adaptive guides and local transitions](CONTROLLER.md) for the training
-schedule.
+Both sweep types can then jump between modes and exchange states with heated
+replicas. Selected joint proposals follow on the target replica. A joint
+Hamiltonian move follows weakly identified directions using a midpoint
+gradient or batched numerical slopes. A learned transport moves fixed
+coefficients, deviations and covariance together using only an endpoint
+likelihood. Both correct against the true posterior. See the
+[sampler vignette](vignettes/sampler.Rmd) for their parameterizations.
+
+`iterations` sets the minimum retained draws per chain. BYOM checks the
+requested Rhat (default 1.1) and minimum bulk ESS (optional) at that minimum
+with at least six draws per chain, then after each 25% increase and at
+`max_iterations` (default `20 * iterations`). All monitored quantities must
+pass together. Disabling both checks gives a fixed draw count.
 
 ## Separated posterior regions
 
-After adaptation, probe each local block along the regression directions of
+At calibration, probe each local block along the regression directions of
 its conditional Gaussian prior. Split each profile at its valleys and rank
 adjacent peaks by how evenly they divide the area and how deep the valley is.
 Fit a quadratic to the log density around each peak. Integrate the resulting
@@ -167,7 +183,7 @@ Here $\pi$ uses the conditional Gaussian density and every likelihood factor
 incident to the block. In a crossed model, the other terms stay fixed. They
 contribute to both likelihood evaluations through the cached predictors.
 
-When the last adaptation review has maximum Rhat above 1.1, use three
+For models with random effects, when maximum Rhat exceeds 1.1 at calibration, use three
 independent particle searches per selected block and three heated replicas per
 chain. A discarded pilot spaces the powers by cumulative swap rejection.
 Each replica targets $p(\theta)L(\theta)^\beta$. A retained sweep updates the
@@ -228,25 +244,24 @@ for its reference; independent jumps use the normalized mixture-density ratio.
 Each branch applies its own true likelihood, true conditional prior and proposal
 correction. Neither a chart nor its Gaussian approximation replaces the target.
 
-During adaptation and retention, let `o = eta - D*x` contain the held contribution
-from other coefficients. A fixed affine map followed by triangular polynomial
-shifts maps the updated block x to z. The shifts have unit Jacobian; the affine
-determinant is constant during this conditional update. Let C contain o and the
-held conditional prior, and let P be the fitted coordinatewise Yeo–Johnson map.
-Three references define a density on the common shear coordinates
+For a mapped local update, `o = eta - D*x` is the held contribution
+from other coefficients. Let u be the affine coordinates of the updated
+block x, z the result of triangular polynomial shifts of u, and P the
+coordinatewise Yeo–Johnson map. The shifts have unit Jacobian. The affine
+determinant stays constant during the update. Given o and the conditional
+prior (together denoted C), four Student densities define the reference
 
 \[
-q(z\mid C)=\bigl[w_0t_5(P(z);m(C),S)
- +w_1t_{30}(P(z);m_p(C),S_p(C))\bigr]\lvert\det DP(z)\rvert
- +w_2t_{30}(z;m_g(C),S_g(C)),\qquad \sum_k w_k=1.
+q(u\mid C)=\bigl[w_0 t_0(P(z))+w_1 t_1(P(z))\bigr]\lvert\det DP(z)\rvert
+ +w_2 t_2(z)+w_3 t_3(u),\qquad \sum_k w_k=1.
 \]
 
-The learned reference uses the power-transformed coordinates and regresses on the
-held hierarchy and predictor contribution.
-Both guided references combine the frozen likelihood quadratic with the held
-Gaussian or collapsed Student precision. One propagates that geometry through
-the affine, shear and power maps; the other stops at the shear coordinates.
-Their residual locations and scales are calibrated from discarded states.
+The subscripts label components. The learned reference \(t_0\) has five
+degrees of freedom and regresses on the held hierarchy and predictor
+contribution. The other three have 30 degrees of freedom. They combine the
+likelihood quadratic with the held Gaussian or collapsed Student precision
+in powered, shear and affine coordinates respectively. Discarded states
+calibrate their residual locations and scales.
 Training uses the corresponding Gaussian or collapsed conditional prior. For
 collapsed rows, Huang–Wand auxiliaries are drawn conditional on each saved
 covariance, and the reference uses scatter excluding the updated level.
@@ -257,8 +272,8 @@ are fitted during discarded warmup or adaptation.
 Draw a slice height under the residual `likelihood * conditional prior / q` and
 first propose independently from q. Accept if the proposal lies inside the slice.
 Otherwise select component k with probability proportional to its weighted density
-at the incumbent, including its power Jacobian where applicable. Whiten P(z) for
-the two powered components or z for the unpowered component to obtain v. Match its
+at the incumbent, including its power Jacobian where applicable. Whiten the
+chosen component's coordinates to obtain v. Match its
 Student radial quantile to a Gaussian radial quantile
 
 \[
@@ -271,21 +286,18 @@ The map is continuous at v = 0. Full-block elliptical slice uses standard Gaussi
 directions in y and the same height, inverting the radial and component maps for
 each likelihood evaluation.
 Its residual remains `log likelihood + log conditional prior - log q` for the
-complete mixture in common shear coordinates. The radial Jacobian cancels with
+complete mixture in common affine coordinates. The radial Jacobian cancels with
 the selected reference density; the constant affine Jacobian also cancels.
 The power Jacobian remains in each powered component of q. At a fixed height,
 the independent rejection probability depends only on that height and the held
 context, so following a rejection with this slice update preserves the conditional target.
 
-Collapsing covariance couples levels through V, so they update sequentially.
-Crossed terms also update in sequence. Native chains have private state, RNGs,
-scoring counters and likelihood scratch. During discarded adaptation they join
-at learning windows and map-refit boundaries. During retention they share only
-read-only maps and guides, joining to collect draws and checkpoints. Each chain
-can dispatch candidate batches and affected factors to the shared pool, capped
-at `cores`. Separate scratch slots prevent overlap between chains. Evaluated proposal
-pairs are replayed in kernel/level/bracket/factor/chain order while learning.
-Serial callbacks retain within-factor chain batching. Construction remains batched.
+Collapsing covariance couples levels through V, so levels or corrected batches
+update in sequence. Crossed terms also update in sequence. Native chains use
+private states and RNGs. While collecting guide pairs, workers join after
+each sweep for ordered replay. Once proposals are frozen, ordinary chains
+can run several sweeps together. Mode jumps and replica exchange run at
+sweep boundaries. All workers share one pool capped at `cores`.
 
 Fixed-block conditional precision, its Cholesky factor and design projections are
 cached for each guide chart and rebuilt only when guides refresh. Conditional means
@@ -299,7 +311,7 @@ Each level's guide combines likelihood curvature with \(\Sigma^{-1}\); MH, slice
 and multiple-candidate weights all use the Gaussian conditional prior. The
 auxiliary update, product of local conditional kernels, and covariance update
 form an ordinary Gibbs composition. When a collapsed sweep is due it replaces
-that sweep, integrates covariance out, updates effects sequentially, and restores
+that sweep, integrates covariance out, updates levels or corrected batches, and restores
 covariance before any subsequent move. Both paths use the same mapped slice
 transition with their respective conditional priors. Four centered
 hierarchy sweeps preserve predictors and need no likelihood calls.
@@ -320,8 +332,10 @@ matrix kernels trust those compiled contracts. During sampling, bounds and densi
 comparisons decide acceptance; nonrepresentable transport endpoints are rejected
 once, before calling the likelihood.
 
-Every true query goes through `Scorer`. Costs include rejected
-brackets, construction probes, warmup, adaptation, retained endpoints and resume checks.
+Every true query goes through `Scorer`, including rejected brackets,
+construction probes, calibration pilots and resume checks. Refinement and
+retention use the same sweep loop. Each query is charged to its active stage.
+Only retained sweeps contribute to the draw arrays and posterior means.
 Cached accepted predictors and likelihoods are authoritative; proposals change
 only incident factors, and unchanged rows reuse their cache. Rejected endpoints
 never partially overwrite a state. Bounded factorwise buffers retain proposal

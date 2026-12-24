@@ -2,11 +2,11 @@
 
 `sample_mcmc(..., warmup=500, adapt=4096)` learns during
 discarded warmup and adaptation, with those counts as upper bounds.
-Retained sampling uses frozen guides, maps,
-step sizes and coordinate probabilities. Local updates try independent mixture
-proposals with full-block mapped slice as fallback.
-Learning uses the graph, likelihood values and chain trajectories.
-Each level has its own local approximation.
+Ordinary sweeps try an independent mixture proposal for each local block,
+with full-block mapped slice as fallback. Calibration can also allocate
+sweeps to local Hamiltonian proposals. Learning uses discarded states,
+likelihood values and, when available, gradients. The guides, maps,
+step sizes and allocations stay fixed throughout retained sampling.
 
 For models with only fixed effects, warmup uses guided Metropolis updates
 for each block. The coefficient draws train the triangular shear, power
@@ -83,9 +83,8 @@ and included in their next-window rewards. All evaluations enter total cost once
 The final warmup boundary does not refresh independence charts because later
 phases use mapped slice. Mechanism selection, reward collection and scoring stop
 at that boundary. Training traces, feature projections and window observations
-are released; compact scores remain for reporting. Adaptation and retention use
-full-block mapped slice directly, and the warmup independence guide is discarded.
-The selected likelihood guide is held fixed throughout retained sampling.
+are released along with the warmup independence guide. Compact scores
+remain for reporting.
 
 Predictor projections supply linear, squared and cross-product features.
 First-window whitening and feature scales remain fixed, making rewards
@@ -144,32 +143,6 @@ folds select regression regularization and estimate the four mixture weights
 without likelihood calls. Context columns constant to floating-point precision
 are omitted during regression fitting.
 
-At the end of warmup and halfway to the first review, BYOM fits the maps
-from up to 512 recent states per chain. Each review then fits them once
-from the adaptation history after updating the likelihood guide.
-For adaptation limits of 500 or more, reviews start at 252 sweeps and recur at
-50% extensions (378, 567, 850, …). The first two span the initial paired
-directional windows. BYOM also reviews at the cap if it has enough training
-data. It keeps at most 4,096 states per chain, doubling the thinning stride
-whenever the history fills, and releases the history before retained sampling.
-
-Each review fits a quadratic likelihood chart on the first two thirds of the
-history and compares it with fits on each half of that training span. All
-three score the same subsequent likelihood differences, using cached pairs
-across times and chains. Each scored block has its blending weight estimated
-on the other three. A longer fit can replace the incumbent chart if it improves
-on it. A separate predictive score compares population location and spread
-in the same way, using a Student density for each coordinate.
-
-For both scores the longer fit must beat the better short fit in the
-held-out comparison. The reported gain is the mean paired difference minus
-one block standard error. When neither score improves and the recent maximum
-Rhat exceeds 1.1, a replay compares local Hamiltonian movement after shorter
-and longer training on the same held-out states and momenta. Two successive
-reviews without a positive gain end adaptation. The final Hamiltonian pilot,
-when used, takes the square root of the number of stored chain-states in
-sweeps, up to the number of discarded sweeps completed.
-
 Each mapped update draws a slice height and first tries an independent mixture
 proposal. If that proposal falls outside the slice, it selects a component from
 its responsibilities at the incumbent. Matching the selected Student radius to
@@ -183,6 +156,8 @@ not update fitted coefficients, powers or mixture weights.
 
 ## Schedule
 
+### Warmup
+
 Warmup readiness is checked at window boundaries after 128 sweeps. It uses
 up to 512 recent states and covers fixed effects, random effects and
 every covariance coordinate. Two consecutive windows with maximum rank-normalized
@@ -192,17 +167,65 @@ where `d` is the largest fixed-block or local-update dimension.
 When no adaptation phase follows, warmup uses the stricter readiness diagnostic.
 This requires Rhat below 1.1, bulk and folded ESS of at least `12 * (d + 1)`,
 and a maximum change below 0.15 in log scales, normalized Cholesky loadings
-and proposal frequencies. Adaptation records these diagnostics at proposal
-reviews. All fitting and readiness checks finish before retained sampling.
+and proposal frequencies.
+
+### Adaptation
+
+BYOM fits local maps at the end of warmup and halfway to the first review
+from up to 512 recent states per chain. With `adapt >= 500`, reviews start
+at 252 sweeps and recur at 50% extensions (378, 567, 850, …). BYOM also
+reviews at the cap if at least 16 training states per chain are available.
+It stores up to 4,096 per chain, doubling the thinning stride when full.
+A separate rolling window supplies maximum rank-normalized split Rhat
+over the most recent 128 to 512 adaptation sweeps.
+
+**Guide reviews.** The first two thirds of the history train a quadratic
+likelihood guide and two alternatives using half that span each. All three
+predict the same subsequent likelihood differences across times and chains.
+For each of four held-out blocks, the other three determine how much to
+blend each candidate with the current guide. A separate comparison fits
+Student densities to population coordinates on the middle half of the
+history or either half of that interval, scoring them on the final quarter.
+
+Each gain is the long fit's average advantage over the better short fit
+per block, minus one standard error across blocks. Replacing the current
+guide requires a positive gain against that guide. This can happen even
+when the shorter fits predict equally well. BYOM then refits local maps
+once using the selected guide.
+
+Two successive reviews without a positive gain normally end adaptation.
+For models with random effects, if maximum Rhat still exceeds 1.1 and
+at least 128 sweeps remain, BYOM can try the sampling moves early.
+It first requires a full 512-sweep window. At the first qualifying review
+it calibrates the moves and starts a fresh history. Otherwise calibration
+runs at the end.
+
+**Proposal reviews.** If calibration selects local Hamiltonian or learned
+joint transport moves, BYOM can refine them within the remaining adaptation
+budget. Only target-temperature states train replacements. The most recent
+quarter of this history, restricted to states since the preceding review,
+is held out. The current and refitted proposals start at the same held-out
+states with matched random numbers. For expected squared movement `m` and
+training variance `v`, the local score is `log(1 + m/v)`. Joint comparisons
+account for attempt frequency and emphasize population directions where
+chains disagree.
+Only improvements exceeding one standard error replace a proposal.
+
+Refinement ends when maximum Rhat falls to 1.1 or below, two successive
+proposal reviews find no improvement, or `adapt` is reached. Without an
+active proposal to refit, adaptation ends at calibration. Neither the requested retained
+draw count nor its diagnostic targets affect these decisions.
+
+### Tuning windows
 
 The first window spans 64 sweeps. After `j` completed windows, its length is
 `64 + j + U{0,...,floor(sqrt(64+j))}`. The slowly growing randomized schedule
 has its own seeded random stream, independent of mechanism selection, and sets
-the discarded learning windows. During warmup, local scales use pooled acceptance
+the windows up to calibration. During warmup, local scales use pooled acceptance
 after each sweep. Population transport geometry and coordinate steps are updated
 only at window boundaries, using a robust fit to population draws and
-pooled coordinate acceptance. During adaptation, native chains execute each window independently,
-then join to replay evaluated proposals and pool its observations. Map refits can
+pooled coordinate acceptance. While learning guides, native chains replay
+proposal pairs in a fixed order after each sweep. Map refits can
 split a window without resetting its partial sums. Candidate and factor parallelism
 within each chain uses the same pool, capped at `cores`.
 
@@ -210,15 +233,11 @@ At a completed window, proposal scales receive one adjustment from mean
 acceptance, in logit coordinates for Metropolis and log coordinates for HMC.
 The gain is `3 * (j + 1)^(-0.6)`, where `j` counts completed learning windows,
 including warm-up. The multiplier was selected from the recorded experiments.
-Only Metropolis windows tune local Metropolis scales; adaptation uses full slice,
-so its window adjustments affect fixed proposals and HMC. Warmup retains its
-per-method visit clock. The end of adaptation finalizes any partial tuning window.
+Only Metropolis windows tune local Metropolis scales. After warmup,
+window adjustments affect fixed proposals and HMC. Warmup retains its
+per-method visit clock. Calibration finalizes any partial tuning window.
 Checkpoint and requested output boundaries do not trigger tuning; partial-window
 sums are saved and continued.
-
-Guide fitting, map refits, scale tuning, covariance-coordinate allocation and
-population-proposal frequency learning continue during adaptation. None uses
-the stopped mechanism-reward controller to schedule its windows.
 
 Fixed population-mean proposals also learn their frequency in these windows.
 The measured locations are `(X'X)^+ X'(X beta + Z b)`, using the compiled designs
@@ -247,8 +266,9 @@ the fitted coefficient means and empirical covariance across levels, alongside
 the fitted locations above. Thus Gibbs recentering or covariance draws that
 leave fitted coefficients unchanged receive no movement credit.
 
-During training, one pass visits every coordinate in the scan. The allocation
-prices a retained scan at twice that cost because it uses two passes.
+While tuning, one pass visits every coordinate in the scan. The allocation
+prices a scan at twice that cost because calibration, refinement and retention
+use two passes.
 For each random-effects term, accepted joint displacement and the net displacement of
 an ordinary sweep have separate squared-movement rates per likelihood row.
 The ordinary sweep excludes all supplementary coordinate moves, including their
@@ -266,24 +286,23 @@ sweep. Frequency starts at one eighth and approaches the window target without
 an exclusion threshold. Step sizes and frequencies freeze before sampling.
 Allocation and disagreement measurements stop at that boundary.
 
+A separate pilot can select a direction involving two coefficients.
+Pairs of 64-sweep windows compare the sampler with and without these
+directional moves, reversing the order in successive pairs. The change in
+bulk ESS per likelihood row adjusts the odds of attempting the moves.
+This comparison affects their frequency only. It has no role in deciding
+when to end adaptation.
+
 When the compiled design has likelihood-invariant shifts between random-effects terms,
 each sweep adds eight structural and covariance Gibbs scans before global
 transport. These redistribute variation between the coupled terms without
 likelihood evaluations. These scans follow the covariance draw at the end
 of a collapsed update.
 
-Before retention, the last window is finalized, scalar-coordinate probabilities
-are fixed, proposal observation stops, and fitting history is released, including
-guide pairs, archives and unused shadows. Retained
-chains use the fixed mapped transition without drawing controller methods. They share
-read-only geometry. Local Hamiltonian sweeps can group endpoint evaluations across chains. The fixed
-likelihood-corrected transitions preserve the declared target.
-
-The memory bounds, feature family, reward lags/quantile, first-window whitening,
-eight independence candidates, eight structural scans, 256 uncertainty draws and
-initial window length remain design choices. Numeric
-bounds and Metropolis/HMC acceptance targets also remain. Learning these choices
-recursively would add another controller without current supporting evidence.
+Calibration fixes scalar-coordinate probabilities and releases guide pairs,
+archives and unused shadows. All remaining training states are released
+before retention. Chains share read-only geometry. Local Hamiltonian sweeps
+can group endpoint evaluations across chains.
 
 ## Local Hamiltonian proposals
 
@@ -298,23 +317,34 @@ remaining log likelihood from cached values using penalized, piecewise bilinear
 surfaces in pairs of coefficient directions.
 
 In whitened block coordinates, eight symmetric steps alternate Gaussian
-Hamiltonian rotations and kicks from the fitted residual. A momentum reversal
+Hamiltonian rotations and kicks from the fitted residual. A purely quadratic
+fit needs only one rotation. A momentum reversal
 makes the volume-preserving proposal an involution. Its Metropolis ratio uses
 the true endpoint log likelihood, the Gaussian prior difference and the change
 in kinetic energy. Each affected factor scores one new row per chain.
 Centered population means and covariances then use antithetic Gaussian and
 Bartlett updates. Ordinary sweeps retain opportunities to move every block.
 
-Discarded states and common random numbers compare five dyadic trajectory
-lengths separately for each level. Each squared proposal displacement is
-weighted by its Metropolis acceptance probability. The mixture weights maximize
-average log movement across coordinates and pilot contexts, with one uniform
-pseudo-observation. Two short discarded trajectories then compare ordinary and
-Hamiltonian sweeps on changes in population means, covariances and combined
-coefficients at several lags, at approximately equal likelihood cost. If the
-Hamiltonian move is selected, its discarded pilot states and cached likelihoods
-join the original training data for one final force fit. This needs no further
-likelihood calls. Sampling freezes the forces, durations and allocation.
+For terms with one block per level, BYOM can also fit a force from native
+likelihood gradients after a volume-preserving quadratic change of coordinates.
+Training uses up to 128 discarded states per chain. A shared factor is
+differentiated once and its gradient projected through each term's design.
+
+Calibration and proposal reviews replay local moves at up to eight saved
+sweeps, keeping all chains. Each squared displacement is weighted by its
+Metropolis acceptance probability. Calibration compares five trajectory
+lengths separated by successive halvings. Each level's mixture weights
+maximize average log movement across coordinates and pilot contexts, with
+one uniform pseudo-observation. The gradient fit replaces the value fit
+when the gain in log movement exceeds one standard error across levels.
+
+Two discarded runs from the same state compare ordinary and Hamiltonian
+sweeps at approximately equal likelihood cost. Their length in sweeps is
+the square root of the number of stored chain states, capped at the number
+of adaptation sweeps completed. Movement in population means, covariances
+and combined coefficients at several lags determines the allocation.
+With values alone, a selected Hamiltonian proposal reuses pilot states and
+cached likelihoods for a further force fit, keeping the calibrated durations.
 
 ## Reporting and continuation
 
@@ -327,17 +357,16 @@ state. Only the target replica contributes. The sampler accumulates coefficient
 and covariance means online and stores one endpoint per sweep for diagnostics
 and draws.
 
-`result.mechanism_diagnostics` reports guide promotions, window boundaries,
-method probabilities, historical/current scores, fitted drift,
-and production usage/rows. Scores describe warmup only; `warmup_windows` counts
-those scoring windows, while `windows` counts all warmup and adaptation windows.
-Production probabilities identify the fixed mapped transition.
-Reported uncertainty is the Student-t **scale**, not
-its standard deviation.
-`result.fixed_frequency` gives the frozen fraction of opportunities for each
-fixed block; `fixed_acceptance` counts proposals actually attempted.
-`result.learning` gives actual and maximum warmup/adaptation lengths, whether
-each stopped early, readiness histories and time spent checking readiness.
+`fit$mechanism_diagnostics` reports guide promotions, window boundaries,
+method probabilities, warmup scores and retained usage. The reported
+uncertainty is the Student-t scale. `fit$fixed_frequency` gives the frozen
+fraction of opportunities for each fixed block. `fit$fixed_acceptance`
+counts proposals actually attempted.
+`fit$learning$warmup$history` records readiness checks.
+`fit$learning$adapt$reviews` records Rhat, gains and decisions.
+`improving` indicates a positive gain and `refitted` indicates a replacement.
+`fit$learning$adapt$activated` gives the sweep when BYOM switched to the
+sampling moves, or zero if it waited until the end of adaptation.
 
 Native checkpoints retain the active guides, separate RNGs for guides, mechanisms
 and scheduling, partial windows, guide buffers, shadow candidates, archive
@@ -355,7 +384,7 @@ Resume cache checks are charged separately.
 
 ## Collapsed and conditional sweeps
 
-Each random-effects term starts with an equal allocation. During discarded phases,
+Each Huang–Wand term starts with an equal allocation. Until calibration,
 measure each local sweep's changes in fitted coefficient locations, empirical
 means and covariances across levels, and coefficients for each level. The
 squared changes are averaged across levels separately for each coefficient.

@@ -825,20 +825,23 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
                                     _["tail"] = s.tail, _["stopped"] = s.stop);
     }
     auto learning = [](const byom::PhaseLearning& phase, int iterations, int limit) {
-        NumericMatrix history(phase.history.size(), 6);
-        for (size_t i = 0; i < phase.history.size(); ++i)
-            for (int j = 0; j < 6; ++j) history(i,j) = phase.history[i][j];
-        colnames(history) = CharacterVector::create("iteration", "rhat", "bulk_ess", "folded_ess", "tuning_change", "stable_windows");
         return List::create(_["iterations"] = iterations, _["limit"] = limit, _["check_seconds"] = phase.seconds,
-                            _["stopped_early"] = phase.stopped && iterations < limit, _["history"] = history);
+                            _["stopped_early"] = phase.stopped && iterations < limit);
     };
+    auto table = [](const std::vector<byom::Vec>& rows, CharacterVector names) {
+        NumericMatrix out(rows.size(), names.size());
+        for (size_t i = 0; i < rows.size(); ++i)
+            for (int j = 0; j < out.ncol(); ++j) out(i,j) = rows[i][j];
+        colnames(out) = names;
+        return out;
+    };
+    List warmup = learning(run.warmup_learning, run.warmup_completed, o.warmup);
+    warmup["history"] = table(run.warmup_learning.history, CharacterVector::create(
+        "iteration", "rhat", "bulk_ess", "folded_ess", "tuning_change", "stable_windows"));
     List adaptation = learning(run.adapt_learning, run.adapt_completed, o.adapt);
-    NumericMatrix reviews(run.training.reviews.size(), 7);
-    for (size_t i = 0; i < run.training.reviews.size(); ++i)
-        for (int j = 0; j < reviews.ncol(); ++j) reviews(i,j) = run.training.reviews[i][j];
-    colnames(reviews) = CharacterVector::create("iteration", "rhat", "guide_gain", "population_gain",
-                                                "hmc_gain", "improving", "refitted");
-    adaptation["reviews"] = reviews;
+    adaptation["activated"] = run.training.activated;
+    adaptation["reviews"] = table(run.training.reviews, CharacterVector::create(
+        "iteration", "rhat", "guide_gain", "population_gain", "hmc_gain", "transport_gain", "improving", "refitted"));
     List directional;
     const auto& dir = run.directional;
     if (dir.association >= 0) {
@@ -865,8 +868,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
         _["term_acceptance"] = movement_list(run.term_movement),
         _["mechanism_diagnostics"] = controller_list(model, run),
         _["transport_diagnostics"] = tuning,
-        _["learning"] = List::create(_["warmup"] = learning(run.warmup_learning, run.warmup_completed, o.warmup),
-                                    _["adapt"] = adaptation),
+        _["learning"] = List::create(_["warmup"] = warmup, _["adapt"] = adaptation),
         _["construction"] = List::create(
             _["sweeps"] = run.population_sweeps,
             _["reference_fits"] = double(run.population_reference_fits),

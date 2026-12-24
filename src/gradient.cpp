@@ -146,10 +146,9 @@ GradientTraining train_gradients(Scorer& sc, const MapTraining& bank) {
             needed[f] = true;
     }
     Mat draws(n, m.fixed_dimension + m.effect_dimension);
+    result.snapshots = replay_indices(bank.states.size(), epochs);
     for (int i = 0; i < epochs; i++) {
-        int j = (2 * i + 1) * bank.states.size() / (2 * epochs);
-        result.snapshots.push_back(j);
-        const auto& s = *bank.states[j];
+        const auto& s = *bank.states[result.snapshots[i]];
         draws.middleRows(i * C, C) << s.fixed, s.effects;
     }
     State batch;
