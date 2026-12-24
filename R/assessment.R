@@ -133,9 +133,9 @@ assess <- function(x, ...) UseMethod("assess")
   list(parts = unname(parts), levels = levels)
 }
 
-.assessment_call <- function(x, packed, plans, reference, integration_draws, seed, cores) {
+.assessment_call <- function(x, packed, plans, reference, integration_draws, seed, cores, offset = -1L) {
   cpp_assessment_scores(x$model, lapply(x$likelihoods, `[[`, "pointer"),
-    packed, reference, plans, as.integer(integration_draws), seed, as.integer(cores))
+    packed, reference, plans, as.integer(integration_draws), seed, as.integer(cores), offset)
 }
 
 .assessment_units <- function(data, groups) {
@@ -204,9 +204,9 @@ assess <- function(x, ...) UseMethod("assess")
     dims = c(draws, length(index)), class = c("waic", "loo"))
 }
 
-.assessment_refit_model <- function(x, data, training) {
+.assessment_refit_model <- function(x, data, training, offset) {
   plan <- .assessment_plan(x, data, training, integrate = FALSE)
-  pointer <- cpp_assessment_mask(x$model, lapply(x$likelihoods, `[[`, "pointer"), plan)
+  pointer <- cpp_assessment_mask(x$model, lapply(x$likelihoods, `[[`, "pointer"), plan, offset)
   active <- vapply(plan$parts, function(p) as.integer(p$factor), 0L)
   if (!length(active)) stop("A holdout split must leave training observations")
   graph <- .factor_graph(x$model, active, active)
@@ -224,15 +224,50 @@ assess <- function(x, ...) UseMethod("assess")
   settings
 }
 
-.assessment_refits <- function(x, data, training, settings, seeds) {
-  models <- lapply(training, function(rows) .assessment_refit_model(x, data, rows))
-  fitted <- .sample_refits(models, settings, seeds)
-  lapply(seq_along(fitted), function(i) .byom_fit(fitted[[i]], models[[i]], settings))
+# Bound concurrent refits by available memory. On Linux a job can have a
+# smaller allocation than the host, even with ample free physical memory.
+.refit_memory <- function() {
+  available <- ps::ps_system_memory()$avail
+  root <- "/sys/fs/cgroup"
+  if (file.exists(file.path(root, "cgroup.controllers"))) {
+    group <- grep("^0::/", readLines("/proc/self/cgroup"), value = TRUE)
+    path <- file.path(root, sub("^0::/", "", group))
+    while (length(path) && startsWith(path, root)) {
+      file <- file.path(path, "memory.max")
+      if (file.exists(file)) {
+        limit <- readLines(file, n = 1L)
+        if (limit != "max") {
+          used <- readLines(file.path(path, "memory.current"), n = 1L)
+          available <- min(available, as.numeric(limit) - as.numeric(used))
+        }
+      }
+      path <- dirname(path)
+    }
+  }
+  if (is.finite(available)) available / 2 else 0
 }
 
-.sample_refits <- function(models, settings, seeds, truth = NULL) {
-  cpp_sample_refits(lapply(models, `[[`, "graph"),
-    lapply(models, function(m) lapply(m$likelihoods, `[[`, "pointer")), settings, seeds, truth)
+.sample_refits <- function(settings, seeds, prepare, finish) {
+  build <- function(i, offset, threads) {
+    job <- prepare(i, offset, threads)
+    if (!is.null(job$error)) return(job)
+    job$graph <- job$model$graph
+    job$pointers <- lapply(job$model$likelihoods, `[[`, "pointer")
+    job
+  }
+  memory <- if (settings$cores > 1L && length(seeds) > 1L) .refit_memory() else 0
+  cpp_sample_refits(settings, seeds, memory, build, finish)
+}
+
+.assessment_refits <- function(x, data, training, settings, seeds, score) {
+  prepare <- function(i, offset, threads) {
+    list(model = .assessment_refit_model(x, data, training(i), offset))
+  }
+  finish <- function(i, job, result, offset, cores) {
+    fit <- .byom_fit(result, job$model, settings)
+    score(i, fit, offset, cores)
+  }
+  .sample_refits(settings, seeds, prepare, finish)
 }
 
 .assessment_refit_diagnostics <- function(x) {
@@ -373,27 +408,31 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
       results$loo <- .assessment_loo(ll, dim(x$draws$fixed)[1L], cores, score_index)
       if (reloo) {
         flagged <- loo::pareto_k_ids(results$loo)
-        if (length(flagged)) refit <- .assessment_refit_settings(x, refit, cores)
-        for (i in flagged) {
-          training <- list(setdiff(seq_len(nrow(data)), groups[[i]]))
-          fitted <- .assessment_refits(x, data, training, refit, seed + i)[[1L]]
-          results$refits[[as.character(i)]] <- .assessment_refit_diagnostics(fitted)
-          add_cost(fitted$cost)
-          corrected <- .assessment_call(x, .assessment_draws(fitted), plans[score_index[i]], packed,
-                                        integration_draws, seed + i, cores)
-          add_cost(corrected$cost)
-          value <- .log_mean_exp(corrected$log_likelihood[, 1L])
-          result <- results$loo$pointwise
-          result[i, "elpd_loo"] <- value
-          result[i, "p_loo"] <- .log_mean_exp(ll[, score_index[i]]) - value
-          result[i, "looic"] <- -2 * value
-          result[i, "mcse_elpd_loo"] <- NA_real_
-          results$loo$pointwise <- result
-          results$loo$diagnostics$pareto_k[i] <- 0
-          results$loo$diagnostics$n_eff[i] <- NA_real_
-          integration[[paste0("refit_", i)]] <- corrected[c("integration_mcse", "integration_ess")]
-        }
         if (length(flagged)) {
+          refit <- .assessment_refit_settings(x, refit, cores)
+          train <- function(k) setdiff(seq_len(nrow(data)), groups[[flagged[k]]])
+          corrections <- .assessment_refits(x, data, train, refit, seed + flagged, function(k, fitted, offset, threads) {
+            i <- flagged[k]
+            corrected <- .assessment_call(x, .assessment_draws(fitted), plans[score_index[i]], packed,
+                                          integration_draws, seed + i, threads, offset)
+            list(diagnostics = .assessment_refit_diagnostics(fitted), cost = .add_cost(fitted$cost, corrected$cost),
+                 value = .log_mean_exp(corrected$log_likelihood[, 1L]),
+                 integration = corrected[c("integration_mcse", "integration_ess")])
+          })
+          for (k in seq_along(flagged)) {
+            i <- flagged[k]
+            correction <- corrections[[k]]
+            results$refits[[as.character(i)]] <- correction$diagnostics
+            add_cost(correction$cost)
+            value <- correction$value
+            results$loo$pointwise[i, "elpd_loo"] <- value
+            results$loo$pointwise[i, "p_loo"] <- .log_mean_exp(ll[, score_index[i]]) - value
+            results$loo$pointwise[i, "looic"] <- -2 * value
+            results$loo$pointwise[i, "mcse_elpd_loo"] <- NA_real_
+            results$loo$diagnostics$pareto_k[i] <- 0
+            results$loo$diagnostics$n_eff[i] <- NA_real_
+            integration[[paste0("refit_", i)]] <- correction$integration
+          }
           totals <- .loo_totals(results$loo$pointwise)
           results$loo[names(totals)] <- totals
           results$reloo <- flagged
@@ -425,45 +464,36 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
     }
   } else {
     splits <- .assessment_splits(data, target, method, folds, horizon, initial, seed)
-    groups <- list()
-    scores <- numeric()
-    fold_id <- integer()
-    # Bound live sampler states and draws independently of the number of folds.
-    batches <- split(seq_along(splits), ceiling(seq_along(splits) / min(2L, cores)))
-    for (batch in batches) {
-      fits <- .assessment_refits(x, data, lapply(splits[batch], `[[`, "train"), refit, seed + batch)
-      for (position in seq_along(batch)) {
-        k <- batch[position]
-        fold <- splits[[k]]
-        fitted <- fits[[position]]
-        results$refits[[as.character(k)]] <- .assessment_refit_diagnostics(fitted)
-        add_cost(fitted$cost)
-        test <- if (score == "observation") as.list(fold$test) else
-          unname(split(fold$test, target$key[fold$test], drop = TRUE))
-        plan_rows <- test
-        if (method == "lfo" && score == "observation") {
-          sequences <- split(fold$test, target$key[fold$test], drop = TRUE)
-          for (sequence in sequences) for (j in seq_along(sequence))
-            plan_rows[[match(sequence[j], fold$test)]] <- sequence[seq_len(j)]
-        }
-        seen <- lapply(x$model$random, function(t) unique(t$membership[data$.factor[fold$train]]))
-        plans <- lapply(plan_rows, function(i) .assessment_plan(x, data, i, seen))
-        evaluated <- .assessment_call(x, .assessment_draws(fitted), plans, packed,
-                                      integration_draws, seed + k, cores)
-        add_cost(evaluated$cost)
-        values <- apply(evaluated$log_likelihood, 2L, .log_mean_exp)
-        if (method == "lfo" && score == "observation") for (sequence in sequences) {
-          indices <- match(sequence, fold$test)
-          values[indices] <- diff(c(0, values[indices]))
-        }
-        scores <- c(scores, values)
-        integration[[k]] <- evaluated[c("integration_mcse", "integration_ess")]
-        groups <- c(groups, test)
-        fold_id <- c(fold_id, rep(k, length(test)))
-        fits[position] <- list(NULL)
-        rm(fitted, evaluated)
+    train <- function(k) splits[[k]]$train
+    scored <- .assessment_refits(x, data, train, refit, seed + seq_along(splits), function(k, fitted, offset, threads) {
+      fold <- splits[[k]]
+      test <- if (score == "observation") as.list(fold$test) else
+        unname(split(fold$test, target$key[fold$test], drop = TRUE))
+      plan_rows <- test
+      if (method == "lfo" && score == "observation") {
+        sequences <- split(fold$test, target$key[fold$test], drop = TRUE)
+        for (sequence in sequences) for (j in seq_along(sequence))
+          plan_rows[[match(sequence[j], fold$test)]] <- sequence[seq_len(j)]
       }
-    }
+      seen <- lapply(x$model$random, function(t) unique(t$membership[data$.factor[fold$train]]))
+      plans <- lapply(plan_rows, function(i) .assessment_plan(x, data, i, seen))
+      evaluated <- .assessment_call(x, .assessment_draws(fitted), plans, packed,
+                                    integration_draws, seed + k, threads, offset)
+      values <- apply(evaluated$log_likelihood, 2L, .log_mean_exp)
+      if (method == "lfo" && score == "observation") for (sequence in sequences) {
+        indices <- match(sequence, fold$test)
+        values[indices] <- diff(c(0, values[indices]))
+      }
+      list(groups = test, scores = values, diagnostics = .assessment_refit_diagnostics(fitted),
+           cost = .add_cost(fitted$cost, evaluated$cost),
+           integration = evaluated[c("integration_mcse", "integration_ess")])
+    })
+    for (fold in scored) add_cost(fold$cost)
+    groups <- do.call(c, lapply(scored, `[[`, "groups"))
+    scores <- unlist(lapply(scored, `[[`, "scores"), use.names = FALSE)
+    fold_id <- rep.int(seq_along(scored), vapply(scored, function(f) length(f$groups), 0L))
+    results$refits <- stats::setNames(lapply(scored, `[[`, "diagnostics"), seq_along(scored))
+    integration <- lapply(scored, `[[`, "integration")
     pointwise[[method]] <- scores
     estimates[[method]] <- c(elpd = sum(scores), ic = -2 * sum(scores), p = NA_real_)
     results$folds <- splits

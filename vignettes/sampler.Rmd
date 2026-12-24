@@ -649,7 +649,8 @@ monitored $\widehat R<1.1$. Optional `ess` sets the minimum bulk ESS
 pooled over chains for **each** quantity. BYOM monitors fixed coefficients,
 deviations and distinct covariance entries, or free coordinates for
 custom covariances. It checks at the minimum with at least six draws,
-then after each 25% extension and at `max_iterations`. Check
+then after each 25% extension and at `max_iterations`. The default
+limit is `20 * iterations` per chain. Check
 `fit$stopping$reason` to see whether all targets passed together.
 Passing these checks describes agreement in the regions visited.
 

@@ -63,8 +63,8 @@ value must be strictly below this limit. Use \code{NULL} to skip this check.}
 quantity, pooled across chains. For example, \code{ess = 400} requests
 at least 400 effective draws per quantity in total.}
 \item{max_iterations}{Maximum retained draws per chain, at least
-\code{iterations}. The default allows sampling to continue until the
-requested targets are met.}
+\code{iterations}. The default (\code{NULL}) sets the limit to
+\code{20 * iterations}. Sampling stops earlier when all targets are met.}
 \item{x}{A fitted model or a numeric array with chain and iteration as
 the first two dimensions and one or more dimensions for the quantities
 of interest.}

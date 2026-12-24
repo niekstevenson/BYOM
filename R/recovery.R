@@ -218,7 +218,6 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
     stop("Supply named sampling options for independent refits")
   settings$iterations <- .replicate_count(iterations, "iterations")
   if (iterations < 6L) stop("Diagnostics need at least six draws per chain")
-  if (!"max_iterations" %in% names(settings)) settings$max_iterations <- settings$iterations
   settings$cores <- .replicate_count(cores, "cores")
   settings$study <- TRUE
   extract <- .study_quantities(selection, scale, formula, parameters)
@@ -249,83 +248,78 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
     iterations = NA_integer_, stopping = NA_character_, max_rhat = NA_real_,
     min_bulk_ess = NA_real_, seconds = NA_real_, error = NA_character_)
   for (field in .cost_fields) runs[[field]] <- 0
-  estimates <- vector("list", n)
+  summaries <- vector("list", n)
   pending <- seq_len(n)
   if (!is.null(samples_folder)) {
     files <- .study_files(samples_folder, n, model, truth, sbc, seed, settings,
                           selection, scale, formula, parameters, level, save_fits)
     done <- file.exists(files$summary)
     if (save_fits) done <- done & file.exists(files$fit)
-    if (any(done)) {
-      saved <- lapply(files$summary[done], readRDS)
-      runs[done, ] <- do.call(rbind, lapply(saved, `[[`, "run"))
-      estimates[done] <- lapply(saved, `[[`, "estimates")
-      pending <- which(!done)
-      rm(saved)
+    summaries[done] <- lapply(files$summary[done], readRDS)
+    pending <- which(!done)
+  }
+  progress <- if (is.null(settings$progress)) interactive() else settings$progress
+  if (progress) {
+    completed <- n - length(pending)
+    bar <- utils::txtProgressBar(max = n, initial = completed, style = 3)
+    on.exit(close(bar))
+  }
+  advance <- function() {
+    if (progress) {
+      completed <<- completed + 1L
+      utils::setTxtProgressBar(bar, completed)
     }
+  }
+  prepare <- function(k, offset, threads) {
+    i <- pending[k]
+    draw <- .generating_draw(model, truth, indices[i], seeds[i, 1L])
+    refit <- tryCatch({
+      data <- predict(draw, simulator = simulator, seed = seeds[i, 2L], cores = threads)
+      rebuild(draw, data)
+    }, error = identity)
+    if (inherits(refit, "error")) {
+      advance()
+      run <- runs[i, ]
+      run$error <- conditionMessage(refit)
+      return(list(error = run$error, run = run))
+    }
+    draw$reports <- refit$reports
+    y <- extract(draw)
+    job <- list(model = refit, target = stats::setNames(as.vector(y), colnames(y)))
+    if (sbc) job$truth <- c(draw$draws$fixed, draw$draws$effects)
+    if (!is.null(samples_folder) && save_fits) job$saved <- list(truth = draw$draws, data = data)
+    job
+  }
+  finish <- function(k, job, result, offset, threads) {
+    i <- pending[k]
+    run <- runs[i, ]
+    run[.cost_fields] <- result$cost[.cost_fields]
+    run$seconds <- result$wall_seconds
+    estimates <- NULL
+    if (is.null(result$error)) {
+      run[c("stopping", "iterations", "max_rhat", "min_bulk_ess")] <- result$stopping
+      if (sbc) set.seed(seeds[i, 4L])
+      fit <- .byom_fit(result, job$model, settings)
+      stats <- tryCatch(.recovery_stats(fit, job$target, extract, level, sbc), error = identity)
+      if (inherits(stats, "error")) run$error <- conditionMessage(stats)
+      else estimates <- data.frame(simulation = i, stats)
+    } else run$error <- result$error
+    summary <- list(run = run, estimates = estimates)
+    if (!is.null(samples_folder) && is.na(run$error)) {
+      if (save_fits) .write_study(c(job$saved, list(fit = result)), files$fit[i])
+      .write_study(summary, files$summary[i])
+    }
+    advance()
+    summary
   }
   if (length(pending)) {
     rebuild <- .replication_design(model, scale != "coefficient")
     simulator <- .simulators(model$simulator, names(model$likelihoods), refit = TRUE)
     if (length(simulator) != length(model$likelihoods)) stop("Supply one simulator per likelihood")
+    summaries[pending] <- .sample_refits(settings, seeds[pending, 3L], prepare, finish)
   }
-  progress <- if (is.null(settings$progress)) interactive() else settings$progress
-  if (progress) {
-    bar <- utils::txtProgressBar(max = n, style = 3)
-    on.exit(close(bar))
-  }
-  width <- min(cores, 2L)
-  completed <- n - length(pending)
-  for (batch in split(pending, ceiling(seq_along(pending) / width))) {
-    if (progress) utils::setTxtProgressBar(bar, completed)
-    completed <- completed + length(batch)
-    draws <- lapply(batch, function(i) .generating_draw(model, truth, indices[i], seeds[i, 1L]))
-    models <- lapply(seq_along(batch), function(j) tryCatch({
-      data <- predict(draws[[j]], simulator = simulator, seed = seeds[batch[j], 2L], cores = cores)
-      refit <- rebuild(draws[[j]], data)
-      if (!is.null(samples_folder) && save_fits) refit$simulated <- data
-      refit
-    }, error = identity))
-    ok <- !vapply(models, inherits, TRUE, "error")
-    if (any(!ok)) runs$error[batch[!ok]] <- vapply(models[!ok], conditionMessage, "")
-    if (!any(ok)) next
-    successful <- which(ok)
-    targets <- lapply(successful, function(j) {
-      p <- draws[[j]]
-      p$reports <- models[[j]]$reports
-      y <- extract(p)
-      stats::setNames(as.vector(y), colnames(y))
-    })
-    packed <- if (sbc) do.call(rbind, lapply(draws[ok], function(p) c(p$draws$fixed, p$draws$effects)))
-    fits <- .sample_refits(models[ok], settings, seeds[batch[ok], 3L], packed)
-    for (k in seq_along(fits)) {
-      j <- successful[k]
-      i <- batch[j]
-      fit <- .byom_fit(fits[[k]], models[[j]], settings)
-      runs[i, .cost_fields] <- fit$cost[.cost_fields]
-      runs$seconds[i] <- fit$wall_seconds
-      if (!is.null(fit$error)) {
-        runs$error[i] <- fit$error
-        next
-      }
-      runs[i, c("stopping", "iterations", "max_rhat", "min_bulk_ess")] <- fit$stopping
-      if (sbc) set.seed(seeds[i, 4L])
-      stats <- tryCatch(.recovery_stats(fit, targets[[k]], extract, level, sbc), error = identity)
-      if (inherits(stats, "error")) {
-        runs$error[i] <- conditionMessage(stats)
-        next
-      }
-      estimates[[i]] <- data.frame(simulation = i, stats)
-      if (!is.null(samples_folder)) {
-        if (save_fits)
-          .write_study(list(truth = draws[[j]]$draws, data = models[[j]]$simulated,
-                            fit = fits[[k]]), files$fit[i])
-        .write_study(list(run = runs[i, ], estimates = estimates[[i]]), files$summary[i])
-      }
-    }
-    rm(fits, fit)
-  }
-  if (progress) utils::setTxtProgressBar(bar, n)
+  runs <- do.call(rbind, lapply(summaries, `[[`, "run"))
+  estimates <- lapply(summaries, `[[`, "estimates")
   failed <- !is.na(runs$error)
   if (all(failed)) stop("All replications failed. First error: ", runs$error[1L])
   if (any(failed)) warning(sum(failed), " of ", n, " replications failed. See $runs$error.", call. = FALSE)

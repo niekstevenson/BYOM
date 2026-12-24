@@ -14,7 +14,11 @@ struct SamplerOptions {
     bool store_predictors = false, resume = false, joint_hmc = true, gradients = true;
     std::string checkpoint;
     std::optional<double> rhat = 1.1, ess;
-    int max_iterations = std::numeric_limits<int>::max();
+    std::optional<int> max_iterations;
+    int draw_limit() const {
+        return rhat || ess ? max_iterations.value_or(
+            std::min<int64_t>(20LL * iterations, std::numeric_limits<int>::max())) : iterations;
+    }
     enum class LogLikelihood { Factors, Total, None };
     LogLikelihood log_likelihood = LogLikelihood::Factors;
 };
@@ -138,6 +142,7 @@ struct PhaseLearning {
     template<class A> void serialize(A& a) { a(stopped, stable_windows, seconds, tuning, history); }
 };
 struct MapTraining {
+    static constexpr int window = 512, capacity = 4096;
     int stride = 1;
     TransportHistory recent, states;
     std::deque<Mat> logs;

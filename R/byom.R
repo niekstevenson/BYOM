@@ -267,7 +267,7 @@ native_likelihood <- function(pointer, observations = NULL, rebuild = NULL) {
 sample_mcmc <- function(model, iterations, chains, warmup, seed, adapt, store_predictors,
                         checkpoint = NULL, checkpoint_every, resume, progress = interactive(),
                         cores, transport_acceptance, coordinate_acceptance, collapsed_batch,
-                        rhat, ess, max_iterations = NULL, joint_hmc, gradients) {
+                        rhat, ess, max_iterations, joint_hmc, gradients) {
   if (!inherits(model, "byom_model")) stop("model must be a BYOM model")
   settings <- list(iterations = iterations, chains = chains, warmup = warmup, adapt = adapt,
     transport_acceptance = transport_acceptance, coordinate_acceptance = coordinate_acceptance,

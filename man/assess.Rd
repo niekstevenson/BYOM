@@ -55,7 +55,9 @@ Use \code{"observation"} to score observations separately within a
 held-out unit in K-fold or leave-future-out cross-validation.}
 \item{integration_draws}{Number of draws used to average over random effects
 for new levels. Increase this if the numerical error in the scores is large.}
-\item{cores}{Maximum number of threads shared by scoring and refitting.}
+\item{cores}{Total thread budget for scoring and refitting. BYOM runs
+independent refits in parallel as memory allows and divides spare
+threads among them.}
 \item{seed}{Random seed for integration, fold assignments, evidence
 estimation or prediction.}
 \item{refit}{Named list of \code{\link{sample_mcmc}} settings for the

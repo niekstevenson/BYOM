@@ -869,7 +869,7 @@ void validate_options(const Model& m, const SamplerOptions& o) {
     if (o.chains < 1 || o.iterations < 1 || o.warmup < 0 || o.adapt < 0 ||
         o.checkpoint_every < 1)
         throw std::invalid_argument("invalid sampler counts");
-    if (o.max_iterations < o.iterations)
+    if (o.max_iterations && *o.max_iterations < o.iterations)
         throw std::invalid_argument("max_iterations must be at least iterations");
     if (o.rhat && (!std::isfinite(*o.rhat) || *o.rhat <= 1 || o.chains < 2))
         throw std::invalid_argument("rhat requires a finite target above 1 and at least two chains");
@@ -902,7 +902,7 @@ struct Sampler {
     const Progress& progress;
     const bool learn_length = m.fixed_dimension || m.effect_dimension;
     const bool monitor = (o.rhat || o.ess) && learn_length;
-    const int limit = monitor ? o.max_iterations : o.iterations;
+    const int limit = monitor ? o.draw_limit() : o.iterations;
     const bool native_chains = o.cores > 1 && o.chains > 1 && scorer.plan->native;
 
     SamplerRun run;

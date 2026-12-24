@@ -15,7 +15,7 @@ Description: Fit Bayesian mixed models with a user-supplied likelihood.
     requires only their values.
 License: GPL-3
 Encoding: UTF-8
-Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo,
+Imports: Rcpp, RcppParallel, stats, utils, graphics, grDevices, logspline, loo, ps,
     nleqslv, qrng, rlang
 Suggests: knitr, jsonlite, rmarkdown
 VignetteBuilder: knitr

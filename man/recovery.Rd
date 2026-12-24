@@ -49,9 +49,9 @@ prior. Supply a vector of fixed coefficients, a list of generating values
 \item{simulations}{Number of datasets to simulate and fit. Recovery
 defaults to one, or to all supplied prior draws. Specify the number
 when using a posterior fit or calling \code{sbc()}.}
-\item{iterations}{Retained draws per chain in each fit. By default this is
-also the limit. Set \code{max_iterations} higher to allow extensions
-until the sampling targets are met, or to \code{NULL} for no limit.}
+\item{iterations}{Minimum retained draws per chain in each fit. Sampling
+continues until all targets are met or the chain reaches \code{max_iterations}.
+The default (\code{NULL}) sets the limit to \code{20 * iterations}.}
 \item{selection, scale, formula}{Quantities to check, as in
 \code{\link{draws}}. Defaults to fixed coefficients, or fixed linear
 predictors with a formula. Use several selections, such as
@@ -61,8 +61,9 @@ predictors with a formula. Use several selections, such as
 the result.}
 \item{level}{Probability for equal-tailed posterior intervals and the
 confidence level for the calibration plot.}
-\item{cores}{Total thread budget. BYOM fits up to two datasets at a time
-and shares the available threads across them.}
+\item{cores}{Total thread budget. BYOM fits independent datasets in parallel
+and divides spare threads among the fits. The number of concurrent fits
+depends on available memory and the estimated size of each fit.}
 \item{seed}{Seed for generating values, simulating observations, fitting
 and computing ranks.}
 \item{samples_folder}{Directory for one study. Use the same path to resume
@@ -154,8 +155,9 @@ interval coverage. SBC adds the mean rank percentile and the largest
 absolute gap between the empirical and uniform cumulative distributions
 (\code{max_ecdf_error}). Fits reaching the
 draw limit remain in the summaries. Failed replications are listed in
-\code{runs} and excluded from summaries. Individual fits are released
-after summarizing each batch.
+\code{runs} and excluded from summaries. BYOM releases each fit
+after summarizing it. Results follow simulation order, regardless of
+which fits finish first.
 
 \code{read_replication()} returns \code{run} and \code{estimates} for
 one replication. With \code{save_fits = TRUE} it also returns \code{truth}

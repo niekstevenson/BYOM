@@ -2,7 +2,6 @@
 #include <byom/api.hpp>
 #include <byom/kernels.hpp>
 #include <byom/parallel.hpp>
-#include <tbb/global_control.h>
 #include <atomic>
 #include <memory>
 #include <map>
@@ -56,18 +55,19 @@ struct Scoring : FactorDesigns {
     std::vector<Likelihood> providers;
     std::vector<Cost> costs;
     std::vector<Scratch> scratch;
-    Scoring(const Model& m, std::vector<Likelihood> p, int cores)
-        : FactorDesigns(m), providers(std::move(p)), costs(cores), scratch(cores) {
-        for (auto& provider : providers) if (provider.prepare) provider.prepare(cores);
+    int offset;
+    Scoring(const Model& m, std::vector<Likelihood> p, int cores, int first)
+        : FactorDesigns(m), providers(std::move(p)), costs(cores), scratch(cores), offset(std::max(0, first)) {
+        if (first < 0) for (auto& provider : providers) if (provider.prepare) provider.prepare(cores);
     }
     Mat evaluate_input(int f, const Mat& input, bool full, int worker) {
         const auto& factor = model.factors[f];
         const auto& provider = providers[factor.evaluator];
         LikelihoodCall call(costs[worker], input.rows(), factor.observations);
         Mat values;
-        if (full) values = provider.evaluate_worker ? provider.evaluate_worker(factor.data_index,input,worker)
+        if (full) values = provider.evaluate_worker ? provider.evaluate_worker(factor.data_index,input,offset + worker)
                                                    : provider.evaluate(factor.data_index,input);
-        else values = provider.pointwise(factor.data_index,input,worker);
+        else values = provider.pointwise(factor.data_index,input,offset + worker);
         return values;
     }
     Mat evaluate(int f, const Eigen::Ref<const Mat>& packed, bool full, int worker) {
@@ -297,7 +297,7 @@ void integration(const std::vector<Unit>& units,const std::vector<int>& group,co
 // [[Rcpp::export]]
 Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
     Rcpp::NumericMatrix draws, Rcpp::NumericMatrix reference, Rcpp::List plans,
-    int integration_draws, double seed, int cores) {
+    int integration_draws, double seed, int cores, int offset = -1) {
     using namespace byom;
     if(cores<1 || integration_draws<2) Rcpp::stop("cores must be positive and integration_draws at least two");
     auto model=byom_r::model_value(graph, byom_r::ModelUse::Evaluation);
@@ -311,8 +311,7 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
         if(!p.full && !provider.pointwise) Rcpp::stop("This likelihood needs a native pointwise callback for observation holdouts");
         if(!provider.evaluate_worker) cores=1;
     }
-    tbb::global_control pool(tbb::global_control::max_allowed_parallelism,cores);
-    Scoring scorer(model,std::move(providers),cores);
+    Scoring scorer(model,std::move(providers),cores,offset);
     Eigen::Map<const Mat> packed(draws.begin(), draws.nrow(), width);
     Eigen::Map<const Mat> proposal(reference.begin(), reference.nrow(), width);
     std::vector<int> required(model.factor_count(),0);
@@ -380,7 +379,7 @@ Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers,
 }
 
 // [[Rcpp::export]]
-SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan) {
+SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan, int offset) {
     using namespace byom;
     auto model=byom_r::model_value(graph, byom_r::ModelUse::Evaluation);
     auto providers=std::make_shared<std::vector<Likelihood>>(byom_r::likelihood_values(model,pointers));
@@ -391,13 +390,13 @@ SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan)
             Rcpp::stop("Partial holdouts require a native pointwise callback");
         (*parts)[p.factor]=std::move(p);
     }
-    auto score=[providers,parts,factors=std::move(model.factors)](int f,const Mat& rows,int worker)->Vec {
+    auto score=[providers,parts,offset,factors=std::move(model.factors)](int f,const Mat& rows,int worker)->Vec {
         const auto& factor=factors[f];
         const auto& provider=(*providers)[factor.evaluator];
         const auto& p=(*parts)[f];
-        if(p.full) return worker>=0 && provider.evaluate_worker ? provider.evaluate_worker(factor.data_index,rows,worker)
+        if(p.full) return worker>=0 && provider.evaluate_worker ? provider.evaluate_worker(factor.data_index,rows,offset+worker)
                                                               : provider.evaluate(factor.data_index,rows);
-        Mat values=provider.pointwise(factor.data_index,rows,std::max(0,worker));
+        Mat values=provider.pointwise(factor.data_index,rows,offset+std::max(0,worker));
         Vec out=Vec::Zero(rows.rows());
         for(int j=0;j<int(p.columns.size());++j) out.noalias()+=p.weights[j]*values.col(p.columns[j]);
         return out;

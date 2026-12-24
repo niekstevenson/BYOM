@@ -1,7 +1,6 @@
 #include "r_api.h"
 #include <byom/api.hpp>
 #include <byom/parallel.hpp>
-#include <tbb/global_control.h>
 
 using namespace Rcpp;
 using namespace byom_r;
@@ -160,7 +159,6 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
     constexpr int batch = 64;
     const int groups = runs.size(), tasks = groups * (1 + (n - 1) / batch);
     cores = std::min(cores, tasks);
-    tbb::global_control pool(tbb::global_control::max_allowed_parallelism, cores);
     std::atomic<int> next{0};
     parallel_for(cores, cores, [&](int) {
         FactorDesigns::Scratch scratch;

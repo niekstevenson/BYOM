@@ -73,15 +73,16 @@ stopifnot(abs(assessment$estimates["dic", "ic"] - sum(mean_deviance + p)) < 1e-1
   isTRUE(all.equal(assessment$results$waic, suppressWarnings(loo::waic(cached)), tolerance = 1e-10)),
   identical(assessment$results$loo, expected), assessment$cost$factor_rows == 6)
 
-# Concurrent refits have the same seeds, draws and likelihood costs as successive
-# refits at the same core count. Scoring then releases each fit in turn.
+# Compare concurrent and successive refits at one thread per fit.
 data <- BYOM:::.assessment_observations(fit)
 training <- list(1:4, 3:6)
 seeds <- c(113, 114)
 settings <- BYOM:::.assessment_refit_settings(fit, list(), 2L)
-parallel <- BYOM:::.assessment_refits(fit, data, training, settings, seeds)
+collect <- function(i, fitted, offset, threads) fitted
+parallel <- BYOM:::.assessment_refits(fit, data, function(i) training[[i]], settings, seeds, collect)
+settings$cores <- 1L
 for (i in seq_along(training)) {
-  sequential <- BYOM:::.assessment_refits(fit, data, training[i], settings, seeds[i])[[1L]]
+  sequential <- BYOM:::.assessment_refits(fit, data, function(j) training[[i]], settings, seeds[i], collect)[[1L]]
   stopifnot(identical(parallel[[i]]$draws, sequential$draws),
     identical(parallel[[i]]$cost$factor_rows, sequential$cost$factor_rows),
     identical(parallel[[i]]$cost$physical_callbacks, sequential$cost$physical_callbacks))

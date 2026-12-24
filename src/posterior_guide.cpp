@@ -5,8 +5,8 @@
 namespace byom {
 void MapTraining::record(const State& state, int adapt_sweep) {
     recent.push_back(std::make_shared<TransportState>(state));
-    if (recent.size() > 512) recent.pop_front();
-    if (adapt_sweep) append(state, adapt_sweep, 4096, recent.back());
+    if (recent.size() > window) recent.pop_front();
+    if (adapt_sweep) append(state, adapt_sweep, capacity, recent.back());
 }
 
 void MapTraining::append(const State& state, int sweep, int capacity, Snapshot snapshot) {

@@ -12,8 +12,8 @@ Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
 // cpp_assessment_scores
-Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers, Rcpp::NumericMatrix draws, Rcpp::NumericMatrix reference, Rcpp::List plans, int integration_draws, double seed, int cores);
-RcppExport SEXP _BYOM_cpp_assessment_scores(SEXP graphSEXP, SEXP pointersSEXP, SEXP drawsSEXP, SEXP referenceSEXP, SEXP plansSEXP, SEXP integration_drawsSEXP, SEXP seedSEXP, SEXP coresSEXP) {
+Rcpp::List cpp_assessment_scores(Rcpp::List graph, Rcpp::List pointers, Rcpp::NumericMatrix draws, Rcpp::NumericMatrix reference, Rcpp::List plans, int integration_draws, double seed, int cores, int offset);
+RcppExport SEXP _BYOM_cpp_assessment_scores(SEXP graphSEXP, SEXP pointersSEXP, SEXP drawsSEXP, SEXP referenceSEXP, SEXP plansSEXP, SEXP integration_drawsSEXP, SEXP seedSEXP, SEXP coresSEXP, SEXP offsetSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -25,20 +25,22 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type integration_draws(integration_drawsSEXP);
     Rcpp::traits::input_parameter< double >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< int >::type cores(coresSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_assessment_scores(graph, pointers, draws, reference, plans, integration_draws, seed, cores));
+    Rcpp::traits::input_parameter< int >::type offset(offsetSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_assessment_scores(graph, pointers, draws, reference, plans, integration_draws, seed, cores, offset));
     return rcpp_result_gen;
 END_RCPP
 }
 // cpp_assessment_mask
-SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan);
-RcppExport SEXP _BYOM_cpp_assessment_mask(SEXP graphSEXP, SEXP pointersSEXP, SEXP planSEXP) {
+SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan, int offset);
+RcppExport SEXP _BYOM_cpp_assessment_mask(SEXP graphSEXP, SEXP pointersSEXP, SEXP planSEXP, SEXP offsetSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type pointers(pointersSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type plan(planSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_assessment_mask(graph, pointers, plan));
+    Rcpp::traits::input_parameter< int >::type offset(offsetSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_assessment_mask(graph, pointers, plan, offset));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -132,17 +134,16 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_sample_refits
-Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods, Rcpp::List options, Rcpp::NumericVector seeds, Rcpp::Nullable<Rcpp::NumericMatrix> truth);
-RcppExport SEXP _BYOM_cpp_sample_refits(SEXP graphsSEXP, SEXP likelihoodsSEXP, SEXP optionsSEXP, SEXP seedsSEXP, SEXP truthSEXP) {
+Rcpp::List cpp_sample_refits(Rcpp::List options, Rcpp::NumericVector seeds, double memory, Rcpp::Function prepare, Rcpp::Function finish);
+RcppExport SEXP _BYOM_cpp_sample_refits(SEXP optionsSEXP, SEXP seedsSEXP, SEXP memorySEXP, SEXP prepareSEXP, SEXP finishSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::List >::type graphs(graphsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::List >::type likelihoods(likelihoodsSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type options(optionsSEXP);
     Rcpp::traits::input_parameter< Rcpp::NumericVector >::type seeds(seedsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::Nullable<Rcpp::NumericMatrix> >::type truth(truthSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_sample_refits(graphs, likelihoods, options, seeds, truth));
+    Rcpp::traits::input_parameter< double >::type memory(memorySEXP);
+    Rcpp::traits::input_parameter< Rcpp::Function >::type prepare(prepareSEXP);
+    Rcpp::traits::input_parameter< Rcpp::Function >::type finish(finishSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_sample_refits(options, seeds, memory, prepare, finish));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -365,8 +366,8 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_BYOM_cpp_assessment_scores", (DL_FUNC) &_BYOM_cpp_assessment_scores, 8},
-    {"_BYOM_cpp_assessment_mask", (DL_FUNC) &_BYOM_cpp_assessment_mask, 3},
+    {"_BYOM_cpp_assessment_scores", (DL_FUNC) &_BYOM_cpp_assessment_scores, 9},
+    {"_BYOM_cpp_assessment_mask", (DL_FUNC) &_BYOM_cpp_assessment_mask, 4},
     {"_BYOM_cpp_loo", (DL_FUNC) &_BYOM_cpp_loo, 3},
     {"_BYOM_cpp_assessment_moments", (DL_FUNC) &_BYOM_cpp_assessment_moments, 4},
     {"_BYOM_cpp_compile_formula", (DL_FUNC) &_BYOM_cpp_compile_formula, 5},

@@ -5,7 +5,10 @@
 #include <byom/parallel.hpp>
 #include <tbb/global_control.h>
 #include <tbb/task_arena.h>
-#include <thread>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <mutex>
 #include "exploration.h"
 #include "r_api.h"
 #include <set>
@@ -734,9 +737,9 @@ byom::SamplerOptions sampler_options(const Rcpp::List& options) {
     };
     target("rhat", o.rhat);
     target("ess", o.ess);
-    if (options.containsElementNamed("max_iterations") && !Rf_isNull(options["max_iterations"]))
-        o.max_iterations = integer_option("max_iterations", o.max_iterations);
     o.iterations = integer_option("iterations", o.iterations);
+    if (options.containsElementNamed("max_iterations") && !Rf_isNull(options["max_iterations"]))
+        o.max_iterations = integer_option("max_iterations", o.iterations);
     o.chains = integer_option("chains", o.chains);
     o.cores = integer_option("cores", o.cores);
     o.warmup = integer_option("warmup", o.warmup);
@@ -948,7 +951,7 @@ Rcpp::List cpp_sampler_defaults() {
         _["transport_acceptance"] = o.transport_acceptance, _["coordinate_acceptance"] = o.coordinate_acceptance,
         _["collapsed_batch"] = o.collapsed_batch, _["joint_hmc"] = o.joint_hmc, _["gradients"] = o.gradients,
         _["rhat"] = o.rhat ? wrap(*o.rhat) : R_NilValue,
-        _["ess"] = o.ess ? wrap(*o.ess) : R_NilValue);
+        _["ess"] = o.ess ? wrap(*o.ess) : R_NilValue, _["max_iterations"] = R_NilValue);
 }
 
 // [[Rcpp::export]]
@@ -968,90 +971,180 @@ Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List optio
     return sampler_result(model, o, run);
 }
 
-// [[Rcpp::export]]
-Rcpp::List cpp_sample_refits(Rcpp::List graphs, Rcpp::List likelihoods,
-                            Rcpp::List options, Rcpp::NumericVector seeds,
-                            Rcpp::Nullable<Rcpp::NumericMatrix> truth = R_NilValue) {
-    const int count = graphs.size();
-    auto o = sampler_options(options);
-    if (o.cores < 1 || o.chains < 1 || likelihoods.size() != count || seeds.size() != count)
-        stop("invalid refit counts");
-    std::vector<uint64_t> seed_values;
-    for (double seed : seeds) seed_values.push_back(checked_seed(seed));
-    std::vector<byom::Model> models;
-    std::vector<std::vector<byom::Likelihood>> providers;
-    models.reserve(count);
-    providers.reserve(count);
-    bool native = true;
-    for (int i = 0; i < count; ++i) {
-        models.push_back(model_value(graphs[i]));
-        providers.push_back(likelihood_values(models.back(), likelihoods[i]));
-        for (const auto& p : providers.back()) native = native && bool(p.evaluate_worker);
-    }
-    const bool concurrent = native && count > 1 && o.cores > 1;
-    tbb::global_control limit(tbb::global_control::max_allowed_parallelism, o.cores);
-    if (concurrent) {
-        for (auto& group : providers) for (auto& p : group) {
-            if (p.prepare) p.prepare(o.cores);
-            p.prepare = {};
-            p.propose = {};
+namespace {
+// Keep R objects and prepared likelihoods on the calling thread. Only the
+// numerical fit runs in the background, in its own part of the thread budget.
+struct Refit {
+    using Storage = byom::SamplerOptions::LogLikelihood;
+    List input;
+    byom::Model model;
+    byom::SamplerOptions options;
+    std::vector<byom::Likelihood> providers;
+    bool native;
+    byom::Vec truth;
+    byom::SamplerRun run;
+    std::string error;
+    double score = 0;
+    int index;
+
+    Refit(List data, int i, const byom::SamplerOptions& settings)
+        : input(data), model(model_value(List(input["graph"]))), options(settings),
+          providers(likelihood_values(model, input["pointers"])), index(i) {
+        native = std::all_of(providers.begin(), providers.end(),
+            [](const auto& p) { return bool(p.evaluate_worker); });
+        options.log_likelihood = Storage::None;
+        if (input.containsElementNamed("truth")) {
+            truth = byom_r::vector(input["truth"]);
+            if (truth.size() != model.fixed_dimension + model.effect_dimension)
+                stop("Generating coefficients do not match the model");
+            options.log_likelihood = Storage::Total;
         }
     }
-    std::vector<byom::SamplerRun> runs(count);
-    const bool study = option<bool>(options, "study", false);
-    const bool sbc = truth.isNotNull();
-    using Storage = byom::SamplerOptions::LogLikelihood;
-    o.log_likelihood = sbc ? Storage::Total : Storage::None;
-    byom::Mat generating;
-    if (sbc) {
-        generating = matrix(truth.get());
-        for (const auto& model : models)
-            if (generating.rows() != count || generating.cols() != model.fixed_dimension + model.effect_dimension)
-                stop("Generating coefficients do not match the model");
+
+    // Training history is released before sampling. Reserve space for the
+    // larger phase, plus the observation data and mapped parameters.
+    int concurrency(double bytes, int count) const {
+        if (!native) return 1;
+        const double columns = model.fixed_dimension + model.effect_dimension + model.covariance_dimension;
+        const double factors = model.factor_count(), inputs = model.response_count();
+        const double draws = options.draw_limit() *
+            (options.chains * (columns + 1) + 4 * sizeof(byom::Mat) / sizeof(double));
+        const int training = std::min(options.adapt, byom::MapTraining::capacity) + byom::MapTraining::window;
+        const double history = options.chains * (columns + factors) * training;
+        const double guides = factors * 3 * byom::GuideController::capacity * (2 * inputs + 2);
+        double observations = 0;
+        for (const auto& f : model.factors) observations += f.observations;
+        const double size = sizeof(double) * (std::max(draws, history + guides) + observations * (1 + inputs));
+        return int(std::clamp(bytes / size, 1., double(std::min(count, options.cores))));
     }
-    std::vector<double> scores(count);
-    std::vector<std::string> errors(count);
-    // R calls, including interrupt handling, stay on the calling thread.
-    const auto caller = std::this_thread::get_id();
-    auto refit = [&](int i) {
-        auto settings = o;
-        settings.seed = seed_values[i];
-        byom::Scorer scorer(models[i], std::move(providers[i]), o.cores, native ? 0 : -1);
+
+    void fit(bool study, const byom::Progress& progress) {
+        byom::Scorer scorer(model, std::move(providers), options.cores, native ? 0 : -1);
         try {
-            runs[i] = byom::sample_in_pool(models[i], scorer, settings, [&](byom::Stage, int) {
-                if (std::this_thread::get_id() == caller) Rcpp::checkUserInterrupt();
+            tbb::task_arena pool(options.cores);
+            pool.execute([&] {
+                run = byom::sample_in_pool(model, scorer, options, progress);
+                if (options.log_likelihood == Storage::Total) {
+                    auto inputs = model.predictors(truth.head(model.fixed_dimension).transpose(),
+                                                   truth.tail(model.effect_dimension).transpose());
+                    score = scorer.panel(inputs, "sbc", byom::Stage::production).sum();
+                }
             });
-            if (sbc) {
-                const auto& m = models[i];
-                auto inputs = m.predictors(generating.row(i).head(m.fixed_dimension),
-                                           generating.row(i).tail(m.effect_dimension));
-                scores[i] = scorer.panel(inputs, "sbc", byom::Stage::production).sum();
-            }
         } catch (const std::runtime_error& e) {
             if (!study) throw;
-            errors[i] = e.what();
+            error = e.what();
         }
-        runs[i].cost = scorer.cost;
-    };
-    tbb::task_arena pool(o.cores);
-    pool.execute([&] { byom::parallel_for(native ? o.cores : 1, count, refit); });
-    Rcpp::checkUserInterrupt();
-    Rcpp::List results(count);
-    for (int i = 0; i < count; ++i) {
-        // Return just the draws and diagnostics used by the caller.
-        auto& run = runs[i];
-        List result = List::create(_["cost"] = cost_list(run.cost), _["wall_seconds"] = run.wall_seconds);
-        if (!errors[i].empty()) result["error"] = errors[i];
+        run.cost = scorer.cost;
+    }
+
+    List result() {
+        List out = List::create(_["cost"] = cost_list(run.cost), _["wall_seconds"] = run.wall_seconds);
+        if (!error.empty()) out["error"] = error;
         else {
-            result["draws"] = parameter_draws(models[i], run.draws);
-            result["stopping"] = stopping_summary(models[i], o, run);
-            if (sbc) {
-                result["log_likelihood"] = draw_array(run.draws.loglik, {"log_likelihood"});
-                result["true_log_likelihood"] = scores[i];
+            out["draws"] = parameter_draws(model, run.draws);
+            out["stopping"] = stopping_summary(model, options, run);
+            if (options.log_likelihood == Storage::Total) {
+                out["log_likelihood"] = draw_array(run.draws.loglik, {"log_likelihood"});
+                out["true_log_likelihood"] = score;
             }
         }
-        results[i] = result;
-        run = byom::SamplerRun();
+        return out;
+    }
+};
+}
+
+// [[Rcpp::export(rng = false)]]
+Rcpp::List cpp_sample_refits(Rcpp::List options, Rcpp::NumericVector seeds, double memory,
+                             Rcpp::Function prepare, Rcpp::Function finish) {
+    auto o = sampler_options(options);
+    if (o.cores < 1 || o.chains < 1) stop("invalid refit counts");
+    const int count = seeds.size();
+    List results(count);
+    const bool study = option<bool>(options, "study", false);
+    tbb::global_control limit(tbb::global_control::max_allowed_parallelism, o.cores);
+    std::mutex mutex;
+    std::condition_variable done;
+    std::deque<int> ready;
+    std::atomic<bool> cancel{false};
+    int width = 1, active = 0, next = 0;
+    std::vector<std::unique_ptr<Refit>> jobs;
+    // Futures join before any provider, R object or completion queue is released.
+    std::vector<std::future<void>> workers;
+    // Give each slot a disjoint range, distributing extra threads to the first slots.
+    auto first = [&](int slot) { return slot * (o.cores / width) + std::min(slot, o.cores % width); };
+    auto threads = [&](int slot) { return first(slot + 1) - first(slot); };
+    auto complete = [&](int slot) {
+        auto& job = *jobs[slot];
+        const int i = job.index;
+        List input = job.input, result = job.result();
+        jobs[slot].reset();
+        results[i] = finish(i + 1, input, result, first(slot), threads(slot));
+    };
+    auto submit = [&](int slot) {
+        while (next < count) {
+            const int i = next++;
+            List input = prepare(i + 1, first(slot), threads(slot));
+            if (input.containsElementNamed("error")) {
+                results[i] = input;
+                continue;
+            }
+            auto job = std::make_unique<Refit>(input, i, o);
+            if (jobs.empty()) {
+                width = job->concurrency(memory, count - i);
+                jobs.resize(width);
+                workers.resize(width);
+            }
+            job->options.seed = checked_seed(seeds[i]);
+            job->options.cores = threads(slot);
+            // Study likelihoods are fresh. Fold masks share the original
+            // provider, prepared once with distinct worker ranges per slot.
+            for (auto& p : job->providers) {
+                if (p.prepare && (study || i == 0)) p.prepare(study ? job->options.cores : o.cores);
+                p.prepare = {};
+            }
+            jobs[slot] = std::move(job);
+            if (width == 1 || !jobs[slot]->native) {
+                jobs[slot]->fit(study, [](byom::Stage, int) { Rcpp::checkUserInterrupt(); });
+                complete(slot);
+                continue;
+            }
+            workers[slot] = std::async(std::launch::async, [&, slot] {
+                std::exception_ptr error;
+                try {
+                    jobs[slot]->fit(study, [&](byom::Stage, int) {
+                        if (cancel.load(std::memory_order_relaxed)) throw std::runtime_error("interrupted");
+                    });
+                } catch (...) { error = std::current_exception(); }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ready.push_back(slot);
+                }
+                done.notify_one();
+                if (error) std::rethrow_exception(error);
+            });
+            ++active;
+            break;
+        }
+    };
+    try {
+        submit(0);
+        for (int slot = 1; slot < width && next < count; ++slot) submit(slot);
+        while (active) {
+            std::unique_lock<std::mutex> lock(mutex);
+            while (!done.wait_for(lock, std::chrono::milliseconds(100), [&] { return !ready.empty(); }))
+                Rcpp::checkUserInterrupt();
+            int slot = ready.front();
+            ready.pop_front();
+            lock.unlock();
+            --active;
+            workers[slot].get();
+            Rcpp::checkUserInterrupt();
+            complete(slot);
+            submit(slot);
+        }
+    } catch (...) {
+        cancel = true;
+        throw;
     }
     return results;
 }
