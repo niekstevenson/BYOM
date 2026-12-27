@@ -73,10 +73,12 @@ coefficient <- function(mean, sd) {
     }
     W <- do.call(rbind, rows)
     B <- .contrast_design(W, X[, -1L, drop = FALSE])
-    intercept <- which(colSums(X[, -1L, drop = FALSE] != 1) == 0L)
+    dynamic <- columns_p %in% graph$dynamic
+    intercept <- which(!dynamic & colSums(X[, -1L, drop = FALSE] != 1) == 0L)
     i <- match(if (length(group)) group else p, graph$response_names)
     links <- graph$parameter_links[i]
-    direct <- any(vapply(i, function(j) .has_post_transform(graph, j), TRUE)) ||
+    direct <- any(dynamic) ||
+      any(vapply(i, function(j) .has_post_transform(graph, j), TRUE)) ||
       !all(vapply(links, identical, TRUE, links[[1L]]))
     layout[[p]] <- list(X = X, W = W, B = B, labels = labels, columns = active,
       names = columns_p, terms = vars, intercept = if (length(intercept) == 1L) intercept,
@@ -103,7 +105,7 @@ coefficient <- function(mean, sd) {
   priority <- seq_along(keys)
   if (plan$direct_only) {
     if (any(!names(spec) %in% raw))
-      stop(p, " combines linked parameters. Set its coefficients as shown by prior_template(model).")
+      stop(p, " requires coefficient priors. See prior_template(model).")
     priority <- which(direct)
   } else if (!length(plan$intercept)) {
     slopes <- direct & keys %in% plan$terms

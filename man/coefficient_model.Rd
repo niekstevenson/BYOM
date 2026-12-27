@@ -105,7 +105,11 @@ followed by natural-scale parameters. For \code{selection = "fixed"}, all
 random effects are set to zero before mapping. With \code{population = TRUE},
 the factory checks whether the declared design and transformations allow
 analytic population moments. Return \code{NULL} on success and raise an
-error otherwise. BYOM calls the factory once per mapped query.}
+error otherwise. BYOM calls the factory once per mapped query.
+For dynamic predictors in \code{\link{design_matrices}}, the mapping supplies
+their values. Specify priors on the affected regression coefficients.
+Use \code{fixed} or \code{combined} for mapped draws and the coefficient
+scale for population moments.}
 \item{target_id}{Identifier for checkpoint target checks.}
 \item{observation_count}{One nonnegative integer or one per level, applied to each
 likelihood block. A named list matching \code{likelihood_blocks} supplies separate

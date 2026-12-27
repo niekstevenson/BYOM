@@ -61,6 +61,7 @@ void MappingPlan::compile() {
         channels.emplace(name, channel);
     };
     outputs_.clear(); bound_.clear();
+    varying_ops_.clear(); varying_outputs_.clear();
     for (int j = 0; j < static_cast<int>(coefficient_names.size()); ++j)
         declare(coefficient_names[j], {Channel::Source::Coefficient, j});
     for (int j = 0; j < static_cast<int>(data_names.size()); ++j)
@@ -148,7 +149,16 @@ void MappingPlan::compile() {
             throw std::invalid_argument("mapping design dimensions do not match its channels");
         if (link && (bound.inputs.size() != 1 || operation.outputs.size() != 1))
             throw std::invalid_argument("mapping link needs one input and one output");
-        if (design || link || operation.rowwise) {
+        bound.varying = operation.varying;
+        for (const auto& input : bound.inputs)
+            if (input.source == Channel::Source::Operation && bound_[input.operation].varying)
+                bound.varying = true;
+        if (bound.varying) {
+            if (!bound.refresh)
+                throw std::invalid_argument("A varying predictor cannot feed an ordered operation: " + operation.name);
+            varying_ops_.push_back(bound_.size());
+        }
+        if (bound.refresh && !operation.varying) {
             std::map<std::vector<uint64_t>, int> unique;
             for (int row = 0; row < rows; ++row) {
                 std::vector<uint64_t> key;
@@ -188,6 +198,8 @@ void MappingPlan::compile() {
         auto found = channels.find(name);
         if (found == channels.end() || !outputs.insert(name).second)
             throw std::invalid_argument("mapping final outputs must be unique available channels");
+        if (found->second.source == Channel::Source::Operation && bound_[found->second.operation].varying)
+            varying_outputs_.push_back(outputs_.size());
         outputs_.push_back(found->second);
     }
     if (outputs_.empty()) throw std::invalid_argument("mapping needs final outputs");
@@ -326,12 +338,15 @@ void MappingPlan::prepare(MappingScratch& scratch) const {
     if (bound_.size() != operations.size() || outputs_.empty())
         throw std::invalid_argument("mapping is uncompiled");
     scratch.proposal.reset();
+    scratch.adjoints.clear();
     scratch.inputs.resize(bound_.size());
     scratch.outputs.resize(bound_.size());
     scratch.workspace.resize(bound_.size());
     for (std::size_t k = 0; k < bound_.size(); ++k) {
         scratch.inputs[k].resize(bound_[k].representatives.size(), bound_[k].inputs.size());
         const auto& operation = operations[bound_[k].declaration];
+        if (operation.reverse && scratch.inputs[k].size() > scratch.partial.size())
+            scratch.partial.resize(scratch.inputs[k].size());
         scratch.outputs[k].resize(bound_[k].representatives.size(), operation.outputs.size());
         if (operation.apply.target<SharedOperation>()) {
             if (!scratch.proposal) scratch.proposal = std::make_shared<ProposalBatch>();
@@ -410,6 +425,15 @@ std::vector<std::vector<int>> MappingPlan::output_groups(int column) const {
 }
 
 void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const {
+    run<false>(coefficients, scratch, output);
+}
+
+void MappingPlan::refresh(const Vec& coefficients, MappingScratch& scratch, double* output) const {
+    run<true>(coefficients, scratch, output);
+}
+
+template<bool Refresh>
+void MappingPlan::run(const Vec& coefficients, MappingScratch& scratch, double* output) const {
     auto copy_channel = [&](const Channel& channel, auto destination,
                             const std::vector<int>& representatives) {
         if (channel.source == Channel::Source::Coefficient) {
@@ -424,21 +448,28 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
                 destination[r] = source(index[representatives[r]], channel.column);
         }
     };
-    for (std::size_t k = 0; k < operations.size(); ++k) {
+    const int count = Refresh ? varying_ops_.size() : bound_.size();
+    for (int i = 0; i < count; ++i) {
+        const int k = Refresh ? varying_ops_[i] : i;
         const auto& bound = bound_[k];
         Mat& inputs = scratch.inputs[k];
-        for (int j = 0; j < static_cast<int>(bound.inputs.size()); ++j)
-            copy_channel(bound.inputs[j], inputs.col(j), bound.representatives);
+        for (int j = 0; j < static_cast<int>(bound.inputs.size()); ++j) {
+            const auto& in = bound.inputs[j];
+            if constexpr (Refresh)
+                if (in.source != Channel::Source::Operation || !bound_[in.operation].varying) continue;
+            copy_channel(in, inputs.col(j), bound.representatives);
+        }
         bound.apply(inputs, scratch.outputs[k], scratch.workspace[k].get());
     }
     Eigen::Map<Mat> result(output, output_count(), outputs_.size());
-    if (!output_rows.empty()) {
-        for (int j = 0; j < result.cols(); ++j)
-            copy_channel(outputs_[j], result.col(j), output_rows);
-        return;
-    }
-    for (int j = 0; j < static_cast<int>(outputs_.size()); ++j) {
+    const int n = Refresh ? varying_outputs_.size() : outputs_.size();
+    for (int i = 0; i < n; ++i) {
+        const int j = Refresh ? varying_outputs_[i] : i;
         const auto& channel = outputs_[j];
+        if (!output_rows.empty()) {
+            copy_channel(channel, result.col(j), output_rows);
+            continue;
+        }
         if (channel.source == Channel::Source::Coefficient)
             result.col(j).setConstant(coefficients[channel.column]);
         else if (channel.source == Channel::Source::Data)
@@ -456,15 +487,17 @@ void MappingPlan::evaluate_into(const Vec& coefficients, MappingScratch& scratch
 bool MappingPlan::differentiable() const {
     for (const auto& b : bound_)
         if (!b.apply.target<DesignOperation>() && !b.apply.target<LinkOperation>() &&
-            !b.apply.target<ParameterTransform>()) return false;
+            !b.apply.target<ParameterTransform>() && !operations[b.declaration].reverse) return false;
     return true;
 }
 
 // Reverse the compact forward pass. Repeated observation rows contribute to
 // the same representative before we propagate through its design and link.
 void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient) const {
-    // Only inputs are needed for link derivatives. Reuse the output storage.
-    auto& adj = s.outputs;
+    // Keep invariant outputs available for refresh. Ordinary mappings can
+    // reuse the forward buffer as soon as the likelihood has been evaluated.
+    auto& adj = varying_ops_.empty() ? s.outputs : s.adjoints;
+    if (adj.empty()) adj = s.outputs;
     for (auto& a : adj) a.setZero();
     gradient.setZero(coefficient_names.size());
     auto add = [&](const Channel& c, int row, double value) {
@@ -490,6 +523,16 @@ void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient)
     }
     for (int k = int(bound_.size()) - 1; k >= 0; --k) {
         const auto& b = bound_[k];
+        const auto& reverse = operations[b.declaration].reverse;
+        if (reverse) {
+            const auto& inputs = s.inputs[k];
+            Eigen::Map<Mat> in(s.partial.data(), inputs.rows(), inputs.cols());
+            reverse(inputs, adj[k], in, s.workspace[k].get());
+            for (int j = 0; j < in.cols(); ++j)
+                for (int i = 0; i < in.rows(); ++i)
+                    add(b.inputs[j], b.representatives[i], in(i, j));
+            continue;
+        }
         const auto* design = b.apply.target<DesignOperation>();
         const auto* link = b.apply.target<LinkOperation>();
         const auto* linear = b.apply.target<ParameterTransform>();

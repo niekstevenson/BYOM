@@ -16,6 +16,7 @@ struct MappingAPI {
     void (*compile)(MappingPlan *);
     void (*prepare)(const MappingPlan *, MappingScratch &);
     void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
+    void (*refresh)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     void (*destroy)(MappingPlan *);
     std::vector<std::vector<int>> (*output_groups)(const MappingPlan *, int column);
     void (*prepare_cursor)(const MappingPlan *, MappingCursor &);
@@ -28,7 +29,7 @@ struct MappingAPI {
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_9"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_10"));
     return *accessor();
 }
 

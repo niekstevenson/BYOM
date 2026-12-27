@@ -380,6 +380,47 @@ int main() {
         link_operation("link", MappingPhase::Transform, "eta", "value", Link::Exp)};
     repeated.compile();
     check(repeated.output_groups(0) == std::vector<std::vector<int>>{{0, 2}, {1, 3}});
+    // A provider changes one trial predictor between evaluations. The
+    // intercept stays compact and its contribution survives the pullback.
+    MappingPlan dynamic;
+    dynamic.rows = 4;
+    dynamic.coefficient_names = {"a", "b"};
+    dynamic.output_names = {"value"};
+    dynamic.data.resize(4, 0);
+    double shift = 0;
+    MappingOperation predictor;
+    predictor.name = "predictor";
+    predictor.inputs = {"a"};
+    predictor.outputs = {"data:x"};
+    predictor.rowwise = predictor.varying = true;
+    predictor.apply = [&](const Mat& in, Eigen::Ref<Mat> out, void*) {
+        out.col(0) = in.col(0) + Vec::LinSpaced(4, -1, 2);
+        out.array() += shift;
+    };
+    predictor.reverse = [](const Mat&, const Mat& adj, Eigen::Ref<Mat> out, void*) { out = adj; };
+    dynamic.operations = {predictor,
+        link_operation("slope", MappingPhase::Premap, "b", "coefficient:b", Link::Identity),
+        design_operation("design:value", {"a", "coefficient:b"}, "eta", condition),
+        link_operation("link", MappingPhase::Transform, "eta", "value", Link::Exp)};
+    multiply_design_column(dynamic, "b", {"x"});
+    dynamic.compile();
+    MappingScratch work;
+    dynamic.prepare(work);
+    Vec theta = Vec::Zero(2), result(4), gradient;
+    theta[1] = 0.4;
+    dynamic.evaluate_into(theta, work, result.data());
+    for (double x : {0., 1., -2.}) {
+        shift = x;
+        dynamic.refresh(theta, work, result.data());
+        check((result - dynamic.evaluate(theta)).norm() == 0);
+        dynamic.pullback(work, result.data(), gradient);
+        for (int j = 0; j < 2; ++j) {
+            Vec delta = 1e-5 * Vec::Unit(2, j);
+            double fd = (dynamic.evaluate(theta + delta).squaredNorm() -
+                         dynamic.evaluate(theta - delta).squaredNorm()) / 4e-5;
+            check(std::abs(fd - gradient[j]) < 1e-7);
+        }
+    }
     MappingOperation ordered;
     ordered.name = "ordered";
     ordered.phase = MappingPhase::Posttransform;

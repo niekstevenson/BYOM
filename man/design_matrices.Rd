@@ -24,7 +24,7 @@ the result as the final value, applying no further link.}
 matrices include each coefficient column once. Pass the complete result to
 \code{\link{coefficient_model}} to retain the fixed and random effects.}
 \item{data}{One row per observation, with the predictors named on the right.}
-\item{dynamic}{Numeric predictors supplied at simulation time. The returned
+\item{dynamic}{Numeric predictors supplied by a native mapping during fitting or simulation. The returned
 matrices contain the weights with these predictors set to one. The
 \code{multipliers} attribute lists the predictors to multiply into each
 affected coefficient column. Omit this argument for ordinary design matrices.}

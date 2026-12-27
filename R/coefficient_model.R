@@ -80,6 +80,15 @@ coefficient_model <- function(designs = NULL, data, group = NULL, likelihood = N
     if (is.null(likelihood)) list() else list(likelihood)
   invisible(lapply(providers, .check_provider))
   if (is.null(formulas)) formulas <- attr(designs, "formulas")
+  multipliers <- attr(designs, "multipliers")
+  if (length(multipliers)) {
+    if (is.null(mapping)) stop("Dynamic design columns require a native mapping.")
+    formulas <- design_formulas(formulas)
+    # Provider-supplied predictors are absent from the observed design grid.
+    dynamic <- unique(unlist(multipliers, use.names = FALSE))
+    formulas$predictors <- lapply(formulas$predictors, setdiff, y = dynamic)
+    formulas$dynamic <- names(multipliers)
+  }
   if (structured) {
     formulas <- design_formulas(formulas)
     if (is.null(group)) group <- likelihood_groups(formulas, data)
@@ -124,6 +133,7 @@ coefficient_model <- function(designs = NULL, data, group = NULL, likelihood = N
     stop("Use the same grouping factor for each reporting design.")
   blocks <- report$observation_design$blocks
   fixed <- function(x) unlist(lapply(x$fixed, `[[`, "coefficient_names"), use.names = FALSE)
+  if (length(report$dynamic)) report$dynamic <- qualify(report$dynamic)
   j <- index(qualify(fixed(report)), fixed(target))
   blocks[[2L]][2L, ] <- j[blocks[[2L]][2L, ] + 1L] - 1L
   report$fixed <- target$fixed

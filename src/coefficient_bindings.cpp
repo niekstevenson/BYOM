@@ -62,6 +62,42 @@ byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
     return new byom::MappingPlan(
         byom::coefficient_mapping(coefficients, designs, links, coefficient_links));
 }
+// Arithmetic in derive() is a tree. Propagate the scalar seed to each leaf,
+// accumulating repeated uses of the same parameter in the same input slot.
+void expression_gradient(const byom::Expression& e, int k, double seed, const byom::Mat& in,
+                         int row, Eigen::Ref<byom::Mat> partial) {
+    using Node = byom::Expression::Node;
+    const auto& n = e.nodes[k];
+    if (n.op == Node::Input) { partial(row, n.left) += seed; return; }
+    if (n.op == Node::Constant || seed == 0) return;
+    auto value = [&](int i) { return e.evaluate([&](int j) { return in(row, j); }, i); };
+    double left = 1, right = 0;
+    switch (n.op) {
+        case Node::Add: right = 1; break;
+        case Node::Subtract: right = -1; break;
+        case Node::Multiply: left = value(n.right); right = value(n.left); break;
+        case Node::Divide: left = 1 / value(n.right); right = -value(n.left)*left*left; break;
+        case Node::Power: {
+            double x = value(n.left), y = value(n.right);
+            left = y == 0 ? 0 : y * std::pow(x, y-1);
+            if (e.nodes[n.right].op != Node::Constant) right = std::pow(x, y) * std::log(x);
+            break;
+        }
+        case Node::Exp:
+        case Node::Expm1: left = std::exp(value(n.left)); break;
+        case Node::Log: left = 1 / value(n.left); break;
+        case Node::Log1p: left = 1 / (1 + value(n.left)); break;
+        case Node::Sqrt: left = 0.5 / std::sqrt(value(n.left)); break;
+        case Node::Abs: { double x = value(n.left); left = (x > 0) - (x < 0); break; }
+        case Node::Probit: { double x = value(n.left); left = std::exp(-0.5*x*x) / std::sqrt(2*byom::pi); break; }
+        case Node::Logit: { double x = value(n.left); left = byom::logistic(x)*byom::logistic(-x); break; }
+        case Node::Tanh: { double y = value(k); left = 1-y*y; break; }
+        default: throw std::logic_error("Unsupported derivative in derive()");
+    }
+    expression_gradient(e, n.left, seed * left, in, row, partial);
+    if (right != 0) expression_gradient(e, n.right, seed * right, in, row, partial);
+}
+
 // Replace the design operation itself so that even a premap kernel sees
 // the derived value on its first read. The link then runs exactly once.
 void derive_mapping(byom::MappingPlan* plan, SEXP definitions) {
@@ -74,9 +110,15 @@ void derive_mapping(byom::MappingPlan* plan, SEXP definitions) {
         for (int j : expr.sources)
             op->inputs.push_back(expr.natural ? names[j] : "linear:" + names[j]);
         op->rowwise = true;
-        op->apply = [expression = std::move(expr.expression)](const byom::Mat& in, Eigen::Ref<byom::Mat> out, void*) {
+        auto expression = std::make_shared<const byom::Expression>(std::move(expr.expression));
+        op->apply = [expression](const byom::Mat& in, Eigen::Ref<byom::Mat> out, void*) {
             for (int i = 0; i < in.rows(); ++i)
-                out(i, 0) = expression.evaluate([&](int j) { return in(i, j); }, expression.nodes.size() - 1);
+                out(i, 0) = expression->evaluate([&](int j) { return in(i, j); }, expression->nodes.size() - 1);
+        };
+        op->reverse = [expression](const byom::Mat& in, const byom::Mat& adj, Eigen::Ref<byom::Mat> out, void*) {
+            out.setZero();
+            for (int i = 0; i < in.rows(); ++i)
+                expression_gradient(*expression, expression->nodes.size() - 1, adj(i, 0), in, i, out);
         };
     }
 }
@@ -94,6 +136,9 @@ std::vector<std::vector<int>> mapping_output_groups(const byom::MappingPlan *pla
 }
 const byom::MappingAPI *native_mapping_api() {
     static const byom::MappingAPI api{create_mapping, derive_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
+        [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingScratch& s, double* out) {
+            p->refresh(v, s, out);
+        },
         destroy_mapping, mapping_output_groups,
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->prepare(c); },
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->reset(c); },
@@ -124,7 +169,7 @@ List byom_r::coefficient_report(const byom::Model& model, const List& spec) {
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_9", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_10", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]

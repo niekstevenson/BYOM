@@ -85,7 +85,8 @@ struct DerivedParameter {
 
 struct MappingScratch {
     std::shared_ptr<ProposalBatch> proposal;
-    std::vector<Mat> inputs, outputs;
+    std::vector<Mat> inputs, outputs, adjoints;
+    Vec partial;
     std::vector<std::shared_ptr<void>> workspace;
 };
 
@@ -113,6 +114,10 @@ struct MappingOperation {
     MappingStep step;
     std::function<void(const Mat&, void*, int)> advance;
     std::function<void(void*)> reset;
+    // A provider can vary a row-wise operation's workspace between evaluations.
+    // Reverse receives the forward inputs and output adjoints, then writes input adjoints.
+    bool varying = false;
+    std::function<void(const Mat&, const Mat&, Eigen::Ref<Mat>, void*)> reverse;
 };
 
 // Each output is a linear combination of linked parameters on the same row.
@@ -192,6 +197,14 @@ public:
     std::vector<std::vector<int>> output_groups(int column) const;
     // Prepared native providers guarantee dimensions; output is column-major.
     void evaluate_into(const Vec& coefficients, MappingScratch& scratch, double* output) const;
+    // Reuse the previous evaluation at unchanged coefficients. Only descendants
+    // of varying operations are recomputed, into the same output buffer.
+    void refresh(const Vec& coefficients, MappingScratch& scratch, double* output) const;
+    int operation_index(const std::string& name) const {
+        for (int i = 0; i < int(bound_.size()); ++i)
+            if (operations[bound_[i].declaration].name == name) return i;
+        throw std::invalid_argument("Unknown mapping operation: " + name);
+    }
     bool differentiable() const;
     void pullback(MappingScratch& scratch, const double* seed, Vec& gradient) const;
     Mat evaluate(const Vec& coefficients) const;
@@ -208,15 +221,17 @@ private:
         std::vector<int> representatives, row_index;
         MappingFunction apply;
         MappingStep step;
-        bool refresh;
+        bool refresh, varying;
         int declaration;
     };
+    std::vector<int> varying_ops_, varying_outputs_;
+    template<bool Refresh> void run(const Vec&, MappingScratch&, double*) const;
     std::vector<Channel> outputs_;
     std::vector<BoundOperation> bound_;
     void row_inputs(const Vec&, MappingCursor&, int operation, int row) const;
 };
 
-// Numeric predictors varying within a simulation multiply the coefficient
+// Numeric predictors supplied at evaluation time multiply the coefficient
 // after any premap update. Keep the fixed part of its design column intact.
 inline void multiply_design_column(MappingPlan& plan, const std::string& coefficient,
                                    const std::vector<std::string>& predictors) {
@@ -229,6 +244,14 @@ inline void multiply_design_column(MappingPlan& plan, const std::string& coeffic
     product.rowwise = true;
     product.apply = [](const Mat& in, Eigen::Ref<Mat> out, void*) {
         out.col(0) = in.rowwise().prod();
+    };
+    product.reverse = [](const Mat& in, const Mat& adj, Eigen::Ref<Mat> out, void*) {
+        // Avoid division by zero for predictors or coefficients equal to zero.
+        for (int j = 0; j < in.cols(); ++j) {
+            out.col(j) = adj.col(0);
+            for (int k = 0; k < in.cols(); ++k)
+                if (k != j) out.col(j).array() *= in.col(k).array();
+        }
     };
     for (auto& op : plan.operations)
         if (op.name.compare(0, 7, "design:") == 0)

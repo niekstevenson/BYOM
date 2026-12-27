@@ -86,10 +86,10 @@ draws.default <- function(x, selection = c("combined", "fixed", "random", "mean"
                         length(x$model$factors[[1L]]$columns) > 0L)))
   }
   reports <- .reports(x)
-  derived <- any(vapply(reports, function(g) length(g$derived) > 0L, TRUE))
+  derived <- any(vapply(reports, function(g) length(g$derived) + length(g$dynamic) > 0L, TRUE))
   if (derived && selection == "mean" && !length(x$model$random)) selection <- "fixed"
   if (derived && !selection %in% c("fixed", "combined"))
-    stop("For nonlinear definitions use fixed or combined draws, or the coefficient scale.")
+    stop("For nonlinear definitions or dynamic predictors use fixed or combined draws, or the coefficient scale.")
   mapping <- lapply(reports, function(g) {
     if (is.null(g$mapping)) return(NULL)
     if (selection == "random")
