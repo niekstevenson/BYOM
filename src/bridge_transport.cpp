@@ -5,6 +5,7 @@
 #include <Eigen/QR>
 #include <Eigen/SparseQR>
 #include <boost/math/tools/minima.hpp>
+#include <algorithm>
 #include <map>
 #include <numeric>
 
@@ -785,6 +786,13 @@ struct TriangularShear::Impl {
             }
     }
 
+    // Limit extrapolation in training SDs only after evaluating the linear terms.
+    static constexpr double quadratic_limit = 12.;
+    static void limit_quadratic_inputs(Vec& x, int p) {
+        for (int j = 0; j < p; ++j)
+            x[j] = std::clamp(x[j], -quadratic_limit, quadratic_limit);
+    }
+
     template<class Row>
     void transform_row(Row& row, bool encode, Vec& x) const {
         for (int index = 0; index < int(components.size()); ++index) {
@@ -795,6 +803,7 @@ struct TriangularShear::Impl {
             double fitted = component.coefficient[0];
             for (int j = 0; j < p; ++j) fitted += component.coefficient[1 + j] * x[j];
             if (component.quadratic) {
+                limit_quadratic_inputs(x, p);
                 int k = 1 + p;
                 for (int j = 0; j < p; ++j)
                     for (int l = j; l < p; ++l) fitted += component.coefficient[k++] * x[j] * x[l];
@@ -833,6 +842,7 @@ struct TriangularShear::Impl {
                 fitted += derivative[j] * x[j];
             }
             if (component.quadratic) {
+                limit_quadratic_inputs(x, p);
                 int k = 1 + p;
                 for (int j = 0; j < p; ++j)
                     for (int l = j; l < p; ++l) {
@@ -841,6 +851,9 @@ struct TriangularShear::Impl {
                         derivative[j] += coefficient * x[l];
                         derivative[l] += coefficient * x[j];
                     }
+                // At and beyond the limit only the linear slope remains.
+                for (int j = 0; j < p; ++j)
+                    if (std::abs(x[j]) == quadratic_limit) derivative[j] = component.coefficient[1 + j];
             }
             for (int j = 0; j < p; ++j)
                 result.row(component.target) -= component.target_scale * derivative[j] /
