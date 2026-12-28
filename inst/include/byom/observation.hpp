@@ -14,17 +14,28 @@ struct ObservationRows {
     }
 };
 
-// 'index' identifies the original observations in this factor, in time order.
-// Observation t owns parameter rows [offsets[t], offsets[t+1]). Write one log
-// density per observation. If provided, fill derivatives on the same rows as
-// the parameter matrix. All callbacks may run concurrently.
+// One conditional evaluation. Observation t owns rows [offsets[t], offsets[t+1]).
+// index refers to the original observations. During integration, completed
+// observations may be skipped. The worker slot is exclusive to this call.
+struct ObservationBatch {
+    int factor, worker;
+    const std::vector<int>& index;
+    const std::vector<int>& offsets;
+    const int* finished;
+};
+
 struct Observations {
     std::vector<std::string> parameters, outcomes;
     bool differentiable = false;
-    std::function<void(const std::vector<int>& index, const std::vector<int>& offsets,
-                       const Mat& parameters, double* loglik, Mat* derivatives)> evaluate;
+    double floor = neg_inf;
+    // Prepare private workspaces on the calling thread before parallel evaluation.
+    std::function<void(int workers)> prepare;
+    // Write one unweighted log density per observation. When requested, write
+    // derivatives in the same row and column order as the parameter matrix.
+    std::function<void(const ObservationBatch&, const Mat& parameters,
+                       std::vector<double>& loglik, Mat* derivatives)> evaluate;
     std::function<void(const std::vector<int>& index, const std::vector<int>& offsets,
                        const Mat& parameters, RNG&, const Simulation&, int draw)> simulate;
 };
-inline constexpr char observation_tag[] = "BYOM::Observations/1";
+inline constexpr char observation_tag[] = "BYOM::Observations/2";
 }

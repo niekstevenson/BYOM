@@ -39,17 +39,6 @@ void LinkTransform::validate() const {
     throw std::invalid_argument("unknown link");
 }
 
-double LinkTransform::apply(double value) const {
-    if (scale == 0) return offset;
-    switch (link) {
-        case Link::Identity: break;
-        case Link::Exp: value = std::exp(value); break;
-        case Link::Probit: value = 0.5 * std::erfc(-value / std::sqrt(2.0)); break;
-        case Link::Logit: value = logistic(value); break;
-    }
-    return offset + scale * value;
-}
-
 void MappingPlan::compile() {
     if (rows < 1 || data.rows() != rows || data.cols() != static_cast<int>(data_names.size()))
         throw std::invalid_argument("mapping data dimensions are invalid");
@@ -62,6 +51,8 @@ void MappingPlan::compile() {
     };
     outputs_.clear(); bound_.clear();
     varying_ops_.clear(); varying_outputs_.clear();
+    signal_links_.clear();
+    bool affine = true;
     for (int j = 0; j < static_cast<int>(coefficient_names.size()); ++j)
         declare(coefficient_names[j], {Channel::Source::Coefficient, j});
     for (int j = 0; j < static_cast<int>(data_names.size()); ++j)
@@ -156,6 +147,13 @@ void MappingPlan::compile() {
         if (bound.varying) {
             if (!bound.refresh)
                 throw std::invalid_argument("A varying predictor cannot feed an ordered operation: " + operation.name);
+            // A terminal link can be applied after interpolation. A nonlinear
+            // intermediate result or a custom operation needs the full mapping.
+            bound.terminal = link != nullptr;
+            if (!design && !link && !operation.affine_signal) affine = false;
+            for (const auto& input : bound.inputs)
+                if (input.source == Channel::Source::Operation && bound_[input.operation].terminal)
+                    affine = false;
             varying_ops_.push_back(bound_.size());
         }
         if (bound.refresh && (!operation.varying || operation.compact_varying)) {
@@ -201,6 +199,11 @@ void MappingPlan::compile() {
         if (found->second.source == Channel::Source::Operation && bound_[found->second.operation].varying)
             varying_outputs_.push_back(outputs_.size());
         outputs_.push_back(found->second);
+    }
+    if (affine) for (int j : varying_outputs_) {
+        const auto& b = bound_[outputs_[j].operation];
+        const auto* link = b.apply.target<LinkOperation>();
+        signal_links_.emplace_back(j, link ? link->transform : LinkTransform{});
     }
     if (outputs_.empty()) throw std::invalid_argument("mapping needs final outputs");
 }
@@ -444,7 +447,10 @@ void MappingPlan::run(const Vec& coefficients, MappingScratch& scratch, double* 
         } else {
             const auto& index = bound_[channel.operation].row_index;
             const Mat& source = scratch.outputs[channel.operation];
-            for (int r = 0; r < destination.rows(); ++r)
+            if (source.rows() == 1) destination.setConstant(source(0, channel.column));
+            else if (source.rows() == rows && destination.rows() == rows && output_rows.empty())
+                destination = source.col(channel.column);
+            else for (int r = 0; r < destination.rows(); ++r)
                 destination[r] = source(index[representatives[r]], channel.column);
         }
     };
@@ -459,7 +465,8 @@ void MappingPlan::run(const Vec& coefficients, MappingScratch& scratch, double* 
                 if (in.source != Channel::Source::Operation || !bound_[in.operation].varying) continue;
             copy_channel(in, inputs.col(j), bound.representatives);
         }
-        bound.apply(inputs, scratch.outputs[k], scratch.workspace[k].get());
+        if (scratch.linear_outputs && bound.terminal) scratch.outputs[k] = inputs;
+        else bound.apply(inputs, scratch.outputs[k], scratch.workspace[k].get());
     }
     Eigen::Map<Mat> result(output, output_count(), outputs_.size());
     const int n = Refresh ? varying_outputs_.size() : outputs_.size();
@@ -478,6 +485,7 @@ void MappingPlan::run(const Vec& coefficients, MappingScratch& scratch, double* 
             const auto& index = bound_[channel.operation].row_index;
             const Mat& source = scratch.outputs[channel.operation];
             if (source.rows() == 1) result.col(j).setConstant(source(0, channel.column));
+            else if (source.rows() == rows) result.col(j) = source.col(channel.column);
             else for (int r = 0; r < rows; ++r)
                     result(r, j) = source(index[r], channel.column);
         }
@@ -518,6 +526,8 @@ void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient)
             const auto& index = bound_[c.operation].row_index;
             if (dest.size() == 1)
                 dest[0] += Eigen::Map<const Vec>(seed, n).sum();
+            else if (output_rows.empty() && dest.size() == n)
+                dest += Eigen::Map<const Vec>(seed, n);
             else if (output_rows.empty())
                 for (int r = 0; r < n; ++r) dest[index[r]] += seed[r];
             else
@@ -553,15 +563,8 @@ void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient)
                 for (int j = 0; j < design->design->cols(); ++j)
                     add(b.inputs[j], row, g * (*design->design)(i, j));
             } else {
-                const double x = s.inputs[k](i, 0);
-                double scale = link->transform.scale;
-                if (scale == 0) continue;
-                switch (link->transform.link) {
-                    case Link::Identity: break;
-                    case Link::Exp: scale *= std::exp(x); break;
-                    case Link::Probit: scale *= 0.3989422804014327 * std::exp(-0.5*x*x); break;
-                    case Link::Logit: scale *= logistic(x) * logistic(-x); break;
-                }
+                const double scale = s.linear_outputs && b.terminal ? 1.0 :
+                    link->transform.derivative(s.inputs[k](i, 0));
                 add(b.inputs[0], row, g * scale);
             }
         }

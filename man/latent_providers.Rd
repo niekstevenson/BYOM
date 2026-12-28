@@ -34,8 +34,21 @@ check_latent(plan, m = NULL, hmm = NULL)
 The two checks signal invalid data or dependencies and otherwise return invisibly.
 }
 \details{
-Supply the resulting metadata and the design multipliers to
-\code{byom::Marginal} in \code{byom/latent.hpp}. A provider can use
-its own conditional density, gradients, simulator and likelihood floor.
-Specify row offsets for variable observation sizes or a constant block size.
+Native packages can supply a \code{byom::ObservationModel} using
+\code{<byom/latent.hpp>} and \code{<byom/mapping_api.hpp>}. Set \code{obs}
+to the conditional \code{byom::Observations} provider and initialize
+\code{coefficients} with room for the sampled coefficients followed by any
+fixed constants. For measurement error, supply the quadrature grid once.
+
+For each factor, call \code{latent.attach(plan, spec, data)} before compiling
+the mapping and \code{latent.bind(plan)} afterwards. Call
+\code{observations(offsets, counts)} with one count per scored observation
+and a final offset equal to the number of mapped rows. Set \code{index}
+first if the provider reads a shared observation table. Otherwise indices
+start at zero within each factor.
+
+Pass the model to \code{byom::mapping_api().likelihood(std::move(model))}.
+BYOM evaluates the mapping, integrates over latent variables and propagates
+derivatives to the coefficients. See \code{\link{observation_model}} for
+the conditional likelihood interface.
 }

@@ -39,20 +39,27 @@ parameters. Use names to change a specific signal or transition parameter.}
 \item{post_transform}{Optional named square matrix combining linked parameters.}
 }
 \section{Writing the conditional likelihood}{
-Include \code{<byom/observation.hpp>}. Declare the parameter names in the
-column order required by your provider. The callback receives zero-based
-observation indices into the original observation table, row offsets and
-a matrix of parameter values. Observation \code{t} owns rows
-\code{offsets[t]} through \code{offsets[t+1] - 1}. Write one log density
-for the whole observation. For example, a two-choice race contributes the
+Include \code{<byom/observation.hpp>} and declare the parameter names in
+column order. BYOM calls \code{evaluate(batch, parameters, loglik, derivatives)}
+with a \code{byom::ObservationBatch}. For observation \code{t},
+\code{batch.index[t]} identifies its original data row and
+\code{batch.offsets[t]} through \code{batch.offsets[t+1] - 1} identify
+its parameter rows. All indices start at zero. Write one unweighted log
+density to \code{loglik[t]}. For example, a two-choice race contributes the
 joint density of response and time from both accumulators.
 
-If \code{differentiable} is true, fill the supplied derivative matrix
-whenever its pointer is non-null. Each entry is the derivative of that
-observation's log density with respect to the corresponding mapped parameter.
+Set \code{differentiable} to true if you can supply derivatives. When
+\code{derivatives} is non-null, fill each entry with the derivative of
+the observation's log density with respect to the corresponding entry of
+\code{parameters}. BYOM applies the likelihood floor and observation counts.
+During integration you can skip an observation when
+\code{batch.finished && batch.finished[t]} is true.
+
+Callbacks run on worker threads. Capture immutable data by value. If you need
+scratch space, allocate it in \code{prepare(n)} on the calling thread and
+use slot \code{batch.worker} when evaluating factor \code{batch.factor}.
 For simulation supply outcome names and a callback using the supplied random
-generator. Capture immutable data by value. Callbacks run on worker threads
-and must use thread-safe C++ code. The complete example below also supports
+generator. The example below also supports
 \code{predict()}, \code{recovery()} and \code{sbc()}.
 }
 \value{A BYOM model ready for \code{\link{sample_mcmc}}.}

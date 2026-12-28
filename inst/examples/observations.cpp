@@ -15,9 +15,12 @@ SEXP gaussian_observations(Rcpp::DataFrame data) {
     auto mean = [](const byom::Mat& x, const std::vector<int>& rows, int t) {
         return x.col(0).segment(rows[t], rows[t+1]-rows[t]).sum();
     };
-    p->evaluate = [mean,y](const auto& index, const auto& rows, const byom::Mat& x,
-                          double* ll, byom::Mat* gradient) {
+    p->evaluate = [mean,y](const byom::ObservationBatch& batch, const byom::Mat& x,
+                          std::vector<double>& ll, byom::Mat* gradient) {
+        const auto& index = batch.index;
+        const auto& rows = batch.offsets;
         for (int t = 0; t < int(index.size()); ++t) {
+            if (batch.finished && batch.finished[t]) continue;
             double residual = y[index[t]] - mean(x, rows, t);
             ll[t] = -0.5 * (std::log(2*byom::pi) + residual*residual);
             if (gradient) gradient->col(0).segment(rows[t],rows[t+1]-rows[t]).setConstant(residual);

@@ -58,13 +58,6 @@ std::vector<byom::ParameterDesign> byom_r::read_designs(const List &values) {
 }
 
 namespace {
-byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
-                                  const std::vector<byom::ParameterDesign> &designs,
-                                  const std::vector<byom::LinkTransform> &links,
-                                  const std::vector<byom::LinkTransform> &coefficient_links) {
-    return new byom::MappingPlan(
-        byom::coefficient_mapping(coefficients, designs, links, coefficient_links));
-}
 // Arithmetic in derive() is a tree. Propagate the scalar seed to each leaf,
 // accumulating repeated uses of the same parameter in the same input slot.
 void expression_gradient(const byom::Expression& e, int k, double seed, const byom::Mat& in,
@@ -133,16 +126,16 @@ void evaluate_mapping(const byom::MappingPlan *plan, const byom::Vec &coefficien
                       byom::MappingScratch &scratch, double *output) {
     plan->evaluate_into(coefficients, scratch, output);
 }
-void destroy_mapping(byom::MappingPlan *plan) { delete plan; }
 std::vector<std::vector<int>> mapping_output_groups(const byom::MappingPlan *plan, int column) {
     return plan->output_groups(column);
 }
 const byom::MappingAPI *native_mapping_api() {
-    static const byom::MappingAPI api{create_mapping, derive_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
+    static const byom::MappingAPI api{
+        byom::coefficient_mapping, derive_mapping, compile_mapping, prepare_mapping, evaluate_mapping,
         [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingScratch& s, double* out) {
             p->refresh(v, s, out);
         },
-        destroy_mapping, mapping_output_groups,
+        mapping_output_groups,
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->prepare(c); },
         [](const byom::MappingPlan* p, byom::MappingCursor& c) { p->reset(c); },
         [](const byom::MappingPlan* p, const byom::Vec& v, byom::MappingCursor& c, int r, Eigen::Ref<byom::Mat> out) {
@@ -152,6 +145,7 @@ const byom::MappingAPI *native_mapping_api() {
         [](const byom::MappingPlan* p, const std::string& name, const std::vector<int>& varying) {
             return p->share(name, varying);
         },
+        byom_r::observation_likelihood,
         [](const byom::MappingPlan* p) { return p->differentiable(); },
         [](const byom::MappingPlan* p, byom::MappingScratch& s, const double* seed, byom::Vec& g) {
             p->pullback(s, seed, g);
@@ -172,7 +166,7 @@ List byom_r::coefficient_report(const byom::Model& model, const List& spec) {
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_11", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_13", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]

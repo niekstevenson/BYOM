@@ -15,7 +15,27 @@ struct LinkTransform {
     Link link = Link::Identity;
     double offset = 0.0, scale = 1.0;
     void validate() const;
-    double apply(double value) const;
+    bool identity() const { return link == Link::Identity && scale == 1 && offset == 0; }
+    double apply(double x) const {
+        if (scale == 0) return offset;
+        switch (link) {
+            case Link::Identity: break;
+            case Link::Exp: x = std::exp(x); break;
+            case Link::Probit: x = 0.5 * std::erfc(-x / std::sqrt(2.0)); break;
+            case Link::Logit: x = logistic(x); break;
+        }
+        return offset + scale * x;
+    }
+    double derivative(double x) const {
+        if (scale == 0) return 0;
+        switch (link) {
+            case Link::Identity: return scale;
+            case Link::Exp: return scale * std::exp(x);
+            case Link::Probit: return scale * 0.3989422804014327 * std::exp(-0.5*x*x);
+            case Link::Logit: return scale * logistic(x) * logistic(-x);
+        }
+        return 0;
+    }
 };
 
 // Scalar expressions use slots resolved once when the formula is prepared.
@@ -84,6 +104,7 @@ struct DerivedParameter {
 };
 
 struct MappingScratch {
+    bool linear_outputs = false;
     std::shared_ptr<ProposalBatch> proposal;
     std::vector<Mat> inputs, outputs, adjoints;
     Vec partial;
@@ -119,6 +140,8 @@ struct MappingOperation {
     bool varying = false;
     // Equal inputs give equal outputs within one evaluation, even when the workspace changes.
     bool compact_varying = false;
+    // For a fixed state the output is affine in the standardized signal.
+    bool affine_signal = false;
     std::function<void(const Mat&, const Mat&, Eigen::Ref<Mat>, void*)> reverse;
 };
 
@@ -208,6 +231,8 @@ public:
             if (operations[bound_[i].declaration].name == name) return i;
         throw std::invalid_argument("Unknown mapping operation: " + name);
     }
+    // Terminal links that can be evaluated outside the mapping for quadrature.
+    const auto& signal_links() const { return signal_links_; }
     bool differentiable() const;
     void pullback(MappingScratch& scratch, const double* seed, Vec& gradient) const;
     Mat evaluate(const Vec& coefficients) const;
@@ -224,9 +249,10 @@ private:
         std::vector<int> representatives, row_index;
         MappingFunction apply;
         MappingStep step;
-        bool refresh, varying;
+        bool refresh, varying, terminal = false;
         int declaration;
     };
+    std::vector<std::pair<int, LinkTransform>> signal_links_;
     std::vector<int> varying_ops_, varying_outputs_;
     template<bool Refresh> void run(const Vec&, MappingScratch&, double*) const;
     std::vector<Channel> outputs_;
@@ -245,6 +271,7 @@ inline void multiply_design_column(MappingPlan& plan, const std::string& coeffic
     for (const auto& name : predictors) product.inputs.push_back("data:" + name);
     product.outputs = {product.name};
     product.rowwise = true;
+    product.affine_signal = true;
     product.apply = [](const Mat& in, Eigen::Ref<Mat> out, void*) {
         out.col(0) = in.rowwise().prod();
     };

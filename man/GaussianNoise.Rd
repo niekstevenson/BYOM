@@ -10,11 +10,13 @@ GaussianNoise(column, error_sd = NULL, nodes = NULL)
 \item{error_sd}{Known positive measurement SD, either a number or a column name.
 Omit to model the error SD with the other parameters.}
 
-\item{nodes}{Optional fixed number of quadrature nodes. The default refines a
-nested normal grid from 17 to 513 nodes per trial. Refinement stops early
-when successive log integrals agree within \code{1e-5} above the likelihood floor.
-If a node carries over a quarter of the mass at 513 nodes, refinement
-can continue up to 4097. Use a finer fixed grid to check sharp peaks.}
+\item{nodes}{Optional fixed number of quadrature nodes. The default compares
+11 and 21 nodes centred on the conditional signal mean. It reuses the
+existing nodes and refines each trial until successive log integrals agree
+within \code{1e-4} above the likelihood floor and the first two moments of
+the standardized signal agree within \code{3e-4}. At 641 nodes, only peaks with
+over a quarter of their mass on one node are refined further, up to 5121 nodes.
+Use a finer fixed grid to check sharp peaks.}
 }
 \value{
 A measurement specification for \code{\link{observation_model}} or a provider package.

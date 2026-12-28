@@ -92,7 +92,7 @@ inline std::shared_ptr<Measurement> add_measurement(MappingPlan& plan,
   op.inputs = as<std::vector<std::string>>(m["parameters"]);
   op.outputs = {"data:" + as<std::string>(m["name"])};
   op.phase = MappingPhase::Transform;
-  op.rowwise = op.varying = true;
+  op.rowwise = op.varying = op.affine_signal = true;
   op.prepare = [trials]() { return std::make_shared<SignalWorkspace>(trials); };
   op.apply = [model](const Mat& in, Eigen::Ref<Mat> out, void* state) {
     auto& w = *static_cast<SignalWorkspace*>(state);
@@ -148,15 +148,22 @@ inline std::shared_ptr<Measurement> add_measurement(MappingPlan& plan,
 }
 
 struct QuadratureScratch {
+  // For eta(u) = (1-u) eta(0) + u eta(1), two accumulated gradients
+  // suffice. Nonlinear mappings keep the active node scores for replay.
+  Mat at_zero, at_one;
   IVec used;
-  Vec previous, peak, sum;
+  Vec previous, peak, sum, moment, square, previous_mean, previous_square;
   std::vector<int> trials;
   std::vector<double> weights, gradients;
   std::vector<size_t> offsets, starts;
 
   void reset(int n) {
     used.setZero(n);
-    previous.resize(n);
+    previous.setConstant(n, neg_inf);
+    moment.setZero(n);
+    previous_mean.setZero(n);
+    square.setZero(n);
+    previous_square.setZero(n);
     peak.setConstant(n, -INFINITY);
     sum.setZero(n);
     trials.clear();
@@ -171,12 +178,52 @@ struct QuadratureScratch {
     starts.push_back(gradients.size());
   }
 
-  void add(int t, double w) {
+  template<bool Gradient>
+  void add(int t, double w, double u, const Mat& g, const std::vector<int>& rows,
+           bool active, bool affine) {
     if (w == neg_inf) return;
-    if (w > peak[t]) {
-      sum[t] = sum[t] * std::exp(peak[t] - w) + 1;
-      peak[t] = w;
-    } else sum[t] += std::exp(w - peak[t]);
+    const double a = w > peak[t] ? std::exp(peak[t] - w) : 1;
+    const double b = w > peak[t] ? 1 : std::exp(w - peak[t]);
+    peak[t] = std::max(peak[t], w);
+    sum[t] = a * sum[t] + b;
+    moment[t] = a * moment[t] + b * u;
+    square[t] = a * square[t] + b * u * u;
+    if constexpr (Gradient) {
+      if (!affine) {
+        if (active) save(t,w,g,rows);
+        return;
+      }
+      for (int c = 0; c < g.cols(); ++c)
+        for (int r = rows[t]; r < rows[t+1]; ++r) {
+          const double v = active ? b * g(r,c) : 0;
+          at_zero(r,c) = a * at_zero(r,c) + (1-u) * v;
+          at_one(r,c) = a * at_one(r,c) + u * v;
+        }
+    }
+  }
+
+  // Two grids can agree on mass by chance. Require the first two moments
+  // of the standardized signal to stabilize too, especially near RT bounds.
+  bool refine(int end, double normalizer, double floor, bool last) {
+    bool more = false;
+    for (int t = 0; t < used.size(); ++t) {
+      if (used[t]) continue;
+      const double total = peak[t] + std::log(sum[t]);
+      const double integral = total - normalizer;
+      const double inverse = sum[t] > 0 ? 1 / sum[t] : 0;
+      const double mean = moment[t] * inverse, second = square[t] * inverse;
+      const bool stable = integral > floor + 1e-5 && std::abs(integral - previous[t]) < 1e-4 &&
+        std::abs(mean - previous_mean[t]) < 3e-4 && std::abs(second - previous_square[t]) < 3e-4;
+      // Keep refining concentrated peaks when one node carries over 1/4 of the mass.
+      if (last || stable || (end >= 641 && sum[t] >= 4)) {
+        used[t] = end;
+        peak[t] = total;
+      } else more = true;
+      previous[t] = integral;
+      previous_mean[t] = mean;
+      previous_square[t] = second;
+    }
+    return more;
   }
 
   void save(int t, double w, const Mat& g, const std::vector<int>& rows) {

@@ -20,14 +20,37 @@ inline std::vector<int> observation_offsets(const Rcpp::List& spec, int rows) {
   return x;
 }
 
-// One conditional score per observation. The provider owns its parameter buffer
-// and returns derivatives in observation order (possibly in a different layout).
+// The provider returns one score per observation and gradients in parameter order.
 struct MarginalScratch {
   std::vector<QuadratureScratch> nodes;
   std::vector<Mat> scores;
-  Mat derivative, emissions;
-  Vec weights;
-  Vec partial;
+  Mat derivative, emissions, base, slope, jacobian;
+  Vec weights, partial, gradient;
+
+  // The two basis mappings include every coefficient, design and interaction.
+  // Apply the final link and its derivative at the actual integration node.
+  template<bool Gradient>
+  void project(const std::vector<std::pair<int,LinkTransform>>& links, double u, double* parameters,
+               const std::vector<int>& offsets, const int* done) {
+    for (int c = 0; c < int(links.size()); ++c) {
+      const auto& link = links[c].second;
+      Eigen::Map<Vec> y(parameters + base.rows()*links[c].first, base.rows());
+      if (link.identity()) {
+        y = base.col(c) + u*slope.col(c);
+        continue;
+      }
+      auto transform = [&](int r) {
+        const double x = base(r,c) + u*slope(r,c);
+        y[r] = link.apply(x);
+        if constexpr (Gradient)
+          jacobian(r,c) = link.link == Link::Exp && link.offset == 0 ? y[r] : link.derivative(x);
+      };
+      if (!done) {
+        for (int r = 0; r < y.size(); ++r) transform(r);
+      } else for (int t = 0; t+1 < int(offsets.size()); ++t)
+        if (!done[t]) for (int r = offsets[t]; r < offsets[t+1]; ++r) transform(r);
+    }
+  }
 };
 
 struct Marginal {
@@ -35,6 +58,7 @@ struct Marginal {
   std::shared_ptr<Markov> hmm;
   int signal_index = -1, state_index = -1;
   std::vector<int> offsets;
+  std::vector<std::pair<int,LinkTransform>> links;
   Vec counts;
   int coefficients = 0;
 
@@ -72,13 +96,10 @@ struct Marginal {
       state_index = plan.operation_index("hmm");
       hmm->bind(plan.operation_rows(state_index));
     }
-    if (measurement) signal_index = plan.operation_index("measurement");
-  }
-
-  void observations(const std::vector<int>& rows, const std::vector<int>& multiplicity) {
-    offsets = rows;
-    counts = Eigen::Map<const IVec>(multiplicity.data(), multiplicity.size()).cast<double>();
-    if (int(offsets.size()) != counts.size()+1) throw std::invalid_argument("Incomplete observation layout");
+    if (measurement) {
+      signal_index = plan.operation_index("measurement");
+      links = plan.signal_links();
+    }
   }
 
   template<class Scratch> SignalWorkspace* signal(Scratch& s) const {
@@ -100,13 +121,15 @@ struct Marginal {
   // mapping channels and stop refining observations independently.
   template<bool Gradient, class Map, class Score, class Reverse>
   double evaluate(MappingScratch& scratch, MarginalScratch& work, const Quadrature* grid,
-                  double floor, std::vector<double>& ll, Vec* gradient,
+                  double floor, std::vector<double>& ll, Vec* gradient, double* parameters,
                   Map map, Score score, Reverse reverse) const {
     auto* z = signal(scratch);
     const int n = counts.size();
     auto* chain = states(scratch);
     const int K = chain ? hmm->k : 1;
+    const bool affine = !links.empty();
     if (z) z->condition = true;
+    scratch.linear_outputs = affine;
     if (chain) {
       chain->prepare = true;
       work.emissions.resize(n,K);
@@ -120,42 +143,60 @@ struct Marginal {
       if (z) {
         auto& q = work.nodes[Gradient ? state : 0];
         q.reset(n);
+        const int rows = offsets.back();
+        if (affine) {
+          work.base.resize(rows,links.size());
+          work.slope.resize(rows,links.size());
+          if constexpr (Gradient) work.jacobian.resize(rows,links.size());
+          z->node = 0;
+          map(state == 0);
+          z->condition = false;
+          for (int c = 0; c < int(links.size()); ++c)
+            work.base.col(c) = Eigen::Map<Vec>(parameters + rows*links[c].first,rows);
+          z->node = 1;
+          map(false);
+          for (int c = 0; c < int(links.size()); ++c) {
+            Eigen::Map<const Vec> at_one(parameters + rows*links[c].first,rows);
+            // Equal infinite constants (e.g. log zero) have zero slope.
+            const auto base = work.base.col(c);
+            work.slope.col(c) = (at_one.array() == base.array()).select(0., at_one - base);
+          }
+        }
         int k = 0;
         for (int j = 0; j < int(grid->ends.size()); ++j) {
           const int end = grid->ends[j];
+          const int* finished = j >= 2 ? q.used.data() : nullptr;
           for (; k < end; ++k) {
             z->node = grid->nodes[k];
-            map(k == 0 && state == 0);
-            z->condition = false;
-            score(j >= 2 ? q.used.data() : nullptr);
-            if constexpr (Gradient) q.begin();
+            if (!affine) {
+              map(k == 0 && state == 0);
+              z->condition = false;
+            } else work.project<Gradient>(links, z->node, parameters, offsets, finished);
+            score(finished);
+            if constexpr (Gradient) {
+              for (int c = 0; c < int(links.size()); ++c) {
+                const auto& [column, link] = links[c];
+                if (!link.identity())
+                  work.derivative.col(column).array() *= work.jacobian.col(c).array();
+              }
+              if (!affine) q.begin();
+              else if (!k) {
+                q.at_zero.setZero(rows,work.derivative.cols());
+                q.at_one.setZero(rows,work.derivative.cols());
+              }
+            }
             for (int t = 0; t < n; ++t) {
               if (q.used[t]) continue;
               const bool active = std::isfinite(ll[t]) && ll[t] > floor;
               const double w = grid->log_weights[k] + (active ? ll[t] : floor);
-              q.add(t, w);
-              if constexpr (Gradient) if (active) q.save(t, w, work.derivative, offsets);
+              q.add<Gradient>(t,w,z->node,work.derivative,offsets,active,affine);
             }
           }
-          bool done = true;
-          for (int t = 0; t < n; ++t) {
-            if (q.used[t]) continue;
-            const double total = q.peak[t] + std::log(q.sum[t]);
-            const double integral = total - grid->normalizer[j];
-            // A flat floor can hide a narrow peak. Refine concentrated peaks
-            // beyond the ordinary grid while one node carries over 1/4 of the mass.
-            const bool stable = j && std::abs(integral - q.previous[t]) < 1e-5 && integral > floor + 1e-5;
-            if (stable || (end >= 513 && q.sum[t] >= 4) || j+1 == int(grid->ends.size())) {
-              q.used[t] = end;
-              q.peak[t] = total;
-            } else done = false;
-            q.previous[t] = integral;
-          }
-          if (done) break;
+          if (!q.refine(end, grid->normalizer[j], floor, j+1 == int(grid->ends.size()))) break;
         }
         for (int t = 0; t < n; ++t)
           ll[t] = z->trials[measurement->trial(t)].log_density + q.previous[t];
-        if constexpr (Gradient) q.offsets.push_back(q.trials.size());
+        if constexpr (Gradient) if (!affine) q.offsets.push_back(q.trials.size());
       } else {
         map(state == 0);
         score(nullptr);
@@ -172,6 +213,7 @@ struct Marginal {
     else for (int t = 0; t < n; ++t) result += counts[t] * ll[t];
     if constexpr (Gradient) {
       if (!std::isfinite(result)) {
+        scratch.linear_outputs = false;
         gradient->setZero(coefficients);
         return result;
       }
@@ -184,17 +226,23 @@ struct Marginal {
             if (hmm->scored[t] >= 0) work.weights[hmm->scored[t]] = chain->probabilities(t,state);
         }
         const Vec& weights = chain ? work.weights : counts;
-        const int steps = z ? int(work.nodes[state].starts.size()) : 1;
+        const int steps = !z ? 1 : affine ? 2 : int(work.nodes[state].starts.size());
         for (int i = steps-1; i >= 0; --i) {
           const bool last = state == K-1 && i+1 == steps;
           // Reverse the recording once per weighted state and the transition
           // probabilities once per sequence, including flat responses.
           if (chain) chain->seed = last && !hmm->fixed.size() ? &chain->edge_gradient : nullptr;
-          if (z) {
+          if (z) z->counts = i == 0 ? weights.data() : nullptr;
+          if (affine) {
+            auto& q = work.nodes[state];
+            z->node = i;
+            work.derivative.swap(i ? q.at_one : q.at_zero);
+            for (int t = 0; t < n; ++t)
+              work.derivative.middleRows(offsets[t],offsets[t+1]-offsets[t]) *= weights[t]/q.sum[t];
+          } else if (z) {
             const auto& q = work.nodes[state];
             if (!last && i && q.offsets[i] == q.offsets[i+1]) continue;
             z->node = grid->nodes[i];
-            z->counts = i == 0 ? weights.data() : nullptr;
             q.restore(i, work.derivative, offsets, weights);
           } else {
             work.derivative.swap(work.scores[state]);
@@ -207,8 +255,37 @@ struct Marginal {
         }
       }
     }
+    scratch.linear_outputs = false;
     return result;
   }
+};
+
+// Native model packages can supply compiled plans with their own operations.
+// A factor with no scored observations has an empty index and contributes zero.
+struct ObservationModel {
+  struct Factor {
+    MappingPlan plan;
+    Marginal latent;
+    std::vector<int> index;
+
+    // Without a global index, the provider owns a compact table per factor.
+    void observations(std::vector<int> offsets, const std::vector<int>& counts) {
+      if (index.empty()) {
+        index.resize(counts.size());
+        std::iota(index.begin(), index.end(), 0);
+      }
+      if (index.size() != counts.size() || offsets.size() != counts.size()+1)
+        throw std::invalid_argument("Inconsistent observation layout");
+      latent.offsets = std::move(offsets);
+      const Eigen::Map<const IVec> weights(counts.data(), counts.size());
+      if (latent.measurement || latent.hmm || !weights.isOnes())
+        latent.counts = weights.cast<double>();
+    }
+  };
+  Observations obs;
+  Vec coefficients;
+  std::vector<Factor> factors;
+  std::unique_ptr<Quadrature> grid;
 };
 
 } // namespace byom

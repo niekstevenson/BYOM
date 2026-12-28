@@ -5,11 +5,14 @@ GaussianNoise <- function(column, error_sd = NULL, nodes = NULL) {
       !(is.numeric(error_sd) && length(error_sd) == 1L && is.finite(error_sd) && error_sd > 0))
     stop("Supply a positive error SD or the name of its column.")
   if (is.null(nodes)) {
-    # Insert midpoints, retaining each earlier node and likelihood value.
-    steps <- 16L * 2^(0:8)
-    grid <- lapply(steps, function(n) seq(-8, 8, length.out = n + 1L))
+    # A sinh grid concentrates nodes near the conditional mean. Each
+    # refinement adds only midpoints. The constant Jacobian factor cancels.
+    steps <- 10L * 2^(0:9)
+    grid <- lapply(steps, function(n) seq(-1.5, 1.5, length.out = n + 1L))
     for (i in 2:length(grid)) grid[[i]] <- grid[[i]][seq(2L, steps[i], 2L)]
-    x <- unlist(grid)
+    u <- unlist(grid)
+    x <- 8 * sinh(u) / sinh(1.5)
+    log_weights <- log(cosh(u)) - x^2 / 2
     ends <- steps + 1L
   } else {
     if (!is.numeric(nodes) || length(nodes) != 1L || !is.finite(nodes) || nodes < 2 || nodes != floor(nodes))
@@ -17,8 +20,8 @@ GaussianNoise <- function(column, error_sd = NULL, nodes = NULL) {
     limit <- min(8, sqrt(pi * nodes))
     x <- ((seq_len(nodes) - .5) / nodes * 2 - 1) * limit
     ends <- nodes
+    log_weights <- -x^2 / 2
   }
-  log_weights <- -x^2 / 2
   structure(list(column = column, error = error_sd, nodes = x, ends = ends,
                  log_weights = log_weights, normalizer = log(cumsum(exp(log_weights))[ends])),
             class = "byom_measurement")
