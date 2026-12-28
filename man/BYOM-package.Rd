@@ -13,6 +13,9 @@ Use \code{\link{byom_model}} to describe your design. A formula for each
 model parameter specifies its predictors and which effects vary across
 participants, items or other grouping factors. Use \code{\link{mixed}}
 to specify a different regression for each grouping factor.
+For a conditional likelihood that scores one observation at a time,
+\code{\link{observation_model}} can integrate a noisy predictor from
+\code{\link{GaussianNoise}} or a hidden state from \code{\link{hmm}}.
 Use \code{\link{sample_prior}}
 to see what your priors imply. To fit the model, supply a likelihood and
 call \code{\link{sample_mcmc}}. Use \code{\link{draws}} to explore the

@@ -169,9 +169,11 @@ mixed <- function(...) {
         fixed[[p]] <- cbind(A[, seq_len(j - 1L), drop = FALSE], X * A[, j],
                             A[, seq_len(ncol(A)) > j, drop = FALSE])
       }
+      base <- attr(fixed, "multipliers")[[col]]
+      if (length(base)) attr(fixed, "multipliers")[[col]] <- NULL
       mul <- attr(reg, "multipliers")
       for (j in seq_along(labels)) {
-        vars <- c(attr(fixed, "multipliers")[[col]], mul[[colnames(reg[[name]])[j]]])
+        vars <- c(base, mul[[colnames(reg[[name]])[j]]])
         if (length(vars)) attr(fixed, "multipliers")[[labels[j]]] <- vars
       }
     }

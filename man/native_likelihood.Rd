@@ -7,6 +7,8 @@ A likelihood provider evaluates the log likelihood of your observations
 for proposed parameter values. When a model package supplies a provider,
 pass it directly to \code{\link{byom_model}} or \code{\link{coefficient_model}}.
 Use \code{native_likelihood()} to wrap a provider you write in C++.
+If your function takes mapped parameters and returns one conditional score
+per observation, see \code{\link{observation_model}}.
 }
 \usage{
 native_likelihood(pointer, observations = NULL, rebuild = NULL)

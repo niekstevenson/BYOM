@@ -143,6 +143,7 @@ byom_graph <- function(response_names, factors, fixed = list(), random = list(),
   compiled$fixed_terms <- NULL
   if (length(plan$groups)) graph$joint <- plan$groups
   graph$dynamic <- plan$dynamic
+  graph$dynamic_parameters <- plan$dynamic_parameters
   vars <- setdiff(names(graph$design_data), graph$grouping_variables)
   predictors <- lapply(parameters, function(p)
     as.character(if (is.null(plan)) vars else intersect(vars, plan$predictors[[p]])))

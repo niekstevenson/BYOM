@@ -69,6 +69,10 @@ cpp_hypothesis_covariance <- function(graph, draws, block, index, selection, H0,
     .Call(`_BYOM_cpp_hypothesis_covariance`, graph, draws, block, index, selection, H0, seed)
 }
 
+cpp_observations <- function(spec, specs, data, pointer, mode) {
+    .Call(`_BYOM_cpp_observations`, spec, specs, data, pointer, mode)
+}
+
 cpp_prior <- function(graph, iterations, seed, effects) {
     .Call(`_BYOM_cpp_prior`, graph, iterations, seed, effects)
 }
@@ -99,5 +103,9 @@ cpp_predict <- function(graph, pointers, draws, indices, selected, seed, cores) 
 
 cpp_sbc_lower <- function(n, level) {
     .Call(`_BYOM_cpp_sbc_lower`, n, level)
+}
+
+cpp_state_probabilities <- function(graph, draws, provider) {
+    .Call(`_BYOM_cpp_state_probabilities`, graph, draws, provider)
 }
 

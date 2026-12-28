@@ -77,7 +77,7 @@ coefficient <- function(mean, sd) {
     intercept <- which(!dynamic & colSums(X[, -1L, drop = FALSE] != 1) == 0L)
     i <- match(if (length(group)) group else p, graph$response_names)
     links <- graph$parameter_links[i]
-    direct <- any(dynamic) ||
+    direct <- any(graph$response_names[i] %in% graph$dynamic_parameters) ||
       any(vapply(i, function(j) .has_post_transform(graph, j), TRUE)) ||
       !all(vapply(links, identical, TRUE, links[[1L]]))
     layout[[p]] <- list(X = X, W = W, B = B, labels = labels, columns = active,
@@ -170,7 +170,7 @@ print.byom_prior_template <- function(x, ...) {
     fields <- vapply(names(value), function(k) entry(k, value[[k]]), "")
     paste0(key(p), " = list(\n    ", paste(fields, collapse = ",\n    "), "\n  )")
   }, "")
-  cat("prior(", deparse1(attr(x, "model")), ",\n  ", paste(lines, collapse = ",\n  "), "\n)\n", sep = "")
+  cat("prior(model = ", deparse1(attr(x, "model")), ",\n  ", paste(lines, collapse = ",\n  "), "\n)\n", sep = "")
   labels <- unique(unlist(attr(x, "labels"), use.names = FALSE))
   for (label in labels[grepl(" - ", labels, fixed = TRUE)]) cat("#", label, "\n")
   invisible(x)

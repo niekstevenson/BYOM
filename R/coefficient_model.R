@@ -88,6 +88,8 @@ coefficient_model <- function(designs = NULL, data, group = NULL, likelihood = N
     dynamic <- unique(unlist(multipliers, use.names = FALSE))
     formulas$predictors <- lapply(formulas$predictors, setdiff, y = dynamic)
     formulas$dynamic <- names(multipliers)
+    formulas$dynamic_parameters <- names(Filter(function(x)
+      any(colnames(x) %in% names(multipliers)), designs))
   }
   if (structured) {
     formulas <- design_formulas(formulas)

@@ -158,7 +158,7 @@ void MappingPlan::compile() {
                 throw std::invalid_argument("A varying predictor cannot feed an ordered operation: " + operation.name);
             varying_ops_.push_back(bound_.size());
         }
-        if (bound.refresh && !operation.varying) {
+        if (bound.refresh && (!operation.varying || operation.compact_varying)) {
             std::map<std::vector<uint64_t>, int> unique;
             for (int row = 0; row < rows; ++row) {
                 std::vector<uint64_t> key;
@@ -497,7 +497,11 @@ void MappingPlan::pullback(MappingScratch& s, const double* seed, Vec& gradient)
     // Keep invariant outputs available for refresh. Ordinary mappings can
     // reuse the forward buffer as soon as the likelihood has been evaluated.
     auto& adj = varying_ops_.empty() ? s.outputs : s.adjoints;
-    if (adj.empty()) adj = s.outputs;
+    if (adj.empty()) {
+        adj.resize(s.outputs.size());
+        for (std::size_t k = 0; k < adj.size(); ++k)
+            adj[k].resize(s.outputs[k].rows(), s.outputs[k].cols());
+    }
     for (auto& a : adj) a.setZero();
     gradient.setZero(coefficient_names.size());
     auto add = [&](const Channel& c, int row, double value) {

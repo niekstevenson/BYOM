@@ -29,7 +29,7 @@ struct MappingAPI {
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_10"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_11"));
     return *accessor();
 }
 

@@ -169,8 +169,9 @@ design_formulas <- function(formulas) {
 
 # Return ordinary matrices with shared coefficient names. Only the small
 # predictor frame for the current joint formula is stacked.
-design_matrices <- function(formulas, data, contrasts = list(), dynamic = character()) {
+design_matrices <- function(formulas, data, contrasts = list(), dynamic = character(), states = NULL) {
   plan <- design_formulas(formulas)
+  if (length(states)) return(.state_matrices(plan, data, contrasts, dynamic, states))
   if (length(plan$mixed)) return(.mixed_matrices(plan, data, contrasts, dynamic))
   .matrices(plan, data, contrasts, dynamic)
 }

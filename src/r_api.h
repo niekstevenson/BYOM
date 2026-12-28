@@ -1,6 +1,7 @@
 #pragma once
 #include <Rcpp.h>
 #include <byom/model.hpp>
+#include <byom/coefficient_model.hpp>
 
 // Shared conversions for the thin R interfaces. Numerical work stays in the core.
 namespace byom_r {
@@ -29,6 +30,7 @@ struct DrawArray {
     }
 };
 
+std::vector<byom::ParameterDesign> read_designs(const Rcpp::List&);
 byom::Mat matrix(SEXP);
 byom::Vec vector(SEXP);
 byom::DataFrame data_frame(SEXP);

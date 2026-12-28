@@ -117,6 +117,8 @@ struct MappingOperation {
     // A provider can vary a row-wise operation's workspace between evaluations.
     // Reverse receives the forward inputs and output adjoints, then writes input adjoints.
     bool varying = false;
+    // Equal inputs give equal outputs within one evaluation, even when the workspace changes.
+    bool compact_varying = false;
     std::function<void(const Mat&, const Mat&, Eigen::Ref<Mat>, void*)> reverse;
 };
 
@@ -200,6 +202,7 @@ public:
     // Reuse the previous evaluation at unchanged coefficients. Only descendants
     // of varying operations are recomputed, into the same output buffer.
     void refresh(const Vec& coefficients, MappingScratch& scratch, double* output) const;
+    const std::vector<int>& operation_rows(int index) const { return bound_[index].row_index; }
     int operation_index(const std::string& name) const {
         for (int i = 0; i < int(bound_.size()); ++i)
             if (operations[bound_[i].declaration].name == name) return i;

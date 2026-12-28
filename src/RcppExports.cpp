@@ -252,6 +252,21 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_observations
+SEXP cpp_observations(List spec, List specs, Rcpp::DataFrame data, SEXP pointer, std::string mode);
+RcppExport SEXP _BYOM_cpp_observations(SEXP specSEXP, SEXP specsSEXP, SEXP dataSEXP, SEXP pointerSEXP, SEXP modeSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type spec(specSEXP);
+    Rcpp::traits::input_parameter< List >::type specs(specsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::DataFrame >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type pointer(pointerSEXP);
+    Rcpp::traits::input_parameter< std::string >::type mode(modeSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_observations(spec, specs, data, pointer, mode));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_prior
 Rcpp::List cpp_prior(Rcpp::List graph, int iterations, double seed, bool effects);
 RcppExport SEXP _BYOM_cpp_prior(SEXP graphSEXP, SEXP iterationsSEXP, SEXP seedSEXP, SEXP effectsSEXP) {
@@ -364,6 +379,19 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_state_probabilities
+Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, Rcpp::List provider);
+RcppExport SEXP _BYOM_cpp_state_probabilities(SEXP graphSEXP, SEXP drawsSEXP, SEXP providerSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type draws(drawsSEXP);
+    Rcpp::traits::input_parameter< Rcpp::List >::type provider(providerSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_state_probabilities(graph, draws, provider));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_assessment_scores", (DL_FUNC) &_BYOM_cpp_assessment_scores, 9},
@@ -383,6 +411,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_probit_moments", (DL_FUNC) &_BYOM_cpp_probit_moments, 2},
     {"_BYOM_cpp_hypothesis_normal", (DL_FUNC) &_BYOM_cpp_hypothesis_normal, 5},
     {"_BYOM_cpp_hypothesis_covariance", (DL_FUNC) &_BYOM_cpp_hypothesis_covariance, 7},
+    {"_BYOM_cpp_observations", (DL_FUNC) &_BYOM_cpp_observations, 5},
     {"_BYOM_cpp_prior", (DL_FUNC) &_BYOM_cpp_prior, 4},
     {"_BYOM_cpp_pack_covariance", (DL_FUNC) &_BYOM_cpp_pack_covariance, 1},
     {"_BYOM_cpp_covariance_parameters", (DL_FUNC) &_BYOM_cpp_covariance_parameters, 2},
@@ -391,6 +420,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {"_BYOM_cpp_predict", (DL_FUNC) &_BYOM_cpp_predict, 7},
     {"_BYOM_cpp_sbc_lower", (DL_FUNC) &_BYOM_cpp_sbc_lower, 2},
+    {"_BYOM_cpp_state_probabilities", (DL_FUNC) &_BYOM_cpp_state_probabilities, 3},
     {NULL, NULL, 0}
 };
 

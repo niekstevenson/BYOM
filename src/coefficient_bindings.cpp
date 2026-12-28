@@ -1,5 +1,4 @@
 #include "r_api.h"
-#include <byom/coefficient_model.hpp>
 #include <byom/mapping_api.hpp>
 #include <byom/expression.hpp>
 #include <set>
@@ -46,7 +45,9 @@ std::vector<std::string> axis_names(SEXP value, int axis) {
     return Rf_isNull(dn[axis]) ? std::vector<std::string>{}
                                : as<std::vector<std::string>>(dn[axis]);
 }
-std::vector<byom::ParameterDesign> read_designs(const List &values) {
+} // namespace
+
+std::vector<byom::ParameterDesign> byom_r::read_designs(const List &values) {
     auto labels = names(values);
     if (labels.size() != size_t(values.size()))
         stop("designs must be a named list");
@@ -55,6 +56,8 @@ std::vector<byom::ParameterDesign> read_designs(const List &values) {
         result.push_back({labels[j], axis_names(values[j], 1), matrix(values[j])});
     return result;
 }
+
+namespace {
 byom::MappingPlan *create_mapping(const std::vector<std::string> &coefficients,
                                   const std::vector<byom::ParameterDesign> &designs,
                                   const std::vector<byom::LinkTransform> &links,
@@ -169,7 +172,7 @@ List byom_r::coefficient_report(const byom::Model& model, const List& spec) {
 
 // [[Rcpp::init]]
 void register_mapping_api(DllInfo *) {
-    R_RegisterCCallable("BYOM", "mapping_api_10", reinterpret_cast<DL_FUNC>(&native_mapping_api));
+    R_RegisterCCallable("BYOM", "mapping_api_11", reinterpret_cast<DL_FUNC>(&native_mapping_api));
 }
 
 // [[Rcpp::export]]

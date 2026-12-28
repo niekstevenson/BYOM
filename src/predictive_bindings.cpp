@@ -1,5 +1,6 @@
 #include "r_api.h"
 #include <byom/api.hpp>
+#include <byom/hmm.hpp>
 #include <byom/parallel.hpp>
 
 using namespace Rcpp;
@@ -230,4 +231,46 @@ Rcpp::IntegerVector cpp_sbc_lower(int n, double level) {
         } else right = tail;
     }
     return best;
+}
+
+// Average smoothed state probabilities without materializing a trial x draw array.
+// [[Rcpp::export]]
+Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, Rcpp::List provider) {
+    SEXP pointer = provider["pointer"];
+    if (!R_ExternalPtrAddr(pointer) && !Rf_isNull(provider["rebuild"])) {
+        provider = Rcpp::Function(provider["rebuild"])();
+        pointer = provider["pointer"];
+    }
+    SEXP addr = Rf_getAttrib(pointer, Rf_install("smoother"));
+    if (TYPEOF(addr) != EXTPTRSXP || R_ExternalPtrTag(addr) != Rf_install("BYOM::Smoother") ||
+        !R_ExternalPtrAddr(addr)) stop("Supply a model fitted with hmm().");
+    XPtr<Smoother> smoother(addr);
+    auto model = model_value(graph, ModelUse::Evaluation);
+    FactorDesigns designs(model);
+    FactorDesigns::Scratch scratch;
+    DrawArray fixed(draws["fixed"],model.fixed_dimension);
+    int n = fixed.chains * fixed.iterations;
+    std::vector<Mat> total(model.factor_count());
+    Mat row;
+    for (int i = 0; i < n; i += 128) {
+        checkUserInterrupt();
+        Mat packed = joint_draws(model, draws, seq(i+1,std::min(i+128,n)), IntegerVector(), 0);
+        for (int f = 0; f < model.factor_count(); ++f) {
+            auto& factor = model.factors[f];
+            if (!factor.observations) continue;
+            const auto& inputs = designs.inputs(f,packed,scratch);
+            for (int j = 0; j < inputs.rows(); ++j) {
+                row = inputs.row(j);
+                smoother->accumulate(factor.data_index,row,total[f]);
+            }
+        }
+    }
+    List result;
+    for (auto& values : total) {
+        values /= n;
+        NumericMatrix probs(values.rows(), values.cols(), values.data());
+        if (values.cols()) colnames(probs) = wrap(smoother->labels);
+        result.push_back(probs);
+    }
+    return result;
 }

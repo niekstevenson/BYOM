@@ -12,7 +12,7 @@ Use \code{derive()} for an exact relationship between parameters.
 \usage{
 derive(formula, scale = c("linear", "natural"))
 design_formulas(formulas)
-design_matrices(formulas, data, contrasts = list(), dynamic = character())
+design_matrices(formulas, data, contrasts = list(), dynamic = character(), states = NULL)
 }
 \arguments{
 \item{formula}{A definition such as \code{gap ~ late - early}.}
@@ -24,6 +24,9 @@ the result as the final value, applying no further link.}
 matrices include each coefficient column once. Pass the complete result to
 \code{\link{coefficient_model}} to retain the fixed and random effects.}
 \item{data}{One row per observation, with the predictors named on the right.}
+\item{states}{For provider authors, the ordered labels from \code{\link{hmm}}.
+The design stores the state contrasts as multipliers so each observation
+can be evaluated under every state without duplicating its outcome.}
 \item{dynamic}{Numeric predictors supplied by a native mapping during fitting or simulation. The returned
 matrices contain the weights with these predictors set to one. The
 \code{multipliers} attribute lists the predictors to multiply into each
