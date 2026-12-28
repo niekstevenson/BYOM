@@ -390,6 +390,9 @@ SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan,
             Rcpp::stop("Partial holdouts require a native pointwise callback");
         (*parts)[p.factor]=std::move(p);
     }
+    std::vector<const MappingPlan*> plans;
+    for (const auto& f : model.factors)
+        plans.push_back(byom_r::observation_plan((*providers)[f.evaluator], f.data_index));
     auto score=[providers,parts,offset,factors=std::move(model.factors)](int f,const Mat& rows,int worker)->Vec {
         const auto& factor=factors[f];
         const auto& provider=(*providers)[factor.evaluator];
@@ -402,7 +405,7 @@ SEXP cpp_assessment_mask(Rcpp::List graph, Rcpp::List pointers, Rcpp::List plan,
         return out;
     };
     auto callback=new Likelihood;
-    callback->evaluate=[score](int f,const Mat& rows){return score(f,rows,-1);};
+    callback->evaluate=byom_r::MaskedScore{score,std::move(plans)};
     callback->prepare=[providers](int cores){for(auto& p:*providers) if(p.prepare) p.prepare(cores);};
     if(std::all_of(providers->begin(),providers->end(),[](const auto& p){return bool(p.evaluate_worker);}))
         callback->evaluate_worker=[score](int f,const Mat& rows,int worker){return score(f,rows,worker);};

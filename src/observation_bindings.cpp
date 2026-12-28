@@ -183,9 +183,22 @@ struct Provider : ObservationModel {
         return values;
     }
 };
+struct ObservationScore {
+    std::shared_ptr<Provider> provider;
+    Vec operator()(int f, const Mat& x) const { return provider->score(f, x, -1); }
+};
 } // namespace
 
 namespace byom_r {
+// Only BYOM's own evaluator guarantees that all inputs pass through this plan.
+const MappingPlan* observation_plan(const Likelihood& likelihood, int f) {
+    if (auto mask = likelihood.evaluate.target<MaskedScore>()) return mask->plans.at(f);
+    auto score = likelihood.evaluate.target<ObservationScore>();
+    if (!score) return nullptr;
+    const auto& factor = score->provider->factors.at(f);
+    return factor.index.empty() ? nullptr : &factor.plan;
+}
+
 SEXP observation_simulator(ObservationModel&& model) {
     if (!model.obs.simulate && !model.obs.sequence) stop("This observation provider has no simulator.");
     auto s = std::make_unique<Simulator>();
@@ -221,7 +234,7 @@ SEXP observation_likelihood(ObservationModel&& model) {
     p->prepare(1);
     auto l = std::make_unique<Likelihood>();
     l->prepare = [p](int n) { p->prepare(n); };
-    l->evaluate = [p](int f, const Mat& x) { return p->score(f,x,-1); };
+    l->evaluate = ObservationScore{p};
     l->evaluate_worker = [p](int f, const Mat& x, int w) { return p->score(f,x,w); };
     if (std::any_of(p->factors.begin(), p->factors.end(), [](const auto& f) { return f.plan.shared_history(); }))
         l->propose = [p](int f, const Mat& x, int w, const ProposalBatch& batch) {

@@ -7,6 +7,13 @@
 namespace byom { struct ObservationModel; struct Simulator; }
 namespace byom_r {
 SEXP observation_likelihood(byom::ObservationModel&&);
+// A holdout only changes the weights of the original observations.
+struct MaskedScore {
+    std::function<byom::Vec(int,const byom::Mat&,int)> score;
+    std::vector<const byom::MappingPlan*> plans;
+    byom::Vec operator()(int f, const byom::Mat& rows) const { return score(f,rows,-1); }
+};
+const byom::MappingPlan* observation_plan(const byom::Likelihood&, int);
 SEXP observation_simulator(byom::ObservationModel&&);
 std::vector<byom::Mat> simulate_observations(const byom::Simulator&, const std::vector<byom::Mat>&, uint64_t, int);
 inline uint64_t checked_seed(double seed) {
@@ -43,7 +50,8 @@ Rcpp::List coefficient_report(const byom::Model&, const Rcpp::List&);
 std::vector<byom::DerivedParameter> read_expressions(SEXP, const std::vector<std::string>&);
 void parameter_options(byom::Model&, const Rcpp::List&);
 enum class ModelUse { Sampling, Evaluation, Reporting, Coefficients, Prior };
-byom::Model model_value(const Rcpp::List&, ModelUse use = ModelUse::Sampling);
+byom::Model model_value(const Rcpp::List&, ModelUse use = ModelUse::Sampling,
+                        const std::vector<byom::Likelihood>& providers = {});
 std::vector<std::string> fixed_names(const byom::Model&);
 std::vector<std::string> effect_names(const byom::Model&);
 std::vector<std::string> covariance_names(const byom::Model&, bool coordinates);

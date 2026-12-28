@@ -90,11 +90,12 @@ void compile_local_blocks(RandomTerm& term) {
 }
 
 // Check each entry in its own units, including exact structural zeros.
-bool same_columns(const Mat& left, const Mat& right) {
+template<class X, class Y>
+bool same_columns(const X& left, const Y& right) {
     for (Eigen::Index i = 0; i < left.size(); ++i) {
-        const double expected = left.data()[i];
+        const double expected = left(i);
         if (!std::isfinite(expected) ||
-            !(std::abs(expected - right.data()[i]) <= tolerance * std::abs(expected)))
+            !(std::abs(expected - right(i)) <= tolerance * std::abs(expected)))
             return false;
     }
     return true;
@@ -120,66 +121,231 @@ bool certify(const std::vector<Mat> &fixed, const RandomTerm &term, const std::v
     return true;
 }
 
-Mat solve_map(const std::vector<Mat>& fixed, const RandomTerm& term, const std::vector<int>& factors) {
-    const int d = term.dimension(), q = fixed.front().cols();
-    if (factors.empty()) return Mat::Zero(d, q);
-    const int n = fixed.front().rows(), rows = n * factors.size();
-    Mat matrix(rows, d), target(rows, q);
-    int start = 0;
-    for (int f : factors) {
-        matrix.middleRows(start, n) = term.design[f];
-        target.middleRows(start, n) = fixed[f];
-        start += n;
+// A single proportional column is common for participant regressions, and
+// remains identifiable as an offset even in a rank-deficient design.
+Mat solve_map(const Mat& Z, const Mat& X, std::vector<bool>& eligible) {
+    Mat H = Mat::Zero(Z.cols(), X.cols());
+    if (!X.rows()) return H;
+    std::vector<int> remaining;
+    for (int j = 0; j < X.cols(); ++j) {
+        if (!eligible[j]) continue;
+        Eigen::Index r;
+        if (!X.col(j).cwiseAbs().maxCoeff(&r)) continue;
+        for (int k = 0; k < Z.cols(); ++k) {
+            if (Z(r,k) == 0) continue;
+            const double scale = X(r,j) / Z(r,k);
+            if (same_columns(X.col(j), Z.col(k) * scale)) {
+                H(k,j) = scale;
+                break;
+            }
+        }
+        if (!H.col(j).isZero(0)) continue;
+        if (Z.row(r).isZero(0)) eligible[j] = false;
+        else remaining.push_back(j);
     }
-    Vec scales(d), targets(q);
-    for (int j = 0; j < d; ++j) {
-        scales[j] = matrix.col(j).cwiseAbs().maxCoeff();
-        if (scales[j] == 0.0)
-            scales[j] = 1.0;
-        matrix.col(j) /= scales[j];
+    if (remaining.empty()) return H;
+    Vec scales = Z.cwiseAbs().colwise().maxCoeff();
+    for (double& x : scales) if (!x) x = 1;
+    Mat A = Z.array().rowwise() / scales.transpose().array();
+    const auto qr = A.completeOrthogonalDecomposition();
+    for (int j : remaining) {
+        const double scale = X.col(j).cwiseAbs().maxCoeff();
+        const Vec target = X.col(j) / scale;
+        Vec h = qr.solve(target);
+        // Refine before checking exact zeros, e.g. a difference of two contrasts.
+        h += qr.solve(Vec(target - A * h));
+        H.col(j) = h.cwiseQuotient(scales) * scale;
+        if (same_columns(X.col(j), Vec(Z * H.col(j)))) continue;
+        h = (h.array().abs() <= tolerance).select(0, h);
+        H.col(j) = h.cwiseQuotient(scales) * scale;
+        if (!same_columns(X.col(j), Vec(Z * H.col(j)))) eligible[j] = false;
     }
-    for (int j = 0; j < q; ++j) {
-        targets[j] = target.col(j).cwiseAbs().maxCoeff();
-        if (targets[j] == 0.0)
-            targets[j] = 1.0;
-        target.col(j) /= targets[j];
+    return H;
+}
+
+struct Offset {
+    std::vector<int> columns;
+    std::vector<Mat> maps;
+    bool mapped = false;
+};
+
+// Only unresolved columns need the (possibly much larger) observation design.
+void resolve_observations(const std::vector<Mat>& fixed, const RandomTerm& term,
+                          const std::vector<Factor>& factors, const std::vector<const MappingPlan*>& plans,
+                          const std::vector<int>& group, const std::vector<int>& remaining,
+                          Mat& H, std::vector<bool>& eligible) {
+    const int n = fixed.front().rows();
+    std::vector<Mat> designs(group.size());
+    int rows = 0;
+    for (size_t i = 0; i < group.size(); ++i) {
+        const int f = group[i];
+        const auto& cols = factors[f].columns;
+        if (plans[f]) designs[i] = plans[f]->input_design(cols.empty() ? n : cols.size());
+        rows += plans[f] ? designs[i].rows() : n;
     }
-    Mat result = matrix.completeOrthogonalDecomposition().solve(target);
-    for (int j = 0; j < q; ++j)
-        result.col(j) *= targets[j];
-    for (int j = 0; j < d; ++j)
-        result.row(j) /= scales[j];
-    if (term.observed.size()) result.bottomRows(term.observed.cols()).setZero();
-    return result;
+    Mat Z(rows, term.dimension()), X(rows, remaining.size());
+    int row = 0;
+    for (size_t i = 0; i < group.size(); ++i) {
+        const int f = group[i];
+        const auto& D = designs[i];
+        const auto& cols = factors[f].columns;
+        const int count = plans[f] ? D.rows() : n;
+        auto z = Z.middleRows(row, count);
+        auto x = X.middleRows(row, count);
+        if (!plans[f]) {
+            z = term.design[f];
+            x = fixed[f](Eigen::all, remaining);
+        } else if (cols.empty()) {
+            z.noalias() = D * term.design[f];
+            x.noalias() = D * fixed[f](Eigen::all, remaining);
+        } else {
+            z.noalias() = D * term.design[f](cols, Eigen::all);
+            x.noalias() = D * fixed[f](cols, remaining);
+        }
+        row += count;
+    }
+    std::vector<bool> valid(remaining.size(),true);
+    Mat mapped = solve_map(Z, X, valid);
+    for (int j = 0; j < int(remaining.size()); ++j) if (valid[j]) {
+        eligible[remaining[j]] = true;
+        H.col(remaining[j]) = mapped.col(j);
+    }
+}
+
+// A column must pass on every factor of every level. Prefer offsets that
+// already preserve raw inputs, even when the observation design has lower rank.
+Offset absorption(const std::vector<Mat>& fixed, const RandomTerm& term,
+                  const std::vector<Factor>& factors = {},
+                  const std::vector<const MappingPlan*>& plans = {}) {
+    const int d = term.dimension(), p = fixed.front().cols(), n = fixed.front().rows();
+    std::vector<bool> active(p), eligible(p, true);
+    std::vector<std::vector<int>> groups(term.levels());
+    for (int f = 0; f < int(fixed.size()); ++f) {
+        const int g = term.membership[f];
+        if (g >= 0) groups[g].push_back(f);
+        for (int j = 0; j < p; ++j) if (!fixed[f].col(j).isZero(0)) {
+            active[j] = true;
+            if (g < 0) eligible[j] = false;
+        }
+    }
+    Offset a;
+    for (int j = 0; j < p; ++j) eligible[j] = eligible[j] && active[j];
+    a.maps.reserve(groups.size());
+    std::vector<bool> before;
+    Mat Z, X;
+    for (const auto& group : groups) {
+        if (std::none_of(eligible.begin(), eligible.end(), [](bool x) { return x; })) return {};
+        if (!plans.empty()) before = eligible;
+        if (group.size() == 1) {
+            const int f = group.front();
+            a.maps.push_back(solve_map(term.design[f], fixed[f], eligible));
+        } else {
+            Z.resize(n * group.size(), d);
+            X.resize(Z.rows(), p);
+            int row = 0;
+            for (int f : group) {
+                Z.middleRows(row, n) = term.design[f];
+                X.middleRows(row, n) = fixed[f];
+                row += n;
+            }
+            a.maps.push_back(solve_map(Z, X, eligible));
+        }
+        if (plans.empty() || eligible == before) continue;
+        std::vector<int> remaining;
+        for (int j = 0; j < p; ++j) if (before[j] && !eligible[j]) remaining.push_back(j);
+        resolve_observations(fixed, term, factors, plans, group, remaining, a.maps.back(), eligible);
+        a.mapped = true;
+    }
+    for (int j = 0; j < p; ++j) if (eligible[j]) a.columns.push_back(j);
+    if (a.columns.empty()) return {};
+    if (int(a.columns.size()) != p)
+        for (auto& H : a.maps) H = H(Eigen::all, a.columns).eval();
+    if (std::all_of(a.maps.begin()+1, a.maps.end(), [&](const Mat& x) { return x == a.maps[0]; })) {
+        a.maps.resize(1);
+    } else if (!a.mapped && int(a.columns.size()) == p) {
+        // Rank-deficient levels can choose different offsets even when a
+        // common solution exists. Preserve it for whole-block transport.
+        Z.resize(n * fixed.size(), d);
+        X.resize(Z.rows(), p);
+        for (int f = 0; f < int(fixed.size()); ++f) {
+            Z.middleRows(n*f,n) = term.design[f];
+            X.middleRows(n*f,n) = fixed[f];
+        }
+        Mat common = solve_map(Z, X, eligible);
+        if (std::all_of(eligible.begin(), eligible.end(), [](bool x) { return x; }))
+            a.maps = {std::move(common)};
+    }
+    return a;
+}
+
+// Assemble one joint conditional even when the formula compiler split the
+// eligible coefficients across several independent prior blocks.
+void append(Centering& a, const RandomTerm& t, int block, const FixedBlock& b,
+            const std::vector<Mat>& maps, const std::vector<int>& subset = {}) {
+    const int start = a.columns.size(), p = maps.front().cols();
+    a.blocks.push_back(block);
+    for (int j = 0; j < p; ++j)
+        a.columns.push_back(b.offset + (subset.empty() ? j : subset[j]));
+    if (a.maps.size() < maps.size()) {
+        Mat common = a.maps.empty() ? Mat(t.dimension(),0) : a.maps[0];
+        a.maps.resize(maps.size(), common);
+    }
+    for (int i = 0; i < int(a.maps.size()); ++i) {
+        auto& H = a.maps[i];
+        H.conservativeResize(Eigen::NoChange, start + p);
+        H.rightCols(p) = maps[maps.size() == 1 ? 0 : i];
+    }
 }
 } // namespace
 
-std::vector<Mat> absorption_maps(const std::vector<Mat> &fixed, const RandomTerm &term) {
-    bool nonzero = false;
-    for (int f = 0; f < static_cast<int>(fixed.size()); ++f) {
-        if (!fixed[f].isZero(0.0)) {
-            nonzero = true;
-            if (term.membership[f] < 0)
-                return {};
-            // No linear combination can fill an absent response channel.
-            for (int p = 0; p < fixed[f].rows(); ++p)
-                if (term.design[f].row(p).isZero(0) && !fixed[f].row(p).isZero(0))
-                    return {};
+std::vector<Mat> absorption_maps(const std::vector<Mat>& fixed, const RandomTerm& term) {
+    auto a = absorption(fixed, term);
+    if (int(a.columns.size()) != fixed.front().cols()) return {};
+    return std::move(a.maps);
+}
+
+void Centering::prepare(const std::vector<FixedBlock>& fixed, const RandomTerm& t) {
+    const int p = columns.size(), d = t.dimension(), G = t.levels();
+    if (changes.empty() && maps.size() == 1 && blocks.size() == 1 && p == fixed[blocks.front()].dimension()) return;
+    int rows = 0;
+    for (int b : blocks) rows += fixed[b].dimension();
+    prior_white.setZero(rows,p);
+    int j = 0, row = 0;
+    for (int index : blocks) {
+        const auto& b = fixed[index];
+        const int first = j;
+        while (j < p && columns[j] < b.offset + b.dimension()) {
+            prior_white(row + columns[j] - b.offset,j) = 1;
+            ++j;
         }
+        auto selection = prior_white.block(row,first,b.dimension(),j-first);
+        b.prior_cholesky.triangularView<Eigen::Lower>().solveInPlace(selection);
+        row += b.dimension();
     }
-    if (!nonzero)
-        return {};
-    std::vector<int> factors;
-    for (int f = 0; f < int(fixed.size()); ++f)
-        if (term.membership[f] >= 0) factors.push_back(f);
-    std::vector<Mat> maps;
-    maps.push_back(solve_map(fixed, term, factors));
-    if (certify(fixed, term, maps)) return maps;
-    std::vector<std::vector<int>> levels(term.levels());
-    for (int f : factors) levels[term.membership[f]].push_back(f);
-    maps.clear();
-    for (const auto& group : levels) maps.push_back(solve_map(fixed, term, group));
-    return certify(fixed, term, maps) ? maps : std::vector<Mat>{};
+
+    // Rotate the level axis once. Only the span of the level-specific
+    // loadings enters the conditional, often just an intercept and a few covariates.
+    if (maps.size() == 1) {
+        projection = Mat::Constant(G, 1, 1 / std::sqrt(double(G)));
+        projected_maps.push_back(maps.front() * std::sqrt(double(G)));
+        return;
+    }
+    Mat weights(G, d*p);
+    for (int g = 0; g < G; ++g)
+        weights.row(g) = Eigen::Map<const Vec>(maps[g].data(), d*p);
+    int n = 0;
+    for (int j = 0; j < weights.cols() && n < G; ++j) {
+        if (weights.col(j).isZero(0)) continue;
+        int k = 0;
+        while (k < n && weights.col(k) != weights.col(j)) ++k;
+        if (k == n) weights.col(n++) = weights.col(j);
+    }
+    if (n == G) return;
+    projection = weights.leftCols(n).householderQr().householderQ() * Mat::Identity(G,n);
+    projected_maps.assign(n, Mat::Zero(d, p));
+    for (int i = 0; i < n; ++i)
+        for (int g = 0; g < G; ++g)
+            projected_maps[i] += projection(g,i) * maps[g];
 }
 
 void Model::observe(int index, std::vector<std::string> labels, Mat measurements,
@@ -299,7 +465,10 @@ void Model::prepare_factors() {
     }
 }
 
-void Model::compile() {
+void Model::compile(const std::vector<const MappingPlan*>& plans) {
+    centering.clear();
+    if (!plans.empty() && plans.size() != factors.size())
+        throw std::invalid_argument("mapping plans must match likelihood factors");
     const int F = factor_count(), P = response_count();
     if (F < 1 || P < 1)
         throw std::invalid_argument("a model needs factors and predictor channels");
@@ -368,12 +537,13 @@ void Model::compile() {
                             throw std::invalid_argument("infinite offsets require a constant-only parameter row");
                 }
     }
-    std::set<std::pair<int, int>> pairs;
+    std::map<std::pair<int,int>,size_t> pairs;
     std::vector<std::string> association_names;
-    for (const auto &association : associations) {
+    for (size_t i = 0; i < associations.size(); ++i) {
+        const auto& association = associations[i];
         if (association.fixed < 0 || association.fixed >= static_cast<int>(fixed.size()) ||
             association.term < 0 || association.term >= static_cast<int>(terms.size()) ||
-            !pairs.emplace(association.fixed, association.term).second ||
+            !pairs.emplace(std::make_pair(association.fixed, association.term), i).second ||
             !certify(fixed[association.fixed].design, terms[association.term], association.maps))
             throw std::invalid_argument("centered association fails predictor identity");
         const auto &term = terms[association.term];
@@ -390,24 +560,50 @@ void Model::compile() {
     // Keep measurement = mean + deviation fixed, including for hand-built graphs.
     for (int b = 0; b < int(fixed.size()); ++b) {
         const int t = measured_term[b];
-        if (t < 0 || !pairs.emplace(b, t).second) continue;
+        if (t < 0 || !pairs.emplace(std::make_pair(b,t), associations.size()).second) continue;
         const int r = fixed[b].dimension();
         Mat map = Mat::Zero(terms[t].dimension(), r);
         map.bottomRows(r).setIdentity();
         associations.push_back({fixed[b].name, b, t, {map}});
         association_names.push_back(fixed[b].name);
     }
-    for (int b = 0; b < static_cast<int>(fixed.size()); ++b)
-        for (int t = 0; t < static_cast<int>(terms.size()); ++t) {
-            if (pairs.count({b, t}))
+    for (int t = 0; t < int(terms.size()); ++t) {
+        const auto& term = terms[t];
+        Centering a{};
+        a.term = t;
+        for (int b = 0; b < int(fixed.size()); ++b) {
+            const auto& block = fixed[b];
+            const auto existing = pairs.find({b,t});
+            if (existing != pairs.end()) {
+                append(a, term, b, block, associations[existing->second].maps);
                 continue;
-            auto maps = absorption_maps(fixed[b].design, terms[t]);
-            if (!maps.empty()) {
-                const std::string name = fixed[b].name + "|" + terms[t].name;
-                associations.push_back({name, b, t, std::move(maps)});
+            }
+            auto offset = derived.empty() ? absorption(block.design, term, factors, plans)
+                                          : absorption(block.design, term);
+            if (offset.columns.empty()) continue;
+            const int start = a.columns.size();
+            append(a, term, b, block, offset.maps, offset.columns);
+            if (!offset.mapped && int(offset.columns.size()) == block.dimension()) {
+                const std::string name = block.name + "|" + term.name;
+                associations.push_back({name, b, t, std::move(offset.maps)});
                 association_names.push_back(name);
             }
+            if (!offset.mapped) continue;
+            // Keep the raw cache aligned without reevaluating any observation.
+            for (int f = 0; f < F; ++f) {
+                const int g = term.membership[f];
+                if (g < 0) continue;
+                const Mat delta = block.design[f](Eigen::all, offset.columns) -
+                    term.design[f] * offset.maps[offset.maps.size() == 1 ? 0 : g];
+                for (int j = 0; j < delta.cols(); ++j)
+                    for (int r = 0; r < P; ++r)
+                        if (delta(r,j) != 0) a.changes.push_back({f, r, start + j, delta(r,j)});
+            }
         }
+        if (a.columns.empty()) continue;
+        a.prepare(fixed, term);
+        centering.push_back(std::move(a));
+    }
     names(association_names, "centered associations");
     std::vector<std::string> shift_names;
     for (const auto &shift : shifts) {

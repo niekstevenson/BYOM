@@ -53,6 +53,8 @@ uint64_t fingerprint(const Model &m, const SamplerOptions &o, const Scorer& scor
     }
     for (const auto &x : m.associations)
         a(x.name, x.fixed, x.term, x.maps);
+    for (const auto& x : m.centering)
+        a(x.term, x.columns, x.maps);
     for (const auto &x : m.shifts)
         a(x.name, x.positive, x.negative, x.positive_direction, x.negative_direction);
     return a.digest();
@@ -356,7 +358,7 @@ SweepStats transition(const Model& m, Scorer& scorer, State& state, std::vector<
             out.local_jump.push_back(std::move(jump));
         } else if (tuning_moves) out.local_jump.emplace_back();
     }
-    // Recenter population/effects and refresh covariance without changing predictors.
+    // Recenter population/effects and refresh covariance without changing the likelihood.
     if (sums && !m.terms.empty()) {
         for (int j = 0; j < gibbs_steps; ++j) {
             gibbs_sweeps(m, state, rngs, 1, false, 1);
@@ -1389,7 +1391,10 @@ SamplerRun sample_mcmc(const Model& m, Scorer& scorer, const SamplerOptions& o, 
     if (o.cores < 1) throw std::invalid_argument("cores must be positive");
     tbb::global_control limit(tbb::global_control::max_allowed_parallelism, o.cores);
     tbb::task_arena pool(o.cores);
-    return pool.execute([&] { return sample_in_pool(m, scorer, o, progress); });
+    // Older TBB arenas destroy unconstructed return storage on exceptions.
+    SamplerRun run;
+    pool.execute([&] { run = sample_in_pool(m, scorer, o, progress); });
+    return run;
 }
 
 SamplerRun sample_in_pool(const Model& m, Scorer& scorer, const SamplerOptions& o, const Progress& progress) {

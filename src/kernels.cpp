@@ -182,13 +182,18 @@ State initialize(const Model &model, Scorer &scorer, std::vector<RNG> &rngs, int
     return out;
 }
 
+static void update_covariances(const Model& model, State& state, int c, RNG& rng, int scans, double correlation) {
+    for (const auto& t : model.terms) {
+        auto coordinates = state.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension());
+        coordinates = t.covariance.update(rng, coordinates.transpose(), term_values(state, t, c),
+                                          scans, correlation).transpose();
+    }
+}
+
 void update_covariances(const Model &model, State &state, std::vector<RNG> &rngs, int scans, int cores, double correlation) {
-    for (const auto &t : model.terms)
-        parallel_for(cores, state.chains(), [&](int c) {
-            auto coordinates = state.covariance_coordinates.row(c).segment(t.covariance_offset, t.covariance_dimension());
-            coordinates = t.covariance.update(rngs[c], coordinates.transpose(), term_values(state, t, c),
-                                              scans, correlation).transpose();
-        });
+    parallel_for(cores, state.chains(), [&](int c) {
+        update_covariances(model, state, c, rngs[c], scans, correlation);
+    });
 }
 
 KernelStats fixed_update(const Model &model, Scorer &scorer, State &state, std::vector<RNG> &rngs,
@@ -955,100 +960,128 @@ KernelStats LevelExecutor::update(State& state, std::vector<RNG>& rngs, int term
     return stats;
 }
 
-void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, int cores, double correlation) {
-    for (const auto &a : model.associations) {
-        const auto &b = model.fixed[a.fixed];
-        const auto &t = model.terms[a.term];
-        const int p = b.dimension(), d = t.dimension(), G = t.levels();
-        parallel_for(cores, state.chains(), [&](int c) {
-            Mat noise = t.covariance.factor(state.covariance_coordinates.row(c)
-                .segment(t.covariance_offset, t.covariance_dimension()).transpose());
-            Mat effects = term_values(state, t, c), alpha(G, d), factor = b.prior_cholesky;
-            const Vec beta = state.fixed.row(c).segment(b.offset, p).transpose();
-            for (int g = 0; g < G; ++g)
-                alpha.row(g) = effects.row(g) + (a.map(g) * beta).transpose();
-            if (t.observed_fixed == a.fixed) alpha.rightCols(p) = t.observed;
-            Vec mean = b.prior_mean;
-            const bool shared = a.maps.size() == 1;
-            // A common design reduces to the sample mean with covariance Sigma/G.
-            if (shared) noise /= std::sqrt(double(G));
-            for (int g = 0; g < (shared ? 1 : G); ++g) {
-                const Mat &H = a.map(g);
-                const Vec observation = shared ? Vec(alpha.colwise().mean().transpose())
-                                               : Vec(alpha.row(g).transpose());
-                // Factor the joint Gaussian, then condition using its lower blocks.
-                // This avoids a precision matrix and covariance subtraction.
-                Mat joint = Mat::Zero(d + p, d + p);
-                joint.topLeftCorner(d, d) = noise;
-                joint.topRightCorner(d, p) = H * factor;
-                joint.bottomRightCorner(p, p) = factor;
-                const Mat root = gram_factor(joint.transpose());
-                mean += root.bottomLeftCorner(p, d) * root.topLeftCorner(d, d)
-                    .triangularView<Eigen::Lower>().solve(Vec(observation - H * mean));
-                factor = root.bottomRightCorner(p, p);
-            }
-            const Vec draw = mean + correlation * (beta - mean) +
-                std::sqrt(1 - correlation * correlation) * (factor * k_normal(rngs[c], p));
-            state.fixed.row(c).segment(b.offset, p) = draw.transpose();
-            for (int g = 0; g < G; ++g)
-                effects.row(g) = alpha.row(g) - (a.map(g) * draw).transpose();
-            set_term_values(state, t, c, effects);
-        });
+namespace {
+// A common map of one complete block reduces to a Gaussian observation
+// of the sample mean with covariance Sigma/G.
+void common_center(const FixedBlock& b, const Mat& H, const Mat& L, Mat& effects,
+                   State& state, int c, RNG& rng, double correlation) {
+    const int d = H.rows(), p = H.cols();
+    auto beta = state.fixed.row(c).segment(b.offset, p);
+    const Vec current = beta.transpose();
+    const Vec initial = H * current;
+    effects.rowwise() += initial.transpose();
+    Mat joint = Mat::Zero(d+p, d+p);
+    joint.topLeftCorner(d,d) = L / std::sqrt(double(effects.rows()));
+    joint.topRightCorner(d,p) = H * b.prior_cholesky;
+    joint.bottomRightCorner(p,p) = b.prior_cholesky;
+    const Mat root = gram_factor(joint.transpose());
+    Vec mean = b.prior_mean;
+    const Vec observation = effects.colwise().mean().transpose();
+    mean += root.bottomLeftCorner(p,d) * root.topLeftCorner(d,d)
+        .triangularView<Eigen::Lower>().solve(Vec(observation - H * mean));
+    const Mat factor = root.bottomRightCorner(p,p);
+    const Vec draw = mean + correlation * (current - mean) +
+        std::sqrt(1 - correlation * correlation) * (factor * k_normal(rng,p));
+    beta = draw.transpose();
+    const Vec change = H * draw;
+    effects.rowwise() -= change.transpose();
+}
+
+// Condition in increments. Retaining the full prior residual accounts for
+// correlations with coefficients outside the move.
+void recenter(const Model& model, const Centering& a, State& state, int c, RNG& rng, double correlation) {
+    const auto& t = model.terms[a.term];
+    const int d = t.dimension(), p = a.columns.size(), q = a.prior_white.rows();
+    Mat L = t.covariance.factor(state.covariance_coordinates.row(c)
+        .segment(t.covariance_offset, t.covariance_dimension()).transpose());
+    Mat effects = term_values(state, t, c);
+    if (!q) {
+        common_center(model.fixed[a.blocks.front()], a.maps.front(), L, effects, state, c, rng, correlation);
+    } else {
+        Mat reduced;
+        if (a.projection.size()) reduced.noalias() = a.projection.transpose() * effects;
+        const auto& y = a.projection.size() ? reduced : effects;
+        const auto& maps = a.projection.size() ? a.projected_maps : a.maps;
+        Mat A(q + y.rows()*d, p);
+        Vec z(A.rows());
+        A.topRows(q) = a.prior_white;
+        int offset = 0;
+        for (int index : a.blocks) {
+            const auto& b = model.fixed[index];
+            auto beta = state.fixed.row(c).segment(b.offset, b.dimension());
+            z.segment(offset,b.dimension()) = b.prior_cholesky.triangularView<Eigen::Lower>()
+                .solve(b.prior_mean - beta.transpose());
+            offset += b.dimension();
+        }
+        for (int i = 0; i < y.rows(); ++i) {
+            A.middleRows(q + i*d, d) = L.triangularView<Eigen::Lower>().solve(maps[i]);
+            z.segment(q + i*d, d) = L.triangularView<Eigen::Lower>().solve(y.row(i).transpose());
+        }
+        Eigen::HouseholderQR<Eigen::Ref<Mat>> qr(A);
+        qr.householderQ().adjoint().applyThisOnTheLeft(z);
+        const Vec delta = A.topRows(p).triangularView<Eigen::Upper>().solve(
+            (1 - correlation) * z.head(p) + std::sqrt(1 - correlation * correlation) * k_normal(rng,p));
+        for (int j = 0; j < p; ++j) state.fixed(c,a.columns[j]) += delta[j];
+        if (a.maps.size() == 1) {
+            const Vec change = a.maps.front() * delta;
+            effects.rowwise() -= change.transpose();
+        } else {
+            for (int g = 0; g < t.levels(); ++g)
+                effects.row(g).noalias() -= (a.maps[g] * delta).transpose();
+        }
+        for (const auto& x : a.changes)
+            state.predictors[x.factor](c,x.channel) += x.weight * delta[x.column];
     }
+    if (t.observed.size()) {
+        const auto& b = model.fixed[t.observed_fixed];
+        effects.rightCols(b.dimension()) = t.observed.rowwise() - state.fixed.row(c).segment(b.offset,b.dimension());
+    }
+    set_term_values(state, t, c, effects);
+}
+
+void shift_effects(const Model& model, State& state, int c, RNG& rng) {
+    for (const auto& shift : model.shifts) {
+        const auto& a = model.terms[shift.positive];
+        const auto& b = model.terms[shift.negative];
+        Mat x = term_values(state, a, c), y = term_values(state, b, c);
+        Mat La = a.covariance.factor(state.covariance_coordinates.row(c)
+                                       .segment(a.covariance_offset, a.covariance_dimension())
+                                       .transpose()),
+            Lb = b.covariance.factor(state.covariance_coordinates.row(c)
+                                       .segment(b.covariance_offset, b.covariance_dimension())
+                                       .transpose());
+        Vec wa = precision(La) * shift.positive_direction,
+            wb = precision(Lb) * shift.negative_direction;
+        double p = a.levels() * shift.positive_direction.dot(wa) +
+                   b.levels() * shift.negative_direction.dot(wb);
+        double natural = -x.colwise().sum().dot(wa) + y.colwise().sum().dot(wb);
+        double delta = natural / p + normal(rng) / std::sqrt(p);
+        x.rowwise() += delta * shift.positive_direction.transpose();
+        y.rowwise() -= delta * shift.negative_direction.transpose();
+        set_term_values(state, a, c, x);
+        set_term_values(state, b, c, y);
+    }
+}
+} // namespace
+
+void centered_updates(const Model &model, State &state, std::vector<RNG> &rngs, int cores, double correlation) {
+    parallel_for(cores, state.chains(), [&](int c) {
+        for (const auto& a : model.centering) recenter(model, a, state, c, rngs[c], correlation);
+    });
 }
 
 void invariant_updates(const Model &model, State &state, std::vector<RNG> &rngs, int cores) {
-    for (const auto &shift : model.shifts) {
-        const auto &a = model.terms[shift.positive];
-        const auto &b = model.terms[shift.negative];
-        parallel_for(cores, state.chains(), [&](int c) {
-            Mat x = term_values(state, a, c), y = term_values(state, b, c);
-            Mat La = a.covariance.factor(state.covariance_coordinates.row(c)
-                                           .segment(a.covariance_offset, a.covariance_dimension())
-                                           .transpose()),
-                Lb = b.covariance.factor(state.covariance_coordinates.row(c)
-                                           .segment(b.covariance_offset, b.covariance_dimension())
-                                           .transpose());
-            Vec wa = precision(La) * shift.positive_direction,
-                wb = precision(Lb) * shift.negative_direction;
-            double p = a.levels() * shift.positive_direction.dot(wa) +
-                       b.levels() * shift.negative_direction.dot(wb);
-            double natural = -x.colwise().sum().dot(wa) + y.colwise().sum().dot(wb);
-            double delta = natural / p + normal(rngs[c]) / std::sqrt(p);
-            x.rowwise() += delta * shift.positive_direction.transpose();
-            y.rowwise() -= delta * shift.negative_direction.transpose();
-            set_term_values(state, a, c, x);
-            set_term_values(state, b, c, y);
-        });
-    }
+    parallel_for(cores, state.chains(), [&](int c) { shift_effects(model, state, c, rngs[c]); });
 }
 
 void gibbs_sweeps(const Model &model, State &state, std::vector<RNG> &rngs, int scans,
                   bool include_invariant, int cores) {
-    auto update = [&](State &local, std::vector<RNG> &local_rngs) {
-        for (int scan = 0; scan < scans; ++scan) {
-            centered_updates(model, local, local_rngs);
-            if (include_invariant)
-                invariant_updates(model, local, local_rngs);
-            update_covariances(model, local, local_rngs);
-        }
-    };
-    if (cores == 1) {
-        update(state, rngs);
-        return;
-    }
     parallel_for(cores, state.chains(), [&](int c) {
-        // These Gibbs moves preserve predictors and never read the likelihood cache.
-        State local;
-        local.fixed = state.fixed.row(c);
-        local.effects = state.effects.row(c);
-        local.covariance_coordinates = state.covariance_coordinates.row(c);
-        std::vector<RNG> local_rngs{rngs[c]};
-        update(local, local_rngs);
-        state.fixed.row(c) = local.fixed;
-        state.effects.row(c) = local.effects;
-        state.covariance_coordinates.row(c) = local.covariance_coordinates;
-        rngs[c] = local_rngs[0];
+        for (int scan = 0; scan < scans; ++scan) {
+            for (const auto& a : model.centering) recenter(model, a, state, c, rngs[c], 0);
+            if (include_invariant) shift_effects(model, state, c, rngs[c]);
+            update_covariances(model, state, c, rngs[c], 1, 0);
+        }
     });
 }
 

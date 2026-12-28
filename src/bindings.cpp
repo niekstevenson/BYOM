@@ -282,6 +282,17 @@ static RObject reporting_column(const Vec& x, const Model& model) {
     return wrap_vector(x);
 }
 
+List centering_columns(const Model& m) {
+    List result;
+    const auto names = fixed_names(m);
+    for (const auto& a : m.centering) {
+        CharacterVector columns(a.columns.size());
+        for (size_t j = 0; j < a.columns.size(); ++j) columns[j] = names[a.columns[j]];
+        result[m.terms[a.term].name] = columns;
+    }
+    return result;
+}
+
 List model_list(const Model &m) {
     List factors(m.factors.size()), fixed(m.fixed.size()), random(m.terms.size());
     for (size_t i = 0; i < m.factors.size(); ++i) {
@@ -368,7 +379,7 @@ List model_list(const Model &m) {
     }
     return result;
 }
-Model model_value(const List &x, ModelUse use) {
+Model model_value(const List &x, ModelUse use, const std::vector<Likelihood>& providers) {
     const bool sampling = use == ModelUse::Sampling;
     const bool evaluation = use == ModelUse::Evaluation;
     const bool designs = sampling || evaluation || use == ModelUse::Reporting;
@@ -475,8 +486,17 @@ Model model_value(const List &x, ModelUse use) {
         }
     if (designs && x.containsElementNamed("derived"))
         m.derived = read_expressions(x["derived"], m.response_names);
-    if (sampling) m.compile();
-    else {
+    if (sampling) {
+        std::vector<const MappingPlan*> plans;
+        if (!providers.empty() && m.derived.empty()) for (int i = 0; i < m.factor_count(); ++i) {
+            const auto& f = m.factors[i];
+            if (auto plan = observation_plan(providers.at(f.evaluator), f.data_index)) {
+                if (plans.empty()) plans.resize(m.factor_count());
+                plans[i] = plan;
+            }
+        }
+        m.compile(plans);
+    } else {
         m.prepare_draws(use == ModelUse::Prior);
         if (evaluation) m.prepare_factors();
     }
@@ -498,7 +518,7 @@ List cost_list(const CostMap &values) {
         out[x.first] = cost_list(x.second);
     return out;
 }
-std::vector<Likelihood> likelihood_values(const Model& model, const List& pointers) {
+static std::vector<Likelihood> read_providers(const List& pointers) {
     std::vector<Likelihood> providers;
     for (SEXP x : pointers) {
         if (TYPEOF(x) != EXTPTRSXP || R_ExternalPtrTag(x) != Rf_install(likelihood_pointer_tag))
@@ -507,6 +527,10 @@ std::vector<Likelihood> likelihood_values(const Model& model, const List& pointe
         if (!p) stop("native likelihood pointer is null; reconstruct the provider");
         providers.push_back(*p);
     }
+    return providers;
+}
+std::vector<Likelihood> likelihood_values(const Model& model, const List& pointers) {
+    auto providers = read_providers(pointers);
     for (const auto& f : model.factors)
         if (f.evaluator < 0 || f.evaluator >= int(providers.size()))
             stop("factor requires a likelihood provider");
@@ -889,6 +913,7 @@ Rcpp::List sampler_result(const byom::Model& model, const byom::SamplerOptions& 
     result["posterior_mean"] = List::create(_["fixed"] = fixed_mean, _["effects"] = effect_mean,
         _["covariance"] = covariance, _["intermediate_per_chain"] = double(run.sums.intermediate));
     result["stopping"] = stopping_summary(model, o, run);
+    result["centering"] = centering_columns(model);
     const auto& ladder = run.tempering;
     NumericVector powers(ladder.hot.size() + 1, 1.);
     for (size_t j = 0; j < ladder.hot.size(); ++j) powers[j+1] = ladder.hot[j].state.beta;
@@ -958,8 +983,9 @@ Rcpp::List cpp_sampler_defaults() {
 
 // [[Rcpp::export]]
 Rcpp::List cpp_sample(Rcpp::List graph, Rcpp::List likelihoods, Rcpp::List options) {
-    auto model = model_value(graph);
-    byom::Scorer scorer(model, likelihood_values(model, likelihoods));
+    auto providers = read_providers(likelihoods);
+    auto model = model_value(graph, ModelUse::Sampling, providers);
+    byom::Scorer scorer(model, std::move(providers));
     auto o = sampler_options(options);
     bool progress = option<bool>(options, "progress", false);
     int report = 0;
@@ -979,9 +1005,9 @@ namespace {
 struct Refit {
     using Storage = byom::SamplerOptions::LogLikelihood;
     List input;
+    std::vector<byom::Likelihood> providers;
     byom::Model model;
     byom::SamplerOptions options;
-    std::vector<byom::Likelihood> providers;
     bool native;
     byom::Vec truth;
     byom::SamplerRun run;
@@ -990,8 +1016,8 @@ struct Refit {
     int index;
 
     Refit(List data, int i, const byom::SamplerOptions& settings)
-        : input(data), model(model_value(List(input["graph"]))), options(settings),
-          providers(likelihood_values(model, input["pointers"])), index(i) {
+        : input(data), providers(read_providers(input["pointers"])),
+          model(model_value(List(input["graph"]), ModelUse::Sampling, providers)), options(settings), index(i) {
         native = std::all_of(providers.begin(), providers.end(),
             [](const auto& p) { return bool(p.evaluate_worker); });
         options.log_likelihood = Storage::None;

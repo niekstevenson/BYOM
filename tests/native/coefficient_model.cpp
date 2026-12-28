@@ -8,7 +8,106 @@ static void check(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
 }
+// The age interaction is visible only after applying each subject's design.
+// The shared trial covariate stays fixed, but its prior correlation matters.
+static void check_centering() {
+    Model m;
+    m.response_names = {"base", "slope", "shared", "interaction"};
+    FixedBlock b;
+    b.name = "mean";
+    b.coefficient_names = {"base", "slope", "shared"};
+    b.prior_mean = (Vec(3) << .4, -.1, .2).finished();
+    b.prior_covariance = (Mat(3,3) << 1,.3,.5, .3,1,-.2, .5,-.2,1).finished();
+    b.design.assign(5, Mat::Identity(4,3));
+    FixedBlock a;
+    a.name = "age";
+    a.coefficient_names = {"interaction"};
+    a.prior_mean = Vec::Constant(1,.3);
+    a.prior_covariance = Mat::Constant(1,1,.6);
+    a.design.assign(5, Mat::Identity(4,4).rightCols(1));
+    m.fixed = {b,a};
+    RandomTerm t;
+    t.name = "subjects";
+    t.coefficient_names = {"base","slope"};
+    t.membership = IVec::LinSpaced(5,0,4);
+    t.covariance.scale = Vec::Ones(2);
+    t.design.assign(5, Mat::Identity(4,2));
+    std::vector<MappingPlan> plans(5);
+    std::vector<const MappingPlan*> bound;
+    Mat X(4,4);
+    X << 1,-1,1,0, 1,1,1,0, 1,-1,-1,0, 1,1,-1,0;
+    for (int i = 0; i < 5; ++i) {
+        t.level_names.push_back(std::to_string(i));
+        m.factors.push_back({t.level_names.back(),0,i,4});
+        X.col(3) = (i-2) * X.col(1);
+        plans[i] = coefficient_mapping(m.response_names, {{"mu",m.response_names,X}}, {{Link::Exp}});
+        plans[i].compile();
+        bound.push_back(&plans[i]);
+    }
+    m.terms = {t};
+    m.compile();
+    check(m.centering.size() == 1 && m.centering[0].columns == std::vector<int>({0,1}),
+          "unmapped provider assumed a trial design");
+    m.compile(bound);
+    check(m.associations.empty() && m.centering.size() == 1 &&
+          m.centering[0].columns == std::vector<int>({0,1,3}), "incorrect centering or transport eligibility");
+
+    // Recover the affine draw's exact mean and covariance from four independent
+    // normal inputs and compare to the Gaussian precision formula.
+    State s;
+    const Mat sigma = (Mat(2,2) << .8,.3,.3,.5).finished();
+    s.covariance_coordinates = pack_covariance(cholesky(sigma)).transpose().replicate(4,1);
+    s.fixed = (Mat(1,4) << .2,-.4,1.3,-.25).finished().replicate(4,1);
+    s.effects = Vec::LinSpaced(10,-.3,.6).transpose().replicate(4,1);
+    s.predictors = m.predictors(s.fixed,s.effects);
+    const auto initial = s.predictors;
+    Mat Q = Mat::Zero(3,3);
+    Vec h(3);
+    const Mat P = b.prior_covariance.inverse();
+    Q.topLeftCorner(2,2) = P.topLeftCorner(2,2);
+    h.head(2) = P.topRows(2) * (b.prior_mean - s.fixed.row(0).head(3).transpose());
+    Q(2,2) = 1/.6;
+    h[2] = (.3 - s.fixed(0,3))/.6;
+    for (int i = 0; i < 5; ++i) {
+        Mat H = Mat::Identity(2,3);
+        H(1,2) = i-2;
+        Q += H.transpose()*sigma.inverse()*H;
+        h += H.transpose()*sigma.inverse()*s.effects.row(0).segment(2*i,2).transpose();
+    }
+    auto rngs = make_rngs(421,4);
+    Mat input = Mat::Ones(4,4);
+    for (int i = 0; i < 4; ++i) {
+        auto rng = rngs[i];
+        std::normal_distribution<double> normal;
+        for (int j = 1; j < 4; ++j) input(i,j) = normal(rng);
+    }
+    Mat delta = -s.fixed(Eigen::all,m.centering[0].columns);
+    centered_updates(m,s,rngs,2);
+    delta += s.fixed(Eigen::all,m.centering[0].columns);
+    const Mat draw = input.colPivHouseholderQr().solve(delta);
+    check((draw.row(0).transpose() - Q.inverse()*h).norm() < 1e-12 &&
+          (draw.bottomRows(3).transpose()*draw.bottomRows(3) - Q.inverse()).norm() < 1e-12,
+          "incorrect joint Gaussian conditional");
+    gibbs_sweeps(m,s,rngs,4,false,2);
+    auto rebuilt = m.predictors(s.fixed,s.effects);
+    for (int i = 0; i < 5; ++i) {
+        check((s.predictors[i]-rebuilt[i]).norm() < 1e-12 && s.fixed.col(2).isConstant(1.3,0),
+              "centering changed a held coefficient or left stale predictors");
+        for (int c = 0; c < 4; ++c)
+            check((plans[i].evaluate(initial[i].row(c).transpose()) -
+                   plans[i].evaluate(rebuilt[i].row(c).transpose())).norm() < 1e-12,
+                  "centering changed a mapped parameter");
+    }
+    std::vector<LinkTransform> pre(4);
+    pre[3].link = Link::Exp;
+    plans.back() = coefficient_mapping(m.response_names, {{"mu",m.response_names,X}}, {}, pre);
+    plans.back().compile();
+    m.compile(bound);
+    check(m.centering[0].columns == std::vector<int>({0,1}), "nonlinear premap lost its input");
+}
+
 int main() {
+    check_centering();
     DataFrame data;
     data.rows = 4;
     DataColumn group, condition;

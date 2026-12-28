@@ -234,6 +234,8 @@ public:
     }
     // Terminal links that can be evaluated outside the mapping for quadrature.
     const auto& signal_links() const { return signal_links_; }
+    // Rows of linear constraints sufficient to preserve every downstream output.
+    Mat input_design(int inputs) const;
     bool differentiable() const;
     void pullback(MappingScratch& scratch, const double* seed, Vec& gradient) const;
     Mat evaluate(const Vec& coefficients) const;

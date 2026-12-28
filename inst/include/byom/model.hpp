@@ -72,6 +72,18 @@ struct Association {
     const Mat &map(int level) const { return maps[maps.size() == 1 ? 0 : level]; }
 };
 
+// A Gaussian conditional can use a subset of a block, including directions
+// that preserve the observation design but change the raw coefficient inputs.
+struct Centering {
+    int term;
+    std::vector<int> blocks, columns; // Global fixed indices, grouped by prior block.
+    std::vector<Mat> maps, projected_maps;
+    Mat projection, prior_white;
+    void prepare(const std::vector<FixedBlock>&, const RandomTerm&);
+    struct Change { int factor, channel, column; double weight; };
+    std::vector<Change> changes;
+};
+
 struct Shift {
     std::string name;
     int positive = 0, negative = 0;
@@ -101,7 +113,8 @@ struct Model {
     std::vector<Factor> factors;
     std::vector<FixedBlock> fixed;
     std::vector<RandomTerm> terms;
-    std::vector<Association> associations;
+    std::vector<Association> associations; // Whole blocks preserving the raw predictor.
+    std::vector<Centering> centering; // One Gaussian conditional per eligible term.
     std::vector<Shift> shifts;
     // Original design rows for reporting, restricted to variables used in the
     // model. Numerical models may omit these labels entirely.
@@ -139,7 +152,7 @@ struct Model {
     // Index the blocks contributing to each likelihood factor.
     void prepare_factors();
     // Validate the target and certify structural moves.
-    void compile();
+    void compile(const std::vector<const MappingPlan*>& plans = {});
     std::vector<Mat> predictors(const Mat &fixed_values, const Mat &effects) const;
 };
 

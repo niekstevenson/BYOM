@@ -249,16 +249,38 @@ cbind(conditional_mean = drop(M), conditional_sd = sqrt(diag(V)),
       saved_value = draws(fit, "fixed", "coefficient")[1, 1, ])
 ```
 
-For $\alpha_i=H_i\beta+b_i$, each level instead contributes
-$H_i^\mathsf{T}\Sigma^{-1}H_i$ to precision and
-$H_i^\mathsf{T}\Sigma^{-1}\alpha_i$ to the precision-weighted mean.
-The compiler checks the design identity that permits this change.
+More generally, let $X_i$ and $Z_i$ be the fixed and random designs
+for participant $i$. BYOM finds the fixed columns $S$ that satisfy
+$X_{i,S}=Z_i H_i$ for every participant. For example, if participants
+have random slopes for condition, a change of $\delta$ in the
+condition-by-age coefficient can be offset by subtracting
+$\mathrm{age}_i\delta$ from each participant's slope. A separate
+trial-level covariate can stay fixed.
+
+BYOM draws the eligible coefficients together. For a fixed prior
+$\beta\sim N(m_0,V_0)$, let $P=V_0^{-1}$. The conditional precision
+and mean of the increment are
+
+$$
+Q=P_{SS}+\sum_i H_i^\mathsf{T}\Sigma^{-1}H_i,\qquad
+E[\delta]=Q^{-1}\left([P(m_0-\beta)]_S+
+\sum_i H_i^\mathsf{T}\Sigma^{-1}b_i\right).
+$$
+
+The full prior residual keeps correlations with coefficients outside
+$S$. The update adds $\delta$ to $\beta_S$ and subtracts $H_i\delta$
+from $b_i$. BYOM checks the identity separately for each random-effects
+block, holding the others fixed. With a compiled observation mapping
+the check includes the trial design. For a custom likelihood receiving
+raw coefficients, the inputs themselves must stay unchanged.
+Use `fit$centering` to see which coefficients move together.
 
 The sampler also proposes fixed coefficients while holding the
 deviations fixed. These proposals change fitted values and require
-scoring. Blocks with an exact recentering step get these extra moves at
-learned frequencies. Fixed-only models can use a fitted transformation
-and generalized elliptical slice directly on the fixed coefficients.
+scoring. When a whole block can be offset on the raw inputs, BYOM
+learns how often to try these extra moves. Fixed-only models can use a
+fitted transformation and generalized elliptical slice directly on the
+fixed coefficients.
 
 ### 2. Update levels conditionally or integrate out the covariance
 

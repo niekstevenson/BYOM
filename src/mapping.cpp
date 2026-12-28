@@ -500,6 +500,47 @@ void MappingPlan::run(const Vec& coefficients, MappingScratch& scratch, double* 
     }
 }
 
+// Keep each design output fixed. Follow affine coefficient links through
+// the plan, and pin the raw inputs of every opaque or nonlinear operation.
+Mat MappingPlan::input_design(int inputs) const {
+    // Each affine premap link still refers to at most one raw coefficient.
+    struct Source { int column = -1; double scale = 1; };
+    std::vector<Source> links(bound_.size());
+    auto source = [&](const Channel& x) -> Source {
+        if (x.source == Channel::Source::Operation) return links[x.operation];
+        if (x.source == Channel::Source::Coefficient && x.column < inputs) return {x.column,1};
+        return {};
+    };
+    std::vector<bool> pinned(inputs);
+    auto pin = [&](const Channel& x) {
+        const auto s = source(x);
+        if (s.column >= 0) pinned[s.column] = true;
+    };
+    int rows = 0;
+    for (int i = 0; i < int(bound_.size()); ++i) {
+        const auto& op = bound_[i];
+        const auto* link = op.apply.target<LinkOperation>();
+        if (link && link->transform.link == Link::Identity) {
+            links[i] = source(op.inputs.front());
+            links[i].scale *= link->transform.scale;
+        } else if (auto d = op.apply.target<DesignOperation>()) rows += d->design->rows();
+        else for (const auto& x : op.inputs) pin(x);
+    }
+    for (const auto& x : outputs_) pin(x);
+    Mat out = Mat::Zero(rows + std::count(pinned.begin(), pinned.end(), true), inputs);
+    int row = 0;
+    for (const auto& op : bound_) if (auto d = op.apply.target<DesignOperation>()) {
+        const auto& X = *d->design;
+        for (int j = 0; j < X.cols(); ++j) {
+            const auto s = source(op.inputs[j]);
+            if (s.column >= 0) out.col(s.column).segment(row,X.rows()) += s.scale * X.col(j);
+        }
+        row += X.rows();
+    }
+    for (int i = 0; i < inputs; ++i) if (pinned[i]) out(row++,i) = 1;
+    return out;
+}
+
 bool MappingPlan::differentiable() const {
     for (const auto& b : bound_)
         if (!b.apply.target<DesignOperation>() && !b.apply.target<LinkOperation>() &&

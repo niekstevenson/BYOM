@@ -80,3 +80,22 @@ study <- recovery(model, truth = fit$draws$fixed[1,1,], iterations = 18, chains 
 refit <- read_replication(model, folder, 1)$fit
 stopifnot(identical(state_probabilities(refit), state_probabilities(unserialize(serialize(refit, NULL)))))
 unlink(folder, recursive = TRUE)
+
+# A between-person interaction can move with the random slope. A separate
+# within-person predictor stays fixed. Check every retained likelihood.
+d <- expand.grid(x = c(-1,1), w = c(-1,1), id = factor(1:5))
+d$age <- as.integer(d$id) - 3
+d$y <- d$x + .25*d$w - .1*d$age
+m <- observation_model(mixed(id = mu ~ x, fixed = list(mu ~ x + w, effect(mu,x) ~ age)),
+                       d, gaussian_observations)
+fit <- sample_mcmc(m, iterations = 25, warmup = 20, adapt = 20, chains = 2,
+                   seed = 82, rhat = NULL, cores = 2, store_predictors = TRUE)
+p <- coefficient_draws(fit)
+stopifnot(identical(fit$centering$id, c("mean:mu", "mean:mu_x", "mean:mu_x_age")),
+          max(abs(p - fit$draws$predictors)) < 1e-10)
+for (i in seq_len(nlevels(d$id))) {
+  u <- d[as.integer(d$id) == i, ]
+  X <- with(u, cbind(mu = 1, mu_x = x, mu_x_age = x*age, mu_w = w))
+  exact <- apply(p[,,i,], c(1,2), function(b) sum(dnorm(u$y, X[,names(b)] %*% b, log = TRUE)))
+  stopifnot(max(abs(exact - fit$draws$log_likelihood[,,i])) < 1e-9)
+}

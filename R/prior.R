@@ -263,8 +263,8 @@ prior <- function(model, ...) {
       block
     }))
     if (length(groups) < length(blocks)) {
-      # A centered update stays available when a random term can absorb
-      # every column of the joined fixed block. Reuse its exact maps.
+      # Transport needs a map for the entire merged block. The sampler
+      # identifies individual columns for Gaussian recentering separately.
       old <- graph$associations
       graph$associations <- list()
       for (i in seq_along(groups)) {

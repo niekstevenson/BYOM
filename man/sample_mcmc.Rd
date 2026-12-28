@@ -153,6 +153,9 @@ to extract coefficients, model parameters or population summaries.
 reason for stopping. \code{"targets"} means all requested checks passed.
 \code{"max_iterations"} means the limit was reached first.
 \code{"iterations"} means sampling used a fixed draw count.}
+\item{\code{centering}}{Fixed coefficients updated together for each
+random-effects block. The matching change in the deviations keeps the
+observation parameters fixed, so the update needs no likelihood evaluation.}
 \item{\code{draws}}{Retained draws by chain and iteration.
 \code{fit$draws$covariance_coordinates} contains the sampler's internal
 coordinates. Use \code{draws(fit, "covariance", "coefficient")} for

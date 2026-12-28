@@ -96,9 +96,11 @@ from likelihood values or gradients. Each block has its own Metropolis
 correction using the true likelihood. Centered population means and
 covariances update conditionally. An ordinary sweep proceeds as follows.
 
-1. Update every certified fixed/random association conditionally while keeping
-   predictors unchanged. The compiler permits level-specific maps H_g; these
-   Gaussian draws require no likelihood evaluation.
+1. For each random term, jointly draw every fixed coefficient whose design
+   can be offset at every level. Condition on the remaining coefficients under
+   the full prior. Offset the deviations and apply any raw input changes to
+   the cache. The compiled observation parameters stay fixed. Only whole
+   blocks preserving raw inputs qualify for the separate transport checks.
 2. Update each unmatched fixed block. Visit associated fixed blocks in a cyclic
    rotation at their learned frequencies. These Student proposals hold random
    effects fixed and score only factors incident to the updated block.
@@ -108,7 +110,7 @@ covariances update conditionally. An ordinary sweep proceeds as follows.
    hold covariance and update levels independently. Both paths redraw covariance afterward.
    LKJ terms always update levels conditionally. Each local likelihood
    block tries an independent mixture proposal with full-block mapped slice as fallback.
-   Perform four predictor-preserving hierarchy sweeps.
+   Perform four likelihood-preserving hierarchy sweeps.
    Apply certified invariant shifts without querying the likelihood.
 4. For each term, use one scalar scale/effect transport every sweep and one
    surrogate Hamiltonian covariance/effect transport every two sweeps. Both carry random effects through the frozen guide's
