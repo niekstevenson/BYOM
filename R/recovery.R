@@ -79,7 +79,7 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
 
 # Each provider sees its own factors in design order. Two factors sharing an
 # original data index still generate different responses in the new experiment.
-.replication_design <- function(model, mapped = FALSE) {
+.replication_design <- function(model, mapped = FALSE, retain = FALSE) {
   providers <- model$likelihoods
   if (!length(providers) || !all(vapply(providers, function(x) is.function(x$rebuild), TRUE)))
     stop("Each likelihood needs a rebuild function in native_likelihood()")
@@ -113,6 +113,7 @@ sbc <- function(model, simulations, iterations = 1000L, selection = "fixed",
       remap <- refresh && "mapped" %in% names(formals(rebuild))
       provider <- if (remap) rebuild(part, mapped = TRUE) else rebuild(part)
       .check_provider(provider)
+      if (retain) provider$rebuild <- .replication_rebuild(rebuild, part)
       if (remap && !is.null(provider$mapping)) out$reports[[i]]$mapping <- provider$mapping
       if (identical(provider$pointer, providers[[i]]$pointer))
         stop("rebuild must create a fresh likelihood for the simulated data")

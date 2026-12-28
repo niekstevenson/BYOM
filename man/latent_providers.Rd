@@ -51,4 +51,14 @@ Pass the model to \code{byom::mapping_api().likelihood(std::move(model))}.
 BYOM evaluates the mapping, integrates over latent variables and propagates
 derivatives to the coefficients. See \code{\link{observation_model}} for
 the conditional likelihood interface.
+
+For simulation pass the compiled model to
+\code{byom::mapping_api().simulator(std::move(model))}. Set a factor's
+\code{dynamic} flag when the sequence changes mapping inputs. BYOM calls
+\code{start} before mapping the observation. Write any new inputs into
+\code{s.data} beginning at row \code{s.first} for \code{s.count} rows.
+After \code{simulate}, BYOM advances the mapping with the updated inputs.
+For a sequence spanning several factors, \code{units} selects the input
+factor and \code{positions} sets the output position for each observation.
+Both indices start at zero.
 }

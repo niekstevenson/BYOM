@@ -96,7 +96,6 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
         auto* sim = static_cast<Simulator*>(R_ExternalPtrAddr(p));
         if (!sim) stop("Recreate the native simulator and pass it to predict()");
         if (!sim->simulate || sim->outcomes.empty()) stop("Simulator needs a callback and outcome names");
-        if (Rf_inherits(p, "byom_main_thread")) cores = 1;
         providers.push_back(sim);
         for (const auto& name : sim->outcomes) {
             if (name.empty() || name == "postn" || name == ".factor" || name == ".data_index" ||
@@ -157,32 +156,30 @@ Rcpp::List cpp_predict(Rcpp::List graph, Rcpp::List pointers, Rcpp::List draws,
     }
 
     // Each batch owns a disjoint slice of the output and its own random stream.
-    constexpr int batch = 64;
-    const int groups = runs.size(), tasks = groups * (1 + (n - 1) / batch);
-    cores = std::min(cores, tasks);
-    std::atomic<int> next{0};
-    parallel_for(cores, cores, [&](int) {
-        FactorDesigns::Scratch scratch;
-        Mat stacked;
-        for (int task = next.fetch_add(1); task < tasks; task = next.fetch_add(1)) {
-            const int g = task % groups, start = task / groups * batch;
-            const auto& run = runs[g];
-            if (!run.observations) continue;
-            const int f = run.first, end = g + 1 < groups ? runs[g+1].first : F;
-            const auto& factor = model.factors[f];
-            const auto draws = packed.middleRows(start, std::min(n - start, batch));
-            const auto& input = designs.inputs(f, draws, scratch);
-            if (end > f + 1) {
-                stacked.resize((end - f) * draws.rows(), input.cols());
-                stacked.topRows(draws.rows()) = input;
-                for (int j = f + 1; j < end; ++j)
-                    stacked.middleRows((j - f) * draws.rows(), draws.rows()) = designs.inputs(j, draws, scratch);
-            }
-            const int rows = totals[factor.evaluator];
-            const Simulation output{run.observations, columns[factor.evaluator], run.offset + start * rows, rows, end - f};
-            RNG rng((random_seed << 32) | uint32_t(task));
-            providers[factor.evaluator]->simulate(run.index, end == f + 1 ? input : stacked, rng, output);
+    // With few sequences, split draws more finely. Keep streams independent of cores.
+    const int groups = runs.size(), batch = std::min(64, groups);
+    const int tasks = groups * (1 + (n - 1) / batch);
+    struct Workspace { FactorDesigns::Scratch scratch; Mat stacked; };
+    std::vector<Workspace> work(std::min(cores, tasks));
+    parallel_tasks(cores, tasks, [&](int worker, int task) {
+        auto& [scratch, stacked] = work[worker];
+        const int g = task % groups, start = task / groups * batch;
+        const auto& run = runs[g];
+        if (!run.observations) return;
+        const int f = run.first, end = g + 1 < groups ? runs[g+1].first : F;
+        const auto& factor = model.factors[f];
+        const auto draws = packed.middleRows(start, std::min(n - start, batch));
+        const auto& input = designs.inputs(f, draws, scratch);
+        if (end > f + 1) {
+            stacked.resize((end - f) * draws.rows(), input.cols());
+            stacked.topRows(draws.rows()) = input;
+            for (int j = f + 1; j < end; ++j)
+                stacked.middleRows((j - f) * draws.rows(), draws.rows()) = designs.inputs(j, draws, scratch);
         }
+        const int rows = totals[factor.evaluator];
+        const Simulation output{run.observations, columns[factor.evaluator], run.offset + start * rows, rows, end - f};
+        RNG rng((random_seed << 32) | uint32_t(task));
+        providers[factor.evaluator]->simulate(run.index, end == f + 1 ? input : stacked, rng, output);
     });
     checkUserInterrupt();
     output.attr("counts") = wrap(counts);
@@ -233,14 +230,14 @@ Rcpp::IntegerVector cpp_sbc_lower(int n, double level) {
     return best;
 }
 
+// [[Rcpp::export]]
+bool cpp_likelihood_live(SEXP pointer) {
+    return TYPEOF(pointer) == EXTPTRSXP && R_ExternalPtrAddr(pointer);
+}
+
 // Average smoothed state probabilities without materializing a trial x draw array.
 // [[Rcpp::export]]
-Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, Rcpp::List provider) {
-    SEXP pointer = provider["pointer"];
-    if (!R_ExternalPtrAddr(pointer) && !Rf_isNull(provider["rebuild"])) {
-        provider = Rcpp::Function(provider["rebuild"])();
-        pointer = provider["pointer"];
-    }
+Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, SEXP pointer) {
     SEXP addr = Rf_getAttrib(pointer, Rf_install("smoother"));
     if (TYPEOF(addr) != EXTPTRSXP || R_ExternalPtrTag(addr) != Rf_install("BYOM::Smoother") ||
         !R_ExternalPtrAddr(addr)) stop("Supply a model fitted with hmm().");

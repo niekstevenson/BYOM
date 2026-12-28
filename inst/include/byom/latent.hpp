@@ -238,7 +238,7 @@ struct Marginal {
             z->node = i;
             work.derivative.swap(i ? q.at_one : q.at_zero);
             for (int t = 0; t < n; ++t)
-              work.derivative.middleRows(offsets[t],offsets[t+1]-offsets[t]) *= weights[t]/q.sum[t];
+              work.derivative.middleRows(offsets[t],offsets[t+1]-offsets[t]) *= weights[t] * q.sum[t];
           } else if (z) {
             const auto& q = work.nodes[state];
             if (!last && i && q.offsets[i] == q.offsets[i+1]) continue;
@@ -267,6 +267,9 @@ struct ObservationModel {
     MappingPlan plan;
     Marginal latent;
     std::vector<int> index;
+    // Simulation only. Optional input factor and output position per observation.
+    std::vector<int> units, positions;
+    bool dynamic = false;
 
     // Without a global index, the provider owns a compact table per factor.
     void observations(std::vector<int> offsets, const std::vector<int>& counts) {

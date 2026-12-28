@@ -337,11 +337,17 @@ MappingPlan::SharedRows MappingPlan::share(const std::string& name, const std::v
     };
 }
 
+bool MappingPlan::shared_history() const {
+    return std::any_of(operations.begin(), operations.end(), [](const MappingOperation& op) {
+        return op.apply.target<SharedOperation>() != nullptr;
+    });
+}
+
 void MappingPlan::prepare(MappingScratch& scratch) const {
     if (bound_.size() != operations.size() || outputs_.empty())
         throw std::invalid_argument("mapping is uncompiled");
     scratch.proposal.reset();
-    scratch.adjoints.clear();
+    if (!scratch.adjoints.empty()) scratch.adjoints.resize(bound_.size());
     scratch.inputs.resize(bound_.size());
     scratch.outputs.resize(bound_.size());
     scratch.workspace.resize(bound_.size());
@@ -351,6 +357,8 @@ void MappingPlan::prepare(MappingScratch& scratch) const {
         if (operation.reverse && scratch.inputs[k].size() > scratch.partial.size())
             scratch.partial.resize(scratch.inputs[k].size());
         scratch.outputs[k].resize(bound_[k].representatives.size(), operation.outputs.size());
+        if (!scratch.adjoints.empty())
+            scratch.adjoints[k].resizeLike(scratch.outputs[k]);
         if (operation.apply.target<SharedOperation>()) {
             if (!scratch.proposal) scratch.proposal = std::make_shared<ProposalBatch>();
             scratch.workspace[k] = scratch.proposal;

@@ -189,6 +189,20 @@ design_matrix <- function(formula, data, contrasts = list()) {
     stop("Supply a native BYOM likelihood provider")
 }
 
+# Reopen a saved provider once per analysis. Custom providers may require
+# new data and can only be restored by supplying the model.
+.live_likelihood <- function(provider) {
+  if (cpp_likelihood_live(provider$pointer)) return(provider)
+  rebuild <- provider$rebuild
+  if (is.null(rebuild) || any(vapply(formals(rebuild), rlang::is_missing, TRUE)))
+    stop("Supply the original model to restore its likelihood.")
+  restored <- rebuild()
+  if (!identical(restored$observations, provider$observations))
+    stop("Rebuilt observations differ from the saved fit. Reopen simulated fits with read_replication().")
+  provider$pointer <- restored$pointer
+  provider
+}
+
 #' Select observations while preserving the full design and trial history
 #' @export
 likelihood_rows <- function(data, likelihood_trials = NULL, group = NULL, expand = NULL, block = 1L) {

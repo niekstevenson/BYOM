@@ -51,6 +51,7 @@ struct SignalWorkspace {
 };
 
 struct Measurement {
+  std::string column;
   std::shared_ptr<const ObservationRows> rows;
   std::vector<double> observed, errors;
   std::vector<int> selected;
@@ -67,6 +68,7 @@ inline std::shared_ptr<Measurement> add_measurement(MappingPlan& plan,
   using namespace Rcpp;
   List m = spec["measurement"];
   auto model = std::make_shared<Measurement>();
+  model->column = as<std::string>(m["column"]);
   model->rows = rows;
   const auto& offsets = rows->offsets;
   const int trials = offsets.size()-1;
@@ -79,7 +81,7 @@ inline std::shared_ptr<Measurement> add_measurement(MappingPlan& plan,
     for (int t = 0; t < trials; ++t) out[t] = values[index.size() ? index[t]-1 : offsets[t]];
     return out;
   };
-  if (data.containsElementNamed(as<std::string>(m["column"]).c_str())) model->observed = column(m["column"]);
+  if (data.containsElementNamed(model->column.c_str())) model->observed = column(m["column"]);
   SEXP error = m["error"];
   if (TYPEOF(error) == STRSXP) model->errors = column(error);
   else if (!Rf_isNull(error)) model->errors.assign(trials, as<double>(error));
@@ -129,7 +131,7 @@ inline std::shared_ptr<Measurement> add_measurement(MappingPlan& plan,
       const double mu = in(0,0), tau = in(0,1), a = in(0,2), b = in(0,3), e = model->error(in, 0, t);
       if (!(e > 0 && tau > 0)) throw std::domain_error("Signal and measurement SDs must be positive.");
       auto sample = [&](double m, double sd) {
-        return w.rng ? m + sd * normal(*w.rng) : R::rnorm(m, sd);
+        return m + sd * normal(*w.rng);
       };
       if (model->conditional) {
         w.y = model->observed[t];
@@ -215,9 +217,12 @@ struct QuadratureScratch {
       const bool stable = integral > floor + 1e-5 && std::abs(integral - previous[t]) < 1e-4 &&
         std::abs(mean - previous_mean[t]) < 3e-4 && std::abs(second - previous_square[t]) < 3e-4;
       // Keep refining concentrated peaks when one node carries over 1/4 of the mass.
-      if (last || stable || (end >= 641 && sum[t] >= 4)) {
+      if (last || stable || (end >= 639 && sum[t] >= 4)) {
         used[t] = end;
         peak[t] = total;
+        // Store the reciprocal for both affine pullbacks. Impossible
+        // emissions contribute zero even when every node has zero mass.
+        sum[t] = inverse;
       } else more = true;
       previous[t] = integral;
       previous_mean[t] = mean;

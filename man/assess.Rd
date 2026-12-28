@@ -70,9 +70,10 @@ of leave-future-out cross-validation.}
 \item{initial}{Number of observations per sequence in the first training
 set. Defaults to half the shortest sequence, rounded down, with a minimum
 of one.}
-\item{model}{When reopening a saved fit in a new session, supply the model
-recreated with the same data, priors and likelihood. BYOM checks the
-likelihood at the first and last saved draws of each chain.}
+\item{model}{Supply the original model if a saved fit cannot rebuild its
+likelihood automatically. BYOM checks a supplied model at the first and last
+saved draws of each chain. Fits returned by \code{\link{read_replication}}
+use the simulated observations automatically.}
 \item{bridge}{A matching \code{\link{bridge_sampling}} result for evidence
 assessment. For Bayesian model averaging, supply a named list of results.
 BYOM estimates the evidence for any remaining models.}

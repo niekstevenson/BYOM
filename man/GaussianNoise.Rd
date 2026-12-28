@@ -11,11 +11,12 @@ GaussianNoise(column, error_sd = NULL, nodes = NULL)
 Omit to model the error SD with the other parameters.}
 
 \item{nodes}{Optional fixed number of quadrature nodes. The default compares
-11 and 21 nodes centred on the conditional signal mean. It reuses the
+9 and 19 nodes centred on the conditional signal mean. It reuses the
 existing nodes and refines each trial until successive log integrals agree
 within \code{1e-4} above the likelihood floor and the first two moments of
-the standardized signal agree within \code{3e-4}. At 641 nodes, only peaks with
-over a quarter of their mass on one node are refined further, up to 5121 nodes.
+the standardized signal agree within \code{3e-4}. At 639 nodes, only peaks with
+over a quarter of their mass on one node are refined further, up to 5119 nodes.
+Both grids extend into the Gaussian tails as resolution increases.
 Use a finer fixed grid to check sharp peaks.}
 }
 \value{

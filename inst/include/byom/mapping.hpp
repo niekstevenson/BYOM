@@ -199,6 +199,7 @@ public:
     // smaller plans. Insert the returned operation before coefficient links.
     using SharedRows = std::function<MappingOperation(std::vector<int>)>;
     SharedRows share(const std::string& operation, const std::vector<int>& varying) const;
+    bool shared_history() const;
     void prepare(MappingScratch& scratch) const;
     void prepare(MappingCursor& cursor) const;
     // Reset operation state between replicates. The caller owns cursor.data.

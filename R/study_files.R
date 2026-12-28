@@ -51,6 +51,14 @@
   list(summary = file.path(folder, files), fit = file.path(fits, files))
 }
 
+# A deserialized pointer must be reconstructed from this replication, including
+# any simulated trials used for history but omitted from the likelihood.
+.replication_rebuild <- function(rebuild, data) {
+  force(rebuild)
+  force(data)
+  function() rebuild(data)
+}
+
 # Rebuild providers from the saved responses without drawing or fitting again.
 read_replication <- function(model, samples_folder, simulation) {
   i <- .replicate_count(simulation, "simulation")
@@ -63,7 +71,7 @@ read_replication <- function(model, samples_folder, simulation) {
   if (!study$save_fits) return(result)
   saved <- readRDS(file.path(samples_folder, "fits", file))
   truth <- .prior_draws(model, saved$truth)
-  rebuild <- .replication_design(model, mapped = TRUE)
+  rebuild <- .replication_design(model, mapped = TRUE, retain = TRUE)
   refit <- rebuild(truth, saved$data)
   truth$reports <- refit$reports
   fit <- .byom_fit(saved$fit, refit, study$sampling)

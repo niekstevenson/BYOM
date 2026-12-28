@@ -4,9 +4,11 @@
 #include <byom/coefficient_model.hpp>
 
 // Shared conversions for the thin R interfaces. Numerical work stays in the core.
-namespace byom { struct ObservationModel; }
+namespace byom { struct ObservationModel; struct Simulator; }
 namespace byom_r {
 SEXP observation_likelihood(byom::ObservationModel&&);
+SEXP observation_simulator(byom::ObservationModel&&);
+std::vector<byom::Mat> simulate_observations(const byom::Simulator&, const std::vector<byom::Mat>&, uint64_t, int);
 inline uint64_t checked_seed(double seed) {
     if (!std::isfinite(seed) || seed < 0 || seed != std::floor(seed) || seed > 9007199254740991.)
         Rcpp::stop("seed must be a nonnegative exactly represented integer");

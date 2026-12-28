@@ -105,7 +105,11 @@ cpp_sbc_lower <- function(n, level) {
     .Call(`_BYOM_cpp_sbc_lower`, n, level)
 }
 
-cpp_state_probabilities <- function(graph, draws, provider) {
-    .Call(`_BYOM_cpp_state_probabilities`, graph, draws, provider)
+cpp_likelihood_live <- function(pointer) {
+    .Call(`_BYOM_cpp_likelihood_live`, pointer)
+}
+
+cpp_state_probabilities <- function(graph, draws, pointer) {
+    .Call(`_BYOM_cpp_state_probabilities`, graph, draws, pointer)
 }
 

@@ -5,23 +5,27 @@ GaussianNoise <- function(column, error_sd = NULL, nodes = NULL) {
       !(is.numeric(error_sd) && length(error_sd) == 1L && is.finite(error_sd) && error_sd > 0))
     stop("Supply a positive error SD or the name of its column.")
   if (is.null(nodes)) {
-    # A sinh grid concentrates nodes near the conditional mean. Each
-    # refinement adds only midpoints. The constant Jacobian factor cancels.
+    # Nested open grids. Each refinement adds only the missing midpoints.
     steps <- 10L * 2^(0:9)
-    grid <- lapply(steps, function(n) seq(-1.5, 1.5, length.out = n + 1L))
-    for (i in 2:length(grid)) grid[[i]] <- grid[[i]][seq(2L, steps[i], 2L)]
-    u <- unlist(grid)
-    x <- 8 * sinh(u) / sinh(1.5)
-    log_weights <- log(cosh(u)) - x^2 / 2
-    ends <- steps + 1L
+    u <- 1.5 * unlist(lapply(steps, function(n)
+      2 * seq.int(1L, n - 1L, if (n == steps[1L]) 1L else 2L) / n - 1))
+    y <- 8 * sinh(u) / sinh(1.5)
+    log_weights <- log(cosh(u))
+    ends <- steps - 1L
   } else {
     if (!is.numeric(nodes) || length(nodes) != 1L || !is.finite(nodes) || nodes < 2 || nodes != floor(nodes))
       stop("Supply an integer quadrature order of at least two.")
-    limit <- min(8, sqrt(pi * nodes))
-    x <- ((seq_len(nodes) - .5) / nodes * 2 - 1) * limit
+    y <- ((seq_len(nodes) - .5) / nodes * 2 - 1) * min(8, sqrt(pi * nodes))
+    log_weights <- 0
     ends <- nodes
-    log_weights <- -x^2 / 2
   }
+  # Stretch only the tails appreciably. Include the Jacobian dx/dy in
+  # the weights so the open grid integrates over the whole real line.
+  power <- 14
+  r <- (y / 8)^power
+  stretch <- 1 - log1p(-r)
+  x <- y * stretch
+  log_weights <- log_weights + log(stretch + power * r / (1 - r)) - x^2 / 2
   structure(list(column = column, error = error_sd, nodes = x, ends = ends,
                  log_weights = log_weights, normalizer = log(cumsum(exp(log_weights))[ends])),
             class = "byom_measurement")
@@ -266,6 +270,9 @@ observation_model <- function(formulas, data, likelihood, observation = NULL, gr
     covariance = covariance, covariance_blocks = covariance_blocks, target_id = target_id,
     observation_count = tabulate(units[first]), mapping = if (!is.null(m)) .observation_mapping,
     post_transform = post_transform)
+  # The native operation uses a single parameter order for inputs and outputs.
+  if (!is.null(post_transform))
+    post_transform <- post_transform[colnames(post_transform), , drop = FALSE]
   groups <- unname(split(seq_len(nrow(data)), units))
   blocks <- unname(split(seq_len(nrow(obs)), units[first]))
   obs$.id <- seq_len(nrow(obs))
@@ -329,7 +336,8 @@ observation_model <- function(formulas, data, likelihood, observation = NULL, gr
 state_probabilities <- function(x) {
   if (!inherits(x, "byom_fit") || length(x$likelihoods) != 1L)
     stop("Supply a fitted model with one hidden process.")
-  result <- cpp_state_probabilities(x$model, x$draws, x$likelihoods[[1L]])
+  provider <- .live_likelihood(x$likelihoods[[1L]])
+  result <- cpp_state_probabilities(x$model, x$draws, provider$pointer)
   names(result) <- vapply(x$model$factors, `[[`, "", "name")
   result[lengths(result) > 0L]
 }

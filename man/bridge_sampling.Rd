@@ -17,9 +17,10 @@ requires a provider that supports it.}
 \item{repetitions}{Number of independent sets of proposals.
 All repetitions share the posterior draws and fitted transformation.}
 \item{seed}{Nonnegative integer seed for the auxiliary draws and proposals.}
-\item{model}{When reopening a saved fit in a new session, recreate its
-model with the same data, priors and likelihood and supply it here.
-BYOM checks the likelihood at the first and last saved draws of each chain.}
+\item{model}{Supply the original model if a saved fit cannot rebuild its
+likelihood automatically. BYOM checks a supplied model at the first and last
+saved draws of each chain. Fits returned by \code{\link{read_replication}}
+use the simulated observations automatically.}
 \item{method}{Use automatic selection (\code{"auto"}), Warp-III
 (\code{"warp"}) or the annealed bridge (\code{"annealed"}).
 Annealing requires at least one free covariance parameter.}

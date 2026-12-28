@@ -24,6 +24,26 @@ struct ObservationBatch {
     const int* finished;
 };
 
+// One observation can span several parameter rows. The position in the
+// output may differ from chronological order for crossed designs.
+struct ObservationStep {
+    int draw, t, index, first, count, position;
+    Mat& data;
+    RNG& rng;
+    const Simulation& output;
+
+    double& operator[](int column) const { return output(draw, position, column); }
+};
+
+// A private sequence per batch. Only observations within a draw share history.
+struct ObservationSequence {
+    virtual ~ObservationSequence() = default;
+    virtual void reset(Mat& data) {}
+    virtual void start(const ObservationStep&) {}
+    virtual void simulate(const ObservationStep&, const Mat& parameters) = 0;
+    Mat* trajectory = nullptr; // optional mapped values for a single draw
+};
+
 struct Observations {
     std::vector<std::string> parameters, outcomes;
     bool differentiable = false;
@@ -34,8 +54,9 @@ struct Observations {
     // derivatives in the same row and column order as the parameter matrix.
     std::function<void(const ObservationBatch&, const Mat& parameters,
                        std::vector<double>& loglik, Mat* derivatives)> evaluate;
+    std::function<std::unique_ptr<ObservationSequence>(int factor)> sequence;
     std::function<void(const std::vector<int>& index, const std::vector<int>& offsets,
                        const Mat& parameters, RNG&, const Simulation&, int draw)> simulate;
 };
-inline constexpr char observation_tag[] = "BYOM::Observations/2";
+inline constexpr char observation_tag[] = "BYOM::Observations/3";
 }

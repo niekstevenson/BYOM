@@ -197,7 +197,7 @@ struct Markov {
         w.predicted = fixed.row(w.state).transpose();
         if (log_fixed) exponentiate(w.predicted);
       } else probabilities(in,0,w.state,w.predicted.col(0));
-      double u = w.rng ? uniform(*w.rng) : R::runif(0,1);
+      double u = uniform(*w.rng);
       int b = 0;
       while (b < k-1 && (u -= w.predicted[b]) > 0) ++b;
       w.state = b;

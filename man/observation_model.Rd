@@ -36,7 +36,8 @@ parameters. Use names to change a specific signal or transition parameter.}
 and covariance structure as in \code{\link{coefficient_model}}. Unnamed settings apply to the observation
 parameters. Use names to change a specific signal or transition parameter.}
 \item{target_id}{Identifier for likelihood settings outside the design.}
-\item{post_transform}{Optional named square matrix combining linked parameters.}
+\item{post_transform}{Optional named square matrix combining linked parameters.
+Rows name the outputs and columns name the inputs. BYOM matches both by name.}
 }
 \section{Writing the conditional likelihood}{
 Include \code{<byom/observation.hpp>} and declare the parameter names in
@@ -58,9 +59,28 @@ During integration you can skip an observation when
 Callbacks run on worker threads. Capture immutable data by value. If you need
 scratch space, allocate it in \code{prepare(n)} on the calling thread and
 use slot \code{batch.worker} when evaluating factor \code{batch.factor}.
-For simulation supply outcome names and a callback using the supplied random
-generator. The example below also supports
-\code{predict()}, \code{recovery()} and \code{sbc()}.
+
+For prediction, recovery and SBC, set \code{outcomes} and provide either
+\code{simulate} for a complete batch or \code{sequence} for one observation
+at a time. Use the supplied random stream throughout.
+
+A \code{sequence} factory takes a factor index and returns a private
+\code{std::unique_ptr<byom::ObservationSequence>}. BYOM calls \code{reset}
+at each draw, then \code{start} and \code{simulate} in observation order.
+For example, a Gaussian process with lag coefficient 0.5 could use
+\preformatted{
+struct Process : byom::ObservationSequence {
+    double last;
+    void reset(byom::Mat&) override { last = 0; }
+    void simulate(const byom::ObservationStep& s, const byom::Mat& p) override {
+        s[0] = last = p(0,0) + 0.5 * last + byom::normal(s.rng);
+    }
+};
+provider.sequence = [](int) { return std::make_unique<Process>(); };
+}
+Here \code{p} contains all parameter rows for this observation.
+\code{s.t} is the position in the sequence and \code{s.index} the original
+observation index. Write each output to \code{s[column]} in declared order.
 }
 \value{A BYOM model ready for \code{\link{sample_mcmc}}.}
 \examples{

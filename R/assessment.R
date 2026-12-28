@@ -342,6 +342,7 @@ assess.byom_fit <- function(x, holdout = NULL, method = "loo", folds = 5L,
         "LFO grouping splits a shared history. Group by the complete sequence." else
         "This holdout splits a shared history. Hold out complete histories or use method = 'lfo' grouped by history.")
   }
+  x$likelihoods <- lapply(x$likelihoods, .live_likelihood)
   groups <- unname(split(seq_len(nrow(data)), target$key))
   packed <- .assessment_draws(x)
   cost <- .add_cost(as.list(stats::setNames(numeric(length(.cost_fields)), .cost_fields)))

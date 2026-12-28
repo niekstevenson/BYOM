@@ -65,8 +65,8 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
     cost <- .restore_likelihoods(x, model)
     x$likelihoods <- model$likelihoods
   }
-  providers <- x$likelihoods
-  if (!length(providers)) stop("Supply the original model to provide its likelihoods")
+  x$likelihoods <- lapply(x$likelihoods, .live_likelihood)
+  if (!length(x$likelihoods)) stop("Supply the original model to provide its likelihoods")
   draws <- x$draws
   if (is.null(draws$log_likelihood)) {
     scores <- .factor_scores(x, .assessment_draws(x), cores)
@@ -74,7 +74,7 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
     draws$log_likelihood <- scores$log_likelihood
     dim(draws$log_likelihood) <- c(dim(draws$fixed)[1:2], length(x$model$factors))
   }
-  out <- cpp_bridge(x$model, lapply(providers, `[[`, "pointer"), draws,
+  out <- cpp_bridge(x$model, lapply(x$likelihoods, `[[`, "pointer"), draws,
                     cores, repetitions, seed, method)
   if (!is.null(cost)) {
     out$cost <- .add_cost(out$cost, cost)
@@ -82,7 +82,7 @@ bridge_sampling.byom_fit <- function(x, cores = 1L, repetitions = 1L, seed = 202
   }
   out$model <- x$model
   out$likelihood_probe <- .bridge_probe(x$draws)
-  out$observations <- lapply(providers, `[[`, "observations")
+  out$observations <- lapply(x$likelihoods, `[[`, "observations")
   if (any(!out$converged)) warning("Bridge equation did not converge; inspect overlap and effective draws")
   structure(out, class = "byom_bridge")
 }

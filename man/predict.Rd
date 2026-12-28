@@ -30,9 +30,8 @@ same results across thread counts.}
 A factory can prepare it on demand, including after loading a saved fit.
 If the factory accepts \code{refit = FALSE}, BYOM passes \code{TRUE} for
 \code{\link{recovery}} and \code{\link{sbc}}. This lets a simulator keep
-excluded practice responses fixed when they drive later learning.
-Providers using R's random number generator
-must give the pointer class \code{byom_main_thread} to run on the calling thread.
+excluded observations fixed when they affect later predictions.
+Native simulators run on worker threads and use the supplied random stream.
 For multiple likelihood providers, supply one simulator per provider in
 the same order or named to match the providers. For a block with its own
 observation design, pass a single named simulator to generate just that

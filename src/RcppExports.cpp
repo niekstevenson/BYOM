@@ -379,16 +379,27 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_likelihood_live
+bool cpp_likelihood_live(SEXP pointer);
+RcppExport SEXP _BYOM_cpp_likelihood_live(SEXP pointerSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type pointer(pointerSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_likelihood_live(pointer));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_state_probabilities
-Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, Rcpp::List provider);
-RcppExport SEXP _BYOM_cpp_state_probabilities(SEXP graphSEXP, SEXP drawsSEXP, SEXP providerSEXP) {
+Rcpp::List cpp_state_probabilities(Rcpp::List graph, Rcpp::List draws, SEXP pointer);
+RcppExport SEXP _BYOM_cpp_state_probabilities(SEXP graphSEXP, SEXP drawsSEXP, SEXP pointerSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
     Rcpp::traits::input_parameter< Rcpp::List >::type draws(drawsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::List >::type provider(providerSEXP);
-    rcpp_result_gen = Rcpp::wrap(cpp_state_probabilities(graph, draws, provider));
+    Rcpp::traits::input_parameter< SEXP >::type pointer(pointerSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_state_probabilities(graph, draws, pointer));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -420,6 +431,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_BYOM_cpp_new_effects", (DL_FUNC) &_BYOM_cpp_new_effects, 5},
     {"_BYOM_cpp_predict", (DL_FUNC) &_BYOM_cpp_predict, 7},
     {"_BYOM_cpp_sbc_lower", (DL_FUNC) &_BYOM_cpp_sbc_lower, 2},
+    {"_BYOM_cpp_likelihood_live", (DL_FUNC) &_BYOM_cpp_likelihood_live, 1},
     {"_BYOM_cpp_state_probabilities", (DL_FUNC) &_BYOM_cpp_state_probabilities, 3},
     {NULL, NULL, 0}
 };

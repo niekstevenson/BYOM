@@ -5,6 +5,7 @@
 
 namespace byom {
 struct ObservationModel;
+struct Simulator;
 
 // Provider packages compile against these declarations and call BYOM's loaded
 // implementation. Native callers can pass the compiled plans to likelihood().
@@ -19,18 +20,16 @@ struct MappingAPI {
     void (*evaluate_into)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     void (*refresh)(const MappingPlan *, const Vec &, MappingScratch &, double *output);
     std::vector<std::vector<int>> (*output_groups)(const MappingPlan *, int column);
-    void (*prepare_cursor)(const MappingPlan *, MappingCursor &);
-    void (*reset_cursor)(const MappingPlan *, MappingCursor &);
-    void (*evaluate_row)(const MappingPlan *, const Vec &, MappingCursor &, int, Eigen::Ref<Mat>);
-    void (*advance_row)(const MappingPlan *, const Vec &, MappingCursor &, int);
     MappingPlan::SharedRows (*share)(const MappingPlan *, const std::string &, const std::vector<int> &);
     SEXP (*likelihood)(ObservationModel&&);
+    SEXP (*simulator)(ObservationModel&&);
+    std::vector<Mat> (*simulate)(const Simulator&, const std::vector<Mat>&, uint64_t seed, int cores);
     bool (*differentiable)(const MappingPlan *);
     void (*pullback)(const MappingPlan *, MappingScratch &, const double *, Vec &);
 };
 inline const MappingAPI &mapping_api() {
     using Accessor = const MappingAPI *(*)();
-    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_13"));
+    static auto accessor = reinterpret_cast<Accessor>(R_GetCCallable("BYOM", "mapping_api_14"));
     return *accessor();
 }
 

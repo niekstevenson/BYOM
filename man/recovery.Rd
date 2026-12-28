@@ -118,7 +118,9 @@ settings held inside the likelihood or simulator, such as a known noise SD.
 
 To inspect a replication in a new R session, recreate the original model
 and call \code{read_replication()}. BYOM uses the saved observations to
-rebuild the likelihood. Resuming a study reads only its summaries.
+rebuild the likelihood. If you save the returned fit separately, it retains
+the simulated observations for later analyses. Resuming a study reads only
+its summaries.
 }
 \section{Reading a calibration plot}{
 If posterior draws are independent and calibrated, the generating value's
